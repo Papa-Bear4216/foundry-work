@@ -61,31 +61,28 @@ function vaultItemKeys(vault) {
   }
 }
 
+/**
+ * The CLI pattern (A-51, `commands.ts:687` then `:698`): the vault writer first, then, with `extra.lookup` (index
+ * options), the index lookup under it; the lookup is closed in finally before the writer is released.
+ */
 async function importMail(vault, zipPath, extra = {}) {
   const unlocked = vault.unlock();
   const archive = await openArchive(zipPath);
   const writer = VaultWriter.open(vault.directory, unlocked);
+  let itemKeys;
   try {
+    itemKeys = extra.lookup === undefined ? undefined : openItemKeyLookup(extra.lookup);
     return await importArchive({
       archive, writer, importers: [mailImporter], resolveCollectionKeyId: () => ids.live,
       vaultDir: vault.directory, unlocked, readVaultRecord: extra.readVaultRecord ?? readVaultRecord,
-      batchMaxItems: BATCH, itemKeys: extra.itemKeys,
+      batchMaxItems: BATCH, itemKeys,
     });
   } finally {
+    itemKeys?.close();
     writer.release();
     await archive.close();
     unlocked.masterKey.fill(0);
     for (const key of unlocked.keys.values()) key.fill(0);
-  }
-}
-
-/** Opens the index lookup, runs `work`, and closes the lookup in finally (the CLI pattern). */
-async function withLookup(options, work) {
-  const lookup = openItemKeyLookup(options);
-  try {
-    return await work(lookup);
-  } finally {
-    lookup.close();
   }
 }
 
@@ -95,7 +92,7 @@ test('index-backed lookup: an import larger than one batch is recorded durably a
   await writeZipArchive(zipPath, [{ path: 'Takeout/Mail/All mail.mbox', data: generateSyntheticMbox(MESSAGES, 4242), compression: 'deflate' }]);
   updateIndex(options); // empty vault: the CLI runs this catch-up update before every import
 
-  const first = await withLookup(options, lookup => importMail(vault, zipPath, { itemKeys: lookup }));
+  const first = await importMail(vault, zipPath, { lookup: options });
   assert.equal(first.totalItemsImported, MESSAGES);
   // R32-1: the lookup wrote the keys into the open generation as PENDING (ahead of the index checkpoint); they
   // persist after close and equal the keys stored in the vault, before any index update has run.
@@ -110,7 +107,7 @@ test('index-backed lookup: an import larger than one batch is recorded durably a
 
   // Second import: a reopened lookup knows every key, so nothing is added and the vault is never scanned.
   const reader = () => assert.fail('loadExistingItemKeys must not run when itemKeys is given');
-  const second = await withLookup(options, lookup => importMail(vault, zipPath, { itemKeys: lookup, readVaultRecord: reader }));
+  const second = await importMail(vault, zipPath, { lookup: options, readVaultRecord: reader });
   assert.equal(second.totalItemsImported, 0);
   assert.equal(second.totalItemsSkipped, MESSAGES);
   assert.deepEqual(vaultItemKeys(vault), stored);
