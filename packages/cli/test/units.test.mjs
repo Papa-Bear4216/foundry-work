@@ -17,6 +17,8 @@ import { CliError, debugText, errorLine, mapError } from '../dist/errors.js';
 import { acquireLock, isProcessAlive } from '../dist/lock.js';
 // A-51 (AR-2): the home lock's rank (tested at the end of this file).
 import { heldLockNames } from 'vault';
+// AR2-F3: a forced lock-order violation through the supervisor.
+import { rankedLock } from 'vault';
 // AR2-F2: the worker's home-lock state, through the real worker entry point.
 import { initVault, PASSPHRASE, runWorker, takeoutFolder } from './helpers.mjs';
 import { LineEditor, readTwoSecrets, stripOneLineEnding } from '../dist/secrets.js';
@@ -659,4 +661,33 @@ test('A-51, AR2-F2: the worker records home as held only when the supervisor hol
   assert.notEqual(sealed.code, 0);
   assert.deepEqual(reported(sealed.stderr), ['none'], 'the preflight worker');
   assert.deepEqual(heldLockNames(), [], 'the supervisor released the home lock after each run');
+});
+
+// AR2-F3. TEST ONLY: synthetic homes in a scratch folder.
+test('A-51, AR2-F3: a second home while the supervisor holds the first works; a real order violation is INTERNAL, not IO', async t => {
+  const dir = scratch(t);
+  for (const name of ['a', 'b']) mkdirSync(join(dir, name));
+  const first = await initVault(join(dir, 'a'));
+  const second = await initVault(join(dir, 'b'));
+  // The reviewer's scenario: this thread (the supervisor) holds the first home's lock; `vault verify` on the second
+  // home takes the second home's lock (rank 1 is exempt from the equal-rank check) and succeeds.
+  const held = acquireLock(join(first.home, 'foundry.lock'), 'import', () => assert.fail('no notice'));
+  try {
+    const verified = await runWorker(dir, ['vault', 'verify', '--vault', second.home]);
+    assert.equal(verified.code, 0, verified.stderr);
+  } finally {
+    held.release();
+  }
+  // A forced real violation: this thread holds a higher rank, so the supervisor's home lock request is refused.
+  const scratchLock = rankedLock('index writer', () => ({ close() {} }), 'close');
+  try {
+    const refused = await runWorker(dir, ['vault', 'verify', '--vault', second.home]);
+    assert.equal(refused.code, 2);
+    assert.match(refused.stderr, /\[INTERNAL\]/u);
+    assert.doesNotMatch(refused.stderr, /\[IO\]/u);
+    assert.equal(existsSync(join(second.home, 'foundry.lock')), false, 'no home lock file was created');
+  } finally {
+    scratchLock.close();
+  }
+  assert.deepEqual(heldLockNames(), []);
 });
