@@ -1,7 +1,7 @@
 import { Buffer } from 'node:buffer';
 import { createHmac } from 'node:crypto';
 import {
-  closeSync, fsyncSync, ftruncateSync, mkdirSync, openSync, readdirSync, rmdirSync, unlinkSync, writeSync,
+  closeSync, fsyncSync, ftruncateSync, lstatSync, mkdirSync, openSync, readdirSync, rmdirSync, unlinkSync, writeSync,
 } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
@@ -88,29 +88,44 @@ export function initializeVaultLocked(directory: string, identity: VaultIdentity
   initialize(directory, identity);
 }
 
-/** Remove `directory` and its parents up to and including `outermost`, each only while empty; stop at the first failure. */
-function removeCreatedFolders(directory: string, outermost: string): void {
-  const stop = resolve(outermost);
+/** The folders from `directory` upward that do not exist yet, deepest first (the ones `mkdirSync` recursive would make). */
+function missingFolders(directory: string): string[] {
+  // Any error other than "not found" ends the walk: `mkdirSync` then reports it exactly as before.
+  const missing: string[] = [];
   for (let current = resolve(directory); ; current = dirname(current)) {
     try {
-      rmdirSync(current);
+      lstatSync(current);
+      return missing;
+    } catch (error) {
+      if ((error as { code?: string }).code !== 'ENOENT') return missing;
+    }
+    missing.push(current);
+    if (dirname(current) === current) return missing;
+  }
+}
+
+/** Remove the folders in `created`, deepest first, each only while empty; stop at the first failure. */
+function removeCreatedFolders(created: readonly string[]): void {
+  for (const folder of created) {
+    try {
+      rmdirSync(folder);
     } catch {
       return;
     }
-    if (current === stop || dirname(current) === current) return;
   }
 }
 
 /** Create the V-2 keyring and vault metadata. The returned recovery key is shown once by the caller. */
 export function createVault(directory: string, options: Parameters<typeof create>[1]) {
-  // `firstCreated` is the outermost folder this call made, or undefined when `directory` already existed.
-  const firstCreated = mkdirSync(directory, { recursive: true, mode: 0o700 });
+  // The folders this call makes, recorded before it makes them (AR-2 r3: never compare paths mkdirSync returns).
+  const created = missingFolders(directory);
+  mkdirSync(directory, { recursive: true, mode: 0o700 });
   let lock: ReturnType<typeof vaultWriterLock>;
   try {
     lock = vaultWriterLock(directory);
   } catch (error) {
     // A-51 / AR2-F5: a refused lock (a programming mistake) leaves no folder this call made. Only empty folders go.
-    if (error instanceof LockOrderError && firstCreated !== undefined) removeCreatedFolders(directory, firstCreated);
+    if (error instanceof LockOrderError) removeCreatedFolders(created);
     throw error;
   }
   try {

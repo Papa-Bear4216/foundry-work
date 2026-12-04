@@ -651,6 +651,12 @@ test('A-51, AR2-F5: a refused createVault removes only the empty folders it made
     assert.equal(lockFileExists(join(scratch.path, 'outer')), false, 'every folder this call made is removed');
     assert.throws(() => createVault(existing, { passphrase: 'TEST ONLY lock order' }), LOCK_ORDER);
     assert.deepEqual(readdirSync(existing), [], 'a folder that existed before the call is kept, and stays empty');
+    // AR-2 review r3: an EMPTY folder that existed before the call, above the folders the call makes, is kept.
+    const emptyAncestor = join(scratch.path, 'empty-ancestor');
+    mkdirSync(emptyAncestor);
+    assert.throws(() => createVault(join(emptyAncestor, 'new', 'vault'), { passphrase: 'TEST ONLY lock order' }), LOCK_ORDER);
+    assert.ok(lockFileExists(emptyAncestor), 'the empty pre-existing ancestor is kept');
+    assert.deepEqual(readdirSync(emptyAncestor), [], 'every folder this call made below it is removed');
     assert.ok(lockFileExists(join(scratch.path, 'index.lock.sqlite')), 'folders above the call are kept');
   } finally {
     index.close();
