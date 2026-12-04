@@ -595,6 +595,7 @@ test('A-51: index writer then vault writer throws the internal error and leaves 
         + 'the index writer lock (rank 4) is held. The order is home, drive, vault writer, index writer, keyring publish.');
     assert.equal(lockFileExists(join(directory, '.writer.lock.sqlite')), false, 'no vault writer lock file');
     assert.equal(lockFileExists(join(directory, 'VAULT.json')), false);
+    assert.equal(lockFileExists(directory), false, 'AR2-F5: the fresh destination folder is removed');
     assert.deepEqual(heldLockNames(), ['index writer']);
   } finally {
     index.close();
@@ -631,11 +632,29 @@ test('A-51, AR2-F1: a same-file and a fresh-path vault writer retry throw LOCK_O
     assert.ok(Date.now() - started < 1000, 'no wait for the SQLite busy timeout');
     assert.deepEqual(readdirSync(first.directory).sort(), before, 'the same-file retry creates nothing');
     assert.throws(() => createVault(fresh, { passphrase: 'TEST ONLY lock order' }), LOCK_ORDER);
-    // createVault makes its folder before it asks for the lock (unchanged); no lock file is created in it.
-    assert.equal(lockFileExists(join(fresh, '.writer.lock.sqlite')), false, 'the fresh-path retry creates no lock file');
-    assert.equal(lockFileExists(join(fresh, 'VAULT.json')), false);
+    // AR2-F5: createVault removes the fresh folder it made when the lock is refused.
+    assert.equal(lockFileExists(fresh), false, 'the fresh-path retry leaves no folder');
     assert.deepEqual(heldLockNames(), ['vault writer']);
   });
+  assert.deepEqual(heldLockNames(), []);
+});
+
+test('A-51, AR2-F5: a refused createVault removes only the empty folders it made', t => {
+  const scratch = mkdtempDisposableSync(join(tmpdir(), 'foundry-lock-order-'));
+  t.after(() => scratch.remove());
+  const existing = join(scratch.path, 'existing');
+  mkdirSync(existing);
+  const nested = join(scratch.path, 'outer', 'middle', 'vault');
+  const index = rankedLock('index writer', () => new DatabaseSync(join(scratch.path, 'index.lock.sqlite')), 'close');
+  try {
+    assert.throws(() => createVault(nested, { passphrase: 'TEST ONLY lock order' }), LOCK_ORDER);
+    assert.equal(lockFileExists(join(scratch.path, 'outer')), false, 'every folder this call made is removed');
+    assert.throws(() => createVault(existing, { passphrase: 'TEST ONLY lock order' }), LOCK_ORDER);
+    assert.deepEqual(readdirSync(existing), [], 'a folder that existed before the call is kept, and stays empty');
+    assert.ok(lockFileExists(join(scratch.path, 'index.lock.sqlite')), 'folders above the call are kept');
+  } finally {
+    index.close();
+  }
   assert.deepEqual(heldLockNames(), []);
 });
 

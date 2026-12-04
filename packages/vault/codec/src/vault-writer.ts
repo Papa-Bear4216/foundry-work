@@ -1,13 +1,13 @@
 import { Buffer } from 'node:buffer';
 import { createHmac } from 'node:crypto';
 import {
-  closeSync, fsyncSync, ftruncateSync, mkdirSync, openSync, readdirSync, unlinkSync, writeSync,
+  closeSync, fsyncSync, ftruncateSync, mkdirSync, openSync, readdirSync, rmdirSync, unlinkSync, writeSync,
 } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { canonical, check, integer, sha256 } from './bytes.ts';
 import { acquireWriterLock, renameWithRetry, syncDirectory } from './keyring-file.ts';
-import { rankedLock } from './lock-order.ts';
+import { LockOrderError, rankedLock } from './lock-order.ts';
 import { blobId, collectionIdKey } from './keyring.ts';
 import { create } from './keys.ts';
 import { decodeVaultMetadata, encodeManifest, signingPublicKey, streamOrdinal } from './manifest.ts';
@@ -88,10 +88,31 @@ export function initializeVaultLocked(directory: string, identity: VaultIdentity
   initialize(directory, identity);
 }
 
+/** Remove `directory` and its parents up to and including `outermost`, each only while empty; stop at the first failure. */
+function removeCreatedFolders(directory: string, outermost: string): void {
+  const stop = resolve(outermost);
+  for (let current = resolve(directory); ; current = dirname(current)) {
+    try {
+      rmdirSync(current);
+    } catch {
+      return;
+    }
+    if (current === stop || dirname(current) === current) return;
+  }
+}
+
 /** Create the V-2 keyring and vault metadata. The returned recovery key is shown once by the caller. */
 export function createVault(directory: string, options: Parameters<typeof create>[1]) {
-  mkdirSync(directory, { recursive: true, mode: 0o700 });
-  const lock = vaultWriterLock(directory);
+  // `firstCreated` is the outermost folder this call made, or undefined when `directory` already existed.
+  const firstCreated = mkdirSync(directory, { recursive: true, mode: 0o700 });
+  let lock: ReturnType<typeof vaultWriterLock>;
+  try {
+    lock = vaultWriterLock(directory);
+  } catch (error) {
+    // A-51 / AR2-F5: a refused lock (a programming mistake) leaves no folder this call made. Only empty folders go.
+    if (error instanceof LockOrderError && firstCreated !== undefined) removeCreatedFolders(directory, firstCreated);
+    throw error;
+  }
   try {
     check(!statIfPresent(join(directory, VAULT_METADATA)), 'INVENTORY');
     prepareEmptyLayout(directory);
