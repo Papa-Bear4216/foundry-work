@@ -84,6 +84,7 @@ node_modules/vault/dist/iso9660.js
 node_modules/vault/dist/keyring-file.js
 node_modules/vault/dist/keyring.js
 node_modules/vault/dist/keys.js
+node_modules/vault/dist/lock-order.js
 node_modules/vault/dist/manifest.js
 node_modules/vault/dist/qr.js
 node_modules/vault/dist/record-file.js
