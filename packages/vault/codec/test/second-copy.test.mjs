@@ -19,6 +19,7 @@ import {
   SecondCopyError, selectCopy, setLockErrorHookForTest, setSegmentEntryCapForTest, verifySecondCopy, writeCopyRegister,
 } from '../src/second-copy.ts';
 import { blob, cases, event, fixture, identity, keyId, keyringPath } from './vault-fixture.mjs';
+import { inContenderThread } from './vault-fixture.mjs';
 // A-51 (AR-2): the global lock order (tested at the end of this file).
 import { heldLockNames } from '../src/index.ts';
 
@@ -287,7 +288,11 @@ test('copy init holds the drive lock: a second init is COPY_BUSY, and lock files
     checkpoint: point => {
       if (point !== 'init-after-lock') return;
       try {
-        vault.init(busy, { copyId: OTHER });
+        // A-51 / AR2-F1: the second init is a real contender in another thread (the same thread is refused LOCK_ORDER).
+        inContenderThread(`async ({ moduleUrl, working, target, copyId }) => {
+          const secondCopy = await import(moduleUrl);
+          secondCopy.initSecondCopy(working, target, { probe: () => ({ type: 'ntfs', method: 'injected' }), copyId });
+        }`, { moduleUrl: new URL('../src/second-copy.ts', import.meta.url).href, working: vault.working, target: busy, copyId: OTHER });
         second = 'finished';
       } catch (error) {
         second = error;

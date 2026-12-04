@@ -613,7 +613,7 @@ test('stdin flags refuse a terminal on stdin: exit 1 with a usage line before an
 });
 
 // A-51 (AR-2). TEST ONLY: lock files in a scratch folder.
-test('A-51: the home lock registers rank 1 in this (the supervisor) thread; a busy second take stays BUSY; release unregisters', t => {
+test('A-51: the home lock registers rank 1 in this (the supervisor) thread; a busy second take stays BUSY; a second home is allowed', t => {
   const dir = scratch(t);
   const path = join(dir, 'foundry.lock');
   assert.deepEqual(heldLockNames(), []);
@@ -621,10 +621,10 @@ test('A-51: the home lock registers rank 1 in this (the supervisor) thread; a bu
   try {
     assert.deepEqual(heldLockNames(), ['home']);
     assert.throws(() => acquireLock(path, 'search', () => {}), e => e.code === 'BUSY');
-    // Another home lock (another folder) while one is held: taken, released again, then the internal error.
-    const other = join(dir, 'other.lock');
-    assert.throws(() => acquireLock(other, 'search', () => {}), e => e.code === 'LOCK_ORDER');
-    assert.equal(existsSync(other), false, 'the second lock file is removed again');
+    // AR2-F1: another home (another folder) while one is held: allowed, the home rank is exempt from the equal-rank check.
+    const other = acquireLock(join(dir, 'other.lock'), 'search', () => {});
+    assert.deepEqual(heldLockNames(), ['home']);
+    other.release();
     assert.deepEqual(heldLockNames(), ['home']);
   } finally {
     held.release();

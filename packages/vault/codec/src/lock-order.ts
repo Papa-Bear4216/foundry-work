@@ -16,14 +16,12 @@
  * at each caller through `rankedLock`, never inside it.
  *
  * Tracking is per thread: module state is per thread in Node, and the CLI runs a command in a worker thread. The CLI
- * supervisor thread tracks the home lock itself; the worker starts with `assumeLockHeld('home')`, because a worker runs
- * only while the supervisor holds the home lock (or for a command that takes no lock at all, where rank 1 is never
- * requested in the worker).
+ * supervisor thread tracks the home lock itself; the worker starts with `assumeLockHeld('home')`.
  *
- * A lock whose rank is LOWER than a held lock is refused before anything is touched (no lock file is created). A lock
- * of the SAME rank as a held lock is refused only after the real lock attempt, so a busy lock keeps its existing error
- * (for example the home lock's `BUSY`); a lock that was taken is released again before the error is thrown. No
- * re-entrant case exists today. Every refusal is a `LockOrderError` (code `LOCK_ORDER`), an internal error.
+ * AR2-F1: the check runs BEFORE any file-system call. A request is refused when a held lock has a HIGHER rank, or the
+ * SAME rank for ranks 2 to 5; nothing is opened or created then. The home lock (rank 1) is exempt from the equal-rank
+ * check: two different homes may be locked in one process, and taking the same home twice keeps the real lock's `BUSY`.
+ * No re-entrant case exists today. Every refusal is a `LockOrderError` (code `LOCK_ORDER`), an internal error.
  */
 
 export const LOCK_RANKS = Object.freeze({
@@ -47,39 +45,53 @@ export class LockOrderError extends Error {
   }
 }
 
-/** The locks this thread holds, each with the token of the acquisition that holds it. */
-const held = new Map<LockName, symbol>();
+/** The locks this thread holds: each name with the tokens of the acquisitions that hold it (home may hold several). */
+const held = new Map<LockName, Set<symbol>>();
 
-function highestHeldFrom(rank: number): LockName | undefined {
+/** The held lock that refuses a request for `name`, if any (the highest one). */
+function refusing(name: LockName): LockName | undefined {
+  const rank = LOCK_RANKS[name];
   let found: LockName | undefined;
-  for (const name of held.keys()) {
-    if (LOCK_RANKS[name] >= rank && (found === undefined || LOCK_RANKS[name] > LOCK_RANKS[found])) found = name;
+  for (const [other, tokens] of held) {
+    if (tokens.size === 0) continue;
+    const otherRank = LOCK_RANKS[other];
+    const refuses = otherRank > rank || (otherRank === rank && rank !== LOCK_RANKS.home);
+    if (refuses && (found === undefined || otherRank > LOCK_RANKS[found])) found = other;
   }
   return found;
 }
 
+function register(name: LockName): symbol {
+  const token = Symbol(name);
+  const tokens = held.get(name) ?? new Set<symbol>();
+  tokens.add(token);
+  held.set(name, tokens);
+  return token;
+}
+
+function unregister(name: LockName, token: symbol): void {
+  const tokens = held.get(name);
+  if (tokens === undefined) return;
+  tokens.delete(token);
+  if (tokens.size === 0) held.delete(name);
+}
+
 /**
- * Take a lock under the global order. `acquire` takes the real lock and returns its handle; the handle's `release`
- * method (`close` for a SQLite lock, `release` for the home lock) is wrapped so that it also unregisters the rank,
- * once, on every path (a later call finds nothing to unregister).
+ * Take a lock under the global order. The order is checked first; only then does `acquire` take the real lock and
+ * return its handle. The handle's `release` method (`close` for a SQLite lock, `release` for the home lock) is wrapped
+ * so that it also unregisters this acquisition, once, on every path (a later call finds nothing to unregister).
  */
 export function rankedLock<T extends object, K extends keyof T>(name: LockName, acquire: () => T, release: K): T {
-  const rank = LOCK_RANKS[name];
-  const higher = highestHeldFrom(rank + 1);
-  if (higher !== undefined) throw new LockOrderError(name, higher);
+  const blocker = refusing(name);
+  if (blocker !== undefined) throw new LockOrderError(name, blocker);
   const lock = acquire();
   const original = lock[release] as unknown as (...args: unknown[]) => unknown;
-  if (held.has(name)) {
-    try { original.call(lock); } catch { /* The order error is the one reported. */ }
-    throw new LockOrderError(name, name);
-  }
-  const token = Symbol(name);
-  held.set(name, token);
+  const token = register(name);
   (lock as Record<K, unknown>)[release] = (...args: unknown[]) => {
     try {
       return original.apply(lock, args);
     } finally {
-      if (held.get(name) === token) held.delete(name);
+      unregister(name, token);
     }
   };
   return lock;
@@ -87,13 +99,13 @@ export function rankedLock<T extends object, K extends keyof T>(name: LockName, 
 
 /**
  * Record a lock that another thread holds on this thread's behalf for the thread's whole life (the CLI worker:
- * `home`). It is never unregistered.
+ * `home`, when the supervisor holds it). It is never unregistered.
  */
 export function assumeLockHeld(name: LockName): void {
-  if (!held.has(name)) held.set(name, Symbol(name));
+  if (!held.has(name)) register(name);
 }
 
-/** The locks this thread holds, lowest rank first. */
+/** The locks this thread holds (each name once), lowest rank first. */
 export function heldLockNames(): LockName[] {
   return [...held.keys()].sort((a, b) => LOCK_RANKS[a] - LOCK_RANKS[b]);
 }

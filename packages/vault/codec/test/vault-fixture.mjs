@@ -1,5 +1,6 @@
 import { chmodSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { MessageChannel, receiveMessageOnPort, Worker } from 'node:worker_threads';
 import { initializeVault, unlockByRecovery } from '../src/index.ts';
 import { formatRecoveryKey } from '../src/recovery.ts';
 
@@ -46,4 +47,39 @@ export function event(marker) {
 
 export function blob(plaintext) {
   return { type: 'blob', keyId, plaintext: Buffer.from(plaintext) };
+}
+
+/**
+ * A-51 / AR2-F1: run `body` (the source of an async function of one argument) in a worker thread, a real contender
+ * with its own lock record, and wait for it synchronously while this thread keeps holding its locks. A thrown error
+ * comes back as an Error with the same name, message, code and reason; otherwise the result is undefined.
+ */
+export function inContenderThread(body, data) {
+  const shared = new Int32Array(new SharedArrayBuffer(4));
+  const { port1, port2 } = new MessageChannel();
+  const worker = new Worker(`
+    const { workerData } = require('node:worker_threads');
+    (async () => {
+      let result;
+      try {
+        await (${body})(workerData.data);
+        result = { ok: true };
+      } catch (error) {
+        result = { ok: false, name: error?.name, message: error?.message, code: error?.code, reason: error?.reason };
+      }
+      workerData.port.postMessage(result);
+      Atomics.store(workerData.shared, 0, 1);
+      Atomics.notify(workerData.shared, 0);
+    })();
+  `, { eval: true, workerData: { shared, port: port2, data }, transferList: [port2] });
+  try {
+    Atomics.wait(shared, 0, 0, 60_000);
+    const answer = receiveMessageOnPort(port1)?.message;
+    if (answer === undefined) throw new Error('TEST ONLY the contender thread did not answer');
+    if (answer.ok) return undefined;
+    throw Object.assign(new Error(answer.message), { name: answer.name, code: answer.code, reason: answer.reason });
+  } finally {
+    port1.close();
+    void worker.terminate();
+  }
 }
