@@ -13,7 +13,7 @@ import process from 'node:process';
 import { setFlagsFromString } from 'node:v8';
 import { runInNewContext } from 'node:vm';
 import type { IndexStoreOptions, TombstoneSet } from 'foundry-index';
-import type { ConsentRecord, ProfileId, UserSensitivityRule } from 'foundry-profiles';
+import type { ConsentRecord, ErasureIndex, ProfileId, UserSensitivityRule } from 'foundry-profiles';
 import type { ImportResult } from 'importers';
 import type { ErasedTargets, UnlockSession } from 'vault';
 // Types only (erased): the P-3 modules themselves load through `await import('vault/second-copy')` in their handlers.
@@ -1191,6 +1191,31 @@ function printErasureState(ctx: Context, state: ErasureStateValue, limits: boole
   }
 }
 
+/**
+ * A-48/A-49 (AR-3): the step-3 index port of `foundry profile erase`, `collection erase` and `redact`. The index
+ * options come from `indexOptions`; with a TEST ONLY `hook`, the projection checkpoint also fires
+ * `index-before-publish` (inside the rebuild, before its publish). `generation` reads the published generation
+ * (read-only); `ensure` runs `rebuildIndexUnlessCurrent` under the index writer lock (A-52 rule 1).
+ */
+async function erasureIndexPort(
+  ctx: Context, session: UnlockSession, id: string, index: typeof import('foundry-index'),
+  hook: ((point: 'index-before-publish') => void) | undefined,
+): Promise<ErasureIndex> {
+  const options = await indexOptions(ctx, session);
+  const base = options.projection ?? {};
+  const rebuildOptions: IndexStoreOptions = hook === undefined ? options : {
+    ...options,
+    projection: { ...base, checkpoint: (phase, position) => {
+      base.checkpoint?.(phase, position);
+      hook('index-before-publish');
+    } },
+  };
+  return {
+    generation: () => index.readIndexGeneration(ctx.paths.index, id),
+    ensure: isCurrent => index.rebuildIndexUnlessCurrent(rebuildOptions, isCurrent),
+  };
+}
+
 async function eraseCommand(ctx: Context): Promise<void> {
   const target = await erasureTargetOf(ctx);
   const profiles = await import('foundry-profiles');
@@ -1198,24 +1223,13 @@ async function eraseCommand(ctx: Context): Promise<void> {
   const secondCopy = await import('vault/second-copy');
   await keyed(ctx, async (session, id) => {
     await refuseOlderKeyring(ctx, session);
-    const options = await indexOptions(ctx, session);
     const checkpoint = ctx.hooks.eraseCheckpoint;
-    const base = options.projection ?? {};
-    const rebuildOptions: IndexStoreOptions = checkpoint === undefined ? options : {
-      ...options,
-      projection: { ...base, checkpoint: (phase, position) => {
-        base.checkpoint?.(phase, position);
-        checkpoint('index-before-publish');
-      } },
-    };
+    const port = await erasureIndexPort(ctx, session, id, index, checkpoint);
     stall(ctx.hooks);
     // R26-2: no read-only replay before the steps. The vault writer recovers inside step 1, the index writer inside
     // step 3, and the copies are counted afterwards.
     const result = profiles.eraseTarget(ctx.paths.vault, { session }, target, {
-      index: {
-        generation: () => index.readIndexGeneration(ctx.paths.index, id),
-        ensure: isCurrent => index.rebuildIndexUnlessCurrent(rebuildOptions, isCurrent),
-      },
+      index: port,
       copies: () => erasureCopiesOf(secondCopy, ctx, session, id),
       ...(checkpoint === undefined ? {} : { checkpoint }),
     });
@@ -1294,24 +1308,13 @@ async function redactCommand(ctx: Context): Promise<void> {
   const index = await import('foundry-index');
   await keyed(ctx, async (session, id) => {
     await refuseOlderKeyring(ctx, session);
-    const options = await indexOptions(ctx, session);
     const checkpoint = ctx.hooks.redactCheckpoint;
-    const base = options.projection ?? {};
-    const rebuildOptions: IndexStoreOptions = checkpoint === undefined ? options : {
-      ...options,
-      projection: { ...base, checkpoint: (phase, position) => {
-        base.checkpoint?.(phase, position);
-        checkpoint('index-before-publish');
-      } },
-    };
+    const port = await erasureIndexPort(ctx, session, id, index, checkpoint);
     stall(ctx.hooks);
     // A fresh credential was just read (never a key cache). The vault writer recovers inside step 1, the index writer
     // inside step 3.
     const result = profiles.redactEvents(ctx.paths.vault, { session }, seqs, {
-      index: {
-        generation: () => index.readIndexGeneration(ctx.paths.index, id),
-        ensure: isCurrent => index.rebuildIndexUnlessCurrent(rebuildOptions, isCurrent),
-      },
+      index: port,
       ...(checkpoint === undefined ? {} : { checkpoint }),
     });
     // R31-10: the disclosure follows the target kinds (byte refusal is promised only for item targets).
