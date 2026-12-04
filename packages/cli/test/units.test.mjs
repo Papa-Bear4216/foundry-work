@@ -15,6 +15,8 @@ import {
 } from '../dist/derive.js';
 import { CliError, debugText, errorLine, mapError } from '../dist/errors.js';
 import { acquireLock, isProcessAlive } from '../dist/lock.js';
+// A-51 (AR-2): the home lock's rank (tested at the end of this file).
+import { heldLockNames } from 'vault';
 import { LineEditor, readTwoSecrets, stripOneLineEnding } from '../dist/secrets.js';
 import { BIN, cleanEnv, scratch, stdinFile } from './helpers.mjs';
 import { closeSync, readdirSync } from 'node:fs';
@@ -608,4 +610,26 @@ test('stdin flags refuse a terminal on stdin: exit 1 with a usage line before an
   } finally {
     closeSync(fd);
   }
+});
+
+// A-51 (AR-2). TEST ONLY: lock files in a scratch folder.
+test('A-51: the home lock registers rank 1 in this (the supervisor) thread; a busy second take stays BUSY; release unregisters', t => {
+  const dir = scratch(t);
+  const path = join(dir, 'foundry.lock');
+  assert.deepEqual(heldLockNames(), []);
+  const held = acquireLock(path, 'import', () => assert.fail('no notice'));
+  try {
+    assert.deepEqual(heldLockNames(), ['home']);
+    assert.throws(() => acquireLock(path, 'search', () => {}), e => e.code === 'BUSY');
+    // Another home lock (another folder) while one is held: taken, released again, then the internal error.
+    const other = join(dir, 'other.lock');
+    assert.throws(() => acquireLock(other, 'search', () => {}), e => e.code === 'LOCK_ORDER');
+    assert.equal(existsSync(other), false, 'the second lock file is removed again');
+    assert.deepEqual(heldLockNames(), ['home']);
+  } finally {
+    held.release();
+  }
+  assert.deepEqual(heldLockNames(), []);
+  acquireLock(path, 'search', () => {}).release();
+  assert.deepEqual(heldLockNames(), []);
 });

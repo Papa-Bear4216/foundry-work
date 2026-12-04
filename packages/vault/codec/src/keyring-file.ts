@@ -4,6 +4,7 @@ import { closeSync, fsyncSync, openSync, readFileSync, readdirSync, renameSync, 
 import { basename, dirname, join } from 'node:path';
 import { platform } from 'node:process';
 import { DatabaseSync } from 'node:sqlite';
+import { rankedLock } from './lock-order.ts';
 
 function errorCode(error: unknown): string | undefined {
   return (error as { code?: string } | null)?.code;
@@ -56,7 +57,8 @@ function readExisting(path: string): Buffer | undefined {
 export function publishKeyring(path: string, next: Buffer, previous?: Buffer, beforeRename?: () => void): void {
   const directory = dirname(path);
   const prefix = basename(path) + '.pending-';
-  const lock = acquireWriterLock(path + '.lock.sqlite');
+  // A-51: the keyring-publish lock, rank 5 (always innermost).
+  const lock = rankedLock('keyring publish', () => acquireWriterLock(path + '.lock.sqlite'), 'close');
   try {
     for (const name of readdirSync(directory, { withFileTypes: true })) {
       if (name.isFile() && name.name.startsWith(prefix) && /^[0-9a-f]{32}$/u.test(name.name.slice(prefix.length))) {

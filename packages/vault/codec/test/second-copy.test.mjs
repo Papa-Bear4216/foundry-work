@@ -19,6 +19,8 @@ import {
   SecondCopyError, selectCopy, setLockErrorHookForTest, setSegmentEntryCapForTest, verifySecondCopy, writeCopyRegister,
 } from '../src/second-copy.ts';
 import { blob, cases, event, fixture, identity, keyId, keyringPath } from './vault-fixture.mjs';
+// A-51 (AR-2): the global lock order (tested at the end of this file).
+import { heldLockNames } from '../src/index.ts';
 
 const ntfs = () => ({ type: 'ntfs', method: 'injected' });
 const ID = 'a1'.repeat(16);
@@ -2062,4 +2064,38 @@ test('(P-2a r4 #2) prospectiveSealBounds computes exact prospective segment and 
   const sealId = newSealId();
   assert.doesNotThrow(() => assertSealFitsRegister(reg, ID, sealId, { segment: 1, keyringVersion: 9 }));
   assert.throws(() => assertSealFitsRegister(reg, ID, sealId, { segment: 1, keyringVersion: 10 }), { code: 'REGISTER', reason: 'too-large' });
+});
+
+// A-51 (AR-2). TEST ONLY: synthetic vaults in temporary folders.
+test('A-51: vault seal order passes: the drive lock, then the working vault writer under it; all released after', t => {
+  const vault = setup(t);
+  vault.append([event('TEST ONLY lock order one')], true);
+  vault.init();
+  assert.deepEqual(heldLockNames(), []);
+  const seen = [];
+  const { result } = vault.session({
+    checkpoint: name => { if (name === 'after-read-back' || name === 'after-keyring') seen.push([name, heldLockNames()]); },
+  });
+  assert.equal(result.head.segment, 1);
+  // The working vault writer (step 4) was taken and released under the drive lock; the drive lock stays until release.
+  assert.deepEqual(seen, [['after-read-back', ['drive']], ['after-keyring', ['drive']]]);
+  assert.deepEqual(heldLockNames(), []);
+});
+
+test('A-51: the working vault writer then a drive lock throws the internal error and leaves the drive unlocked', t => {
+  const vault = setup(t);
+  vault.append([event('TEST ONLY lock order two')], true);
+  vault.init();
+  const writer = VaultWriter.open(vault.working, vault.unlocked);
+  try {
+    assert.throws(() => openSecondCopySession(vault.working, vault.drive, { probe: ntfs, copyId: ID }),
+      { code: 'LOCK_ORDER', name: 'LockOrderError' });
+    assert.deepEqual(heldLockNames(), ['vault writer']);
+  } finally {
+    writer.release();
+  }
+  assert.deepEqual(heldLockNames(), []);
+  // No drive lock was taken: a session in the right order opens and seals at once.
+  assert.equal(vault.session().result.head.segment, 1);
+  assert.deepEqual(heldLockNames(), []);
 });

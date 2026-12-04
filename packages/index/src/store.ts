@@ -9,7 +9,7 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { platform } from 'node:process';
 import { DatabaseSync } from 'node:sqlite';
 import {
-  decodeKeyring, decodeVaultMetadata, openVaultReplay, retireIndexKey, stageIndexKey, unlockVault,
+  decodeKeyring, decodeVaultMetadata, openVaultReplay, rankedLock, retireIndexKey, stageIndexKey, unlockVault,
 } from 'vault';
 import type { Unlock, VaultCredential, VerifyOptions } from 'vault';
 import { assertIndexPolicy, IndexError, openSqlDriver, transaction } from './driver.ts';
@@ -118,8 +118,10 @@ function prepareStore(opts: IndexStoreOptions): Store {
 
 // The serialization lock lives in a separate file. Catalog transactions must
 // commit independently while the lock stays held across stage, publish and retire.
+// A-51: the index writer lock, rank 4 (after the vault writer, before a keyring publish).
 function openWriterLock(store: Store): SqlDriver {
-  return new DatabaseSync(join(store.directory, 'writer-lock.sqlite'), { timeout: 5000 });
+  return rankedLock('index writer', () => new DatabaseSync(join(store.directory, 'writer-lock.sqlite'), { timeout: 5000 }),
+    'close');
 }
 
 /**

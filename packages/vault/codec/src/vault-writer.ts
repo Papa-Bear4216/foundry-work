@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { canonical, check, integer, sha256 } from './bytes.ts';
 import { acquireWriterLock, renameWithRetry, syncDirectory } from './keyring-file.ts';
+import { rankedLock } from './lock-order.ts';
 import { blobId, collectionIdKey } from './keyring.ts';
 import { create } from './keys.ts';
 import { decodeVaultMetadata, encodeManifest, signingPublicKey, streamOrdinal } from './manifest.ts';
@@ -62,10 +63,15 @@ function initialize(directory: string, identity: VaultIdentity): void {
   syncDirectory(directory);
 }
 
+/** A-51: the working vault's writer lock, rank 3 (a second-copy target's lock is the drive lock instead). */
+function vaultWriterLock(directory: string) {
+  return rankedLock('vault writer', () => acquireWriterLock(join(directory, LOCK)), 'close');
+}
+
 /** Initialize the directory with an identity returned by V-2 key creation. */
 export function initializeVault(directory: string, identity: VaultIdentity): void {
   mkdirSync(directory, { recursive: true, mode: 0o700 });
-  const lock = acquireWriterLock(join(directory, LOCK));
+  const lock = vaultWriterLock(directory);
   try {
     initialize(directory, identity);
   } finally {
@@ -85,7 +91,7 @@ export function initializeVaultLocked(directory: string, identity: VaultIdentity
 /** Create the V-2 keyring and vault metadata. The returned recovery key is shown once by the caller. */
 export function createVault(directory: string, options: Parameters<typeof create>[1]) {
   mkdirSync(directory, { recursive: true, mode: 0o700 });
-  const lock = acquireWriterLock(join(directory, LOCK));
+  const lock = vaultWriterLock(directory);
   try {
     check(!statIfPresent(join(directory, VAULT_METADATA)), 'INVENTORY');
     prepareEmptyLayout(directory);
@@ -213,7 +219,7 @@ export class VaultWriter {
   }
 
   static open(directory: string, unlocked: UnlockedKeyring, options: VaultWriterOptions = {}): VaultWriter {
-    const lock = acquireWriterLock(join(directory, LOCK));
+    const lock = vaultWriterLock(directory);
     try {
       return new VaultWriter(directory, unlocked, options, lock);
     } catch (error) {

@@ -29,6 +29,7 @@
 import { closeSync, fsyncSync, lstatSync, openSync, unlinkSync, writeSync } from 'node:fs';
 import { hostname } from 'node:os';
 import process from 'node:process';
+import { rankedLock } from 'vault';
 import { CliError } from './errors.ts';
 import { errnoCode, fileErrorMessage, fixedFileError, NOT_REGULAR, readSmallRegularFile } from './files.ts';
 
@@ -170,11 +171,14 @@ function recoverStale(path: string, holder: LockInfo, info: LockInfo, hooks: Loc
  * becomes the fixed-text `IO` error (no path); a `CliError` passes unchanged.
  */
 export function acquireLock(path: string, command: string, notice: (line: string) => void, hooks: LockHooks = {}): HeldLock {
-  try {
-    return takeLock(path, command, notice, hooks);
-  } catch (error) {
-    throw fixedFileError(error);
-  }
+  // A-51: the home lock, rank 1, tracked by this (the supervisor) thread; a command's worker assumes it held.
+  return rankedLock('home', () => {
+    try {
+      return takeLock(path, command, notice, hooks);
+    } catch (error) {
+      throw fixedFileError(error);
+    }
+  }, 'release');
 }
 
 function takeLock(path: string, command: string, notice: (line: string) => void, hooks: LockHooks): HeldLock {

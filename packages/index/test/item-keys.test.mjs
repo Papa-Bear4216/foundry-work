@@ -11,6 +11,8 @@ import { generateSyntheticMbox, writeZipArchive } from 'importers/fixtures';
 import { openVaultReplay, readVaultRecord, VaultWriter } from 'vault';
 import { applyIncremental, initializeSchema, openItemKeyLookup, openSqlDriver, rebuildIndex, searchIndex, updateIndex } from '../dist/index.js';
 import { ids, note, syntheticVault, systemEvent, tombstone } from './fixture.mjs';
+// A-51 (AR-2): the global lock order (tested at the end of this file).
+import { heldLockNames } from 'vault';
 
 const MESSAGES = 10;
 const BATCH = 4; // 10 messages -> import batches of 4, 4 and 2: the vault is larger than one batch.
@@ -283,4 +285,29 @@ test('an index at schema version 1 is replaced by a rebuild that fills item_keys
   rebuildIndex(options);
   assert.equal(catalog(options).active, staged);
   assert.deepEqual(activeRows(vault, options), [itemKey(1), itemKey(2), itemKey(3)]);
+});
+
+// A-51 (AR-2). TEST ONLY: a synthetic vault and index.
+test('A-51: the index writer (an open lookup) then the vault writer throws the internal error; after close both work', t => {
+  const { vault, options } = fixture(t);
+  vault.write(writer => note(writer, 'one', 'TEST ONLY one', { body: { item_key: itemKey(1) } }));
+  updateIndex(options);
+  assert.deepEqual(heldLockNames(), []);
+  const lookup = openItemKeyLookup(options);
+  try {
+    assert.deepEqual(heldLockNames(), ['index writer']);
+    assert.throws(() => vault.write(() => assert.fail('TEST ONLY not reached')), { code: 'LOCK_ORDER', name: 'LockOrderError' });
+    assert.deepEqual(heldLockNames(), ['index writer']);
+  } finally {
+    lookup.close();
+  }
+  assert.deepEqual(heldLockNames(), []);
+  // The right order: the vault writer, then the index writer under it (the import path).
+  vault.write(writer => {
+    note(writer, 'two', 'TEST ONLY two', { body: { item_key: itemKey(2) } });
+    assert.throws(() => openItemKeyLookup(options), { code: 'PROJECTION' }); // stale: taken and released in order
+    assert.deepEqual(heldLockNames(), ['vault writer']);
+  });
+  assert.equal(updateIndex(options).lastEventSeq, 2);
+  assert.deepEqual(heldLockNames(), []);
 });
