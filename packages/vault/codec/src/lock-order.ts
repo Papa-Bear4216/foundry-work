@@ -16,7 +16,8 @@
  * at each caller through `rankedLock`, never inside it.
  *
  * Tracking is per thread: module state is per thread in Node, and the CLI runs a command in a worker thread. The CLI
- * supervisor thread tracks the home lock itself; the worker starts with `assumeLockHeld('home')`.
+ * supervisor thread tracks the home lock itself and passes its real state to the worker (AR2-F2): the worker calls
+ * `assumeLockHeld('home')` only when the supervisor holds the home lock for that run.
  *
  * AR2-F1: the check runs BEFORE any file-system call. A request is refused when a held lock has a HIGHER rank, or the
  * SAME rank for ranks 2 to 5; nothing is opened or created then. The home lock (rank 1) is exempt from the equal-rank

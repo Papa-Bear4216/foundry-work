@@ -100,6 +100,8 @@ export interface TestHooks {
   leakHandle?: boolean;
   /** Throw a plain Error whose message quotes every secret (proves crash text never carries a secret). */
   throwWithSecret?: boolean;
+  /** AR2-F2, worker only: report the locks the worker thread records as held when it starts (one stderr line). */
+  reportHeldLocks?: boolean;
   /** `init`: fail after the vault is built in its temporary folder, before the rename to `H/vault`. */
   failBeforeInitRename?: boolean;
   /**

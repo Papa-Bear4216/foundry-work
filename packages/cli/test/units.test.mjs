@@ -17,6 +17,8 @@ import { CliError, debugText, errorLine, mapError } from '../dist/errors.js';
 import { acquireLock, isProcessAlive } from '../dist/lock.js';
 // A-51 (AR-2): the home lock's rank (tested at the end of this file).
 import { heldLockNames } from 'vault';
+// AR2-F2: the worker's home-lock state, through the real worker entry point.
+import { initVault, PASSPHRASE, runWorker, takeoutFolder } from './helpers.mjs';
 import { LineEditor, readTwoSecrets, stripOneLineEnding } from '../dist/secrets.js';
 import { BIN, cleanEnv, scratch, stdinFile } from './helpers.mjs';
 import { closeSync, readdirSync } from 'node:fs';
@@ -632,4 +634,29 @@ test('A-51: the home lock registers rank 1 in this (the supervisor) thread; a bu
   assert.deepEqual(heldLockNames(), []);
   acquireLock(path, 'search', () => {}).release();
   assert.deepEqual(heldLockNames(), []);
+});
+
+// AR2-F2. TEST ONLY: a synthetic home and Takeout folder in a scratch folder.
+test('A-51, AR2-F2: the worker records home as held only when the supervisor holds the home lock for that run', async t => {
+  const dir = scratch(t);
+  const { home } = await initVault(dir);
+  const hooks = { reportHeldLocks: true };
+  const stdin = `${PASSPHRASE}\n`;
+  const reported = text => [...text.matchAll(/TEST ONLY held locks: (\S+)/gu)].map(match => match[1]);
+  // A command that takes the home lock: the worker records rank 1 as held.
+  const { folder } = await takeoutFolder(dir);
+  const imported = await runWorker(dir, ['import', folder, '--vault', home, '--passphrase-stdin'], { stdin, hooks });
+  assert.equal(imported.code, 0, imported.stderr);
+  assert.deepEqual(reported(imported.stderr), ['home']);
+  // Commands that run without the home lock: nothing is recorded.
+  for (const argv of [['erase', 'status', 'partner'], ['redact', 'status', '1']]) {
+    const status = await runWorker(dir, [...argv, '--vault', home, '--passphrase-stdin'], { stdin, hooks });
+    assert.deepEqual(reported(status.stderr), ['none'], argv.join(' '));
+  }
+  // The seal preflight runs in a worker before the home lock (here it stops there: no drive).
+  const sealed = await runWorker(dir, ['vault', 'seal', join(dir, 'no-drive'), '--vault', home, '--passphrase-stdin'],
+    { stdin, hooks });
+  assert.notEqual(sealed.code, 0);
+  assert.deepEqual(reported(sealed.stderr), ['none'], 'the preflight worker');
+  assert.deepEqual(heldLockNames(), [], 'the supervisor released the home lock after each run');
 });
