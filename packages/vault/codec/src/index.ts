@@ -10,6 +10,8 @@ export {
   changePassphrase, create, rekeyAll, resetPassphrase, unlockByPassphrase, unlockByRecovery, unlockVault,
 } from './keys.ts';
 export type { RekeyHandoff } from './keys.ts';
+export { assumeLockHeld, heldLockNames, LOCK_RANKS, LockOrderError, rankedLock } from './lock-order.ts';
+export type { LockName } from './lock-order.ts';
 export { decodeRecoveryKey } from './recovery.ts';
 export { guardSecretInput, readSecretFromFd } from './secret-input.ts';
 export { createVault, initializeVault, VaultWriter } from './vault-writer.ts';

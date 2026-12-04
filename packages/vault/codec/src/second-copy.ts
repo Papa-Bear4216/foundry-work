@@ -60,6 +60,7 @@ import { chainAnchor } from './anchor.ts';
 import { collectionKeyId } from './collection-keys.ts';
 import type { Unlock } from './keyring.ts';
 import { acquireWriterLock, renameWithRetry, syncDirectory } from './keyring-file.ts';
+import { LockOrderError, rankedLock } from './lock-order.ts';
 import { checkManifestLink, checkManifestRecords, decodeManifest, GENESIS_HASH } from './manifest.ts';
 import type { ChainPosition, ManifestFile } from './manifest.ts';
 import { StreamScanner } from './record-file.ts';
@@ -2024,8 +2025,10 @@ function writableProbe(target: string): void {
 
 function takeTargetLock(target: string) {
   try {
-    return acquireWriterLock(join(target, LOCK));
+    // A-51: the drive lock, rank 2 (also the target's own vault writer lock: same file).
+    return rankedLock('drive', () => acquireWriterLock(join(target, LOCK)), 'close');
   } catch (error) {
+    if (error instanceof LockOrderError) throw error;
     if (READ_ONLY_CODES.includes(errorCode(error) ?? '')) throw new SecondCopyError('WRITE_PROTECTED');
     const message = error instanceof Error ? error.message : '';
     // node:sqlite reports a read-only medium as ERR_SQLITE_ERROR, not as an errno code.

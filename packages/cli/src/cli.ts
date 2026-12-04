@@ -243,7 +243,10 @@ interface WorkerHandle {
   worker?: Worker;
 }
 
-function runInWorker(request: CommandRequest, hooks: TestHooks, io: CommandIo, handle: WorkerHandle): Promise<number> {
+/** AR2-F2: `homeLockHeld` is whether this (the supervisor) thread holds the home lock for this run. */
+function runInWorker(
+  request: CommandRequest, hooks: TestHooks, io: CommandIo, handle: WorkerHandle, homeLockHeld: boolean,
+): Promise<number> {
   const transferList: ArrayBuffer[] = [];
   for (const bytes of [request.secrets.passphrase, request.secrets.recoveryKey, request.secrets.newPassphrase]) {
     if (bytes && bytes.byteLength > 0) transferList.push(bytes.buffer as ArrayBuffer);
@@ -251,7 +254,7 @@ function runInWorker(request: CommandRequest, hooks: TestHooks, io: CommandIo, h
   return new Promise(resolvePromise => {
     let code: number | undefined;
     const worker = new Worker(new URL('./worker.js', import.meta.url), {
-      workerData: { request, hooks }, transferList, stdin: false,
+      workerData: { request, hooks, homeLockHeld }, transferList, stdin: false,
       // Bound V8 old-gen growth inside the worker on large-RAM hosts (e.g. 1 GiB import/rebuild on glibc).
       resourceLimits: { maxOldGenerationSizeMb: 80 },
     });
@@ -407,7 +410,7 @@ export async function runCli(argv: readonly string[], options: RunOptions = {}):
     if (run.command === 'vault seal' || run.command === 'vault session') {
       // R19-7: the keyless, read-only drive check runs before the working-home lock and before any probe file.
       const checked = { ...request, preflight: true };
-      const code = options.inline ? await executeCommand(checked, io, options.testHooks) : await runInWorker(checked, options.testHooks ?? {}, io, handle);
+      const code = options.inline ? await executeCommand(checked, io, options.testHooks) : await runInWorker(checked, options.testHooks ?? {}, io, handle, lock !== undefined);
       if (code !== 0 || finished) return code === 0 ? 2 : code;
     }
     // R33-2 (A-49): `redact status` and `erase status` create, change, rename and delete NO file in the home: no lock
@@ -428,7 +431,7 @@ export async function runCli(argv: readonly string[], options: RunOptions = {}):
     pendingPrompt = undefined;
     request.credential = isKeyed(run.command) ? credential : undefined;
     if (finished) return 2;
-    return options.inline ? executeCommand(request, io, options.testHooks) : runInWorker(request, options.testHooks ?? {}, io, handle);
+    return options.inline ? executeCommand(request, io, options.testHooks) : runInWorker(request, options.testHooks ?? {}, io, handle, lock !== undefined);
   };
   const report = (error: unknown): number => {
     const mapped = mapError(error);

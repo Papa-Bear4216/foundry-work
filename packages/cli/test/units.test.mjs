@@ -15,6 +15,12 @@ import {
 } from '../dist/derive.js';
 import { CliError, debugText, errorLine, mapError } from '../dist/errors.js';
 import { acquireLock, isProcessAlive } from '../dist/lock.js';
+// A-51 (AR-2): the home lock's rank (tested at the end of this file).
+import { heldLockNames } from 'vault';
+// AR2-F3: a forced lock-order violation through the supervisor.
+import { rankedLock } from 'vault';
+// AR2-F2: the worker's home-lock state, through the real worker entry point.
+import { initVault, PASSPHRASE, runWorker, takeoutFolder } from './helpers.mjs';
 import { LineEditor, readTwoSecrets, stripOneLineEnding } from '../dist/secrets.js';
 import { BIN, cleanEnv, scratch, stdinFile } from './helpers.mjs';
 import { closeSync, readdirSync } from 'node:fs';
@@ -608,4 +614,117 @@ test('stdin flags refuse a terminal on stdin: exit 1 with a usage line before an
   } finally {
     closeSync(fd);
   }
+});
+
+// A-51 (AR-2). TEST ONLY: lock files in a scratch folder.
+test('A-51: the home lock registers rank 1 in this (the supervisor) thread; a busy second take stays BUSY; a second home is allowed', t => {
+  const dir = scratch(t);
+  const path = join(dir, 'foundry.lock');
+  assert.deepEqual(heldLockNames(), []);
+  const held = acquireLock(path, 'import', () => assert.fail('no notice'));
+  try {
+    assert.deepEqual(heldLockNames(), ['home']);
+    assert.throws(() => acquireLock(path, 'search', () => {}), e => e.code === 'BUSY');
+    // AR2-F1: another home (another folder) while one is held: allowed, the home rank is exempt from the equal-rank check.
+    const other = acquireLock(join(dir, 'other.lock'), 'search', () => {});
+    assert.deepEqual(heldLockNames(), ['home']);
+    other.release();
+    assert.deepEqual(heldLockNames(), ['home']);
+  } finally {
+    held.release();
+  }
+  assert.deepEqual(heldLockNames(), []);
+  acquireLock(path, 'search', () => {}).release();
+  assert.deepEqual(heldLockNames(), []);
+});
+
+// AR2-F2. TEST ONLY: a synthetic home and Takeout folder in a scratch folder.
+test('A-51, AR2-F2: the worker records home as held only when the supervisor holds the home lock for that run', async t => {
+  const dir = scratch(t);
+  const { home } = await initVault(dir);
+  const hooks = { reportHeldLocks: true };
+  const stdin = `${PASSPHRASE}\n`;
+  const reported = text => [...text.matchAll(/TEST ONLY held locks: (\S+)/gu)].map(match => match[1]);
+  // A command that takes the home lock: the worker records rank 1 as held.
+  const { folder } = await takeoutFolder(dir);
+  const imported = await runWorker(dir, ['import', folder, '--vault', home, '--passphrase-stdin'], { stdin, hooks });
+  assert.equal(imported.code, 0, imported.stderr);
+  assert.deepEqual(reported(imported.stderr), ['home']);
+  // Commands that run without the home lock: nothing is recorded.
+  for (const argv of [['erase', 'status', 'partner'], ['redact', 'status', '1']]) {
+    const status = await runWorker(dir, [...argv, '--vault', home, '--passphrase-stdin'], { stdin, hooks });
+    assert.deepEqual(reported(status.stderr), ['none'], argv.join(' '));
+  }
+  // The seal preflight runs in a worker before the home lock (here it stops there: no drive).
+  const sealed = await runWorker(dir, ['vault', 'seal', join(dir, 'no-drive'), '--vault', home, '--passphrase-stdin'],
+    { stdin, hooks });
+  assert.notEqual(sealed.code, 0);
+  assert.deepEqual(reported(sealed.stderr), ['none'], 'the preflight worker');
+  assert.deepEqual(heldLockNames(), [], 'the supervisor released the home lock after each run');
+});
+
+// AR2-F3. TEST ONLY: synthetic homes in a scratch folder.
+test('A-51, AR2-F3: a second home while the supervisor holds the first works; a real order violation is INTERNAL, not IO', async t => {
+  const dir = scratch(t);
+  for (const name of ['a', 'b']) mkdirSync(join(dir, name));
+  const first = await initVault(join(dir, 'a'));
+  const second = await initVault(join(dir, 'b'));
+  // The reviewer's scenario: this thread (the supervisor) holds the first home's lock; `vault verify` on the second
+  // home takes the second home's lock (rank 1 is exempt from the equal-rank check) and succeeds.
+  const held = acquireLock(join(first.home, 'foundry.lock'), 'import', () => assert.fail('no notice'));
+  try {
+    const verified = await runWorker(dir, ['vault', 'verify', '--vault', second.home]);
+    assert.equal(verified.code, 0, verified.stderr);
+  } finally {
+    held.release();
+  }
+  // A forced real violation: this thread holds a higher rank, so the supervisor's home lock request is refused.
+  const scratchLock = rankedLock('index writer', () => ({ close() {} }), 'close');
+  try {
+    const refused = await runWorker(dir, ['vault', 'verify', '--vault', second.home]);
+    assert.equal(refused.code, 2);
+    assert.match(refused.stderr, /\[INTERNAL\]/u);
+    assert.doesNotMatch(refused.stderr, /\[IO\]/u);
+    assert.equal(existsSync(join(second.home, 'foundry.lock')), false, 'no home lock file was created');
+  } finally {
+    scratchLock.close();
+  }
+  assert.deepEqual(heldLockNames(), []);
+});
+
+// AR2-F6. TEST ONLY: a synthetic home and a synthetic stale lock in a scratch folder.
+test('A-51, AR2-F6: a real order violation raised from the stderr callback during stale-lock recovery is INTERNAL, not IO', async t => {
+  const dir = scratch(t);
+  mkdirSync(join(dir, 'home'));
+  const { home } = await initVault(join(dir, 'home'));
+  const stale = { pid: deadPid(), command: 'import', started: '2026-01-01T00:00:00.000Z', host: hostname() };
+  writeFileSync(join(home, 'foundry.lock'), JSON.stringify(stale));
+  // The reviewer's scenario: the programmatic stderr callback receives the recovery notice and, in it, a real lock
+  // order violation happens (an index writer is held, then a vault writer is requested).
+  let violations = 0;
+  let stderr = '';
+  const err = text => {
+    stderr += text;
+    if (!/recovered a stale lock/u.test(text)) return;
+    violations += 1;
+    const index = rankedLock('index writer', () => ({ close() {} }), 'close');
+    try {
+      rankedLock('vault writer', () => assert.fail('the physical lock is never taken'), 'close');
+    } finally {
+      index.close();
+    }
+  };
+  const fd = stdinFile(dir, '');
+  let code;
+  try {
+    code = await runCli(['vault', 'verify', '--vault', home], { stdinFd: fd, env: cleanEnv({}), stdout: () => {}, stderr: err });
+  } finally {
+    closeSync(fd);
+  }
+  assert.equal(violations, 1, 'the notice reached the callback once');
+  assert.equal(code, 2);
+  assert.match(stderr, /\[INTERNAL\]/u);
+  assert.doesNotMatch(stderr, /\[IO\]/u);
+  assert.equal(existsSync(join(home, 'foundry.lock.recover')), false, 'no recovery file is left');
+  assert.deepEqual(heldLockNames(), []);
 });

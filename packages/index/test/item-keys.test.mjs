@@ -11,6 +11,8 @@ import { generateSyntheticMbox, writeZipArchive } from 'importers/fixtures';
 import { openVaultReplay, readVaultRecord, VaultWriter } from 'vault';
 import { applyIncremental, initializeSchema, openItemKeyLookup, openSqlDriver, rebuildIndex, searchIndex, updateIndex } from '../dist/index.js';
 import { ids, note, syntheticVault, systemEvent, tombstone } from './fixture.mjs';
+// A-51 (AR-2): the global lock order (tested at the end of this file).
+import { heldLockNames } from 'vault';
 
 const MESSAGES = 10;
 const BATCH = 4; // 10 messages -> import batches of 4, 4 and 2: the vault is larger than one batch.
@@ -61,31 +63,38 @@ function vaultItemKeys(vault) {
   }
 }
 
+/**
+ * The CLI pattern (A-51, `commands.ts:687` then `:698`): the vault writer first, then, with `extra.lookup` (index
+ * options), the index lookup under it; the lookup is closed in finally before the writer is released.
+ */
 async function importMail(vault, zipPath, extra = {}) {
   const unlocked = vault.unlock();
   const archive = await openArchive(zipPath);
   const writer = VaultWriter.open(vault.directory, unlocked);
+  let itemKeys;
   try {
+    itemKeys = extra.lookup === undefined ? undefined : openItemKeyLookup(extra.lookup);
     return await importArchive({
       archive, writer, importers: [mailImporter], resolveCollectionKeyId: () => ids.live,
       vaultDir: vault.directory, unlocked, readVaultRecord: extra.readVaultRecord ?? readVaultRecord,
-      batchMaxItems: BATCH, itemKeys: extra.itemKeys,
+      batchMaxItems: BATCH, itemKeys,
     });
   } finally {
-    writer.release();
-    await archive.close();
-    unlocked.masterKey.fill(0);
-    for (const key of unlocked.keys.values()) key.fill(0);
-  }
-}
-
-/** Opens the index lookup, runs `work`, and closes the lookup in finally (the CLI pattern). */
-async function withLookup(options, work) {
-  const lookup = openItemKeyLookup(options);
-  try {
-    return await work(lookup);
-  } finally {
-    lookup.close();
+    // AR2-F4: nested as the CLI does (commands.ts), so each later step runs even if an earlier one throws.
+    try {
+      itemKeys?.close();
+    } finally {
+      try {
+        writer.release();
+      } finally {
+        try {
+          await archive.close();
+        } finally {
+          unlocked.masterKey.fill(0);
+          for (const key of unlocked.keys.values()) key.fill(0);
+        }
+      }
+    }
   }
 }
 
@@ -95,7 +104,7 @@ test('index-backed lookup: an import larger than one batch is recorded durably a
   await writeZipArchive(zipPath, [{ path: 'Takeout/Mail/All mail.mbox', data: generateSyntheticMbox(MESSAGES, 4242), compression: 'deflate' }]);
   updateIndex(options); // empty vault: the CLI runs this catch-up update before every import
 
-  const first = await withLookup(options, lookup => importMail(vault, zipPath, { itemKeys: lookup }));
+  const first = await importMail(vault, zipPath, { lookup: options });
   assert.equal(first.totalItemsImported, MESSAGES);
   // R32-1: the lookup wrote the keys into the open generation as PENDING (ahead of the index checkpoint); they
   // persist after close and equal the keys stored in the vault, before any index update has run.
@@ -110,7 +119,7 @@ test('index-backed lookup: an import larger than one batch is recorded durably a
 
   // Second import: a reopened lookup knows every key, so nothing is added and the vault is never scanned.
   const reader = () => assert.fail('loadExistingItemKeys must not run when itemKeys is given');
-  const second = await withLookup(options, lookup => importMail(vault, zipPath, { itemKeys: lookup, readVaultRecord: reader }));
+  const second = await importMail(vault, zipPath, { lookup: options, readVaultRecord: reader });
   assert.equal(second.totalItemsImported, 0);
   assert.equal(second.totalItemsSkipped, MESSAGES);
   assert.deepEqual(vaultItemKeys(vault), stored);
@@ -286,4 +295,29 @@ test('an index at schema version 1 is replaced by a rebuild that fills item_keys
   rebuildIndex(options);
   assert.equal(catalog(options).active, staged);
   assert.deepEqual(activeRows(vault, options), [itemKey(1), itemKey(2), itemKey(3)]);
+});
+
+// A-51 (AR-2). TEST ONLY: a synthetic vault and index.
+test('A-51: the index writer (an open lookup) then the vault writer throws the internal error; after close both work', t => {
+  const { vault, options } = fixture(t);
+  vault.write(writer => note(writer, 'one', 'TEST ONLY one', { body: { item_key: itemKey(1) } }));
+  updateIndex(options);
+  assert.deepEqual(heldLockNames(), []);
+  const lookup = openItemKeyLookup(options);
+  try {
+    assert.deepEqual(heldLockNames(), ['index writer']);
+    assert.throws(() => vault.write(() => assert.fail('TEST ONLY not reached')), { code: 'LOCK_ORDER', name: 'LockOrderError' });
+    assert.deepEqual(heldLockNames(), ['index writer']);
+  } finally {
+    lookup.close();
+  }
+  assert.deepEqual(heldLockNames(), []);
+  // The right order: the vault writer, then the index writer under it (the import path).
+  vault.write(writer => {
+    note(writer, 'two', 'TEST ONLY two', { body: { item_key: itemKey(2) } });
+    assert.throws(() => openItemKeyLookup(options), { code: 'PROJECTION' }); // stale: taken and released in order
+    assert.deepEqual(heldLockNames(), ['vault writer']);
+  });
+  assert.equal(updateIndex(options).lastEventSeq, 2);
+  assert.deepEqual(heldLockNames(), []);
 });

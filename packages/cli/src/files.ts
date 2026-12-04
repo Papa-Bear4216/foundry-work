@@ -15,6 +15,7 @@ import { Buffer } from 'node:buffer';
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync } from 'node:fs';
 import { resolve, sep } from 'node:path';
 import process from 'node:process';
+import { LockOrderError } from 'vault';
 import { CliError } from './errors.ts';
 
 /** The fixed message for a file-system failure of the home folder, the lock or the recovery file. */
@@ -40,11 +41,15 @@ export function fixedFileError(error: unknown): CliError {
   return new CliError('IO', fileErrorMessage(errnoCode(error) ?? 'unknown error'));
 }
 
-/** Run `work`; a file-system error it throws becomes the fixed-text error. */
+/**
+ * Run `work`; a file-system error it throws becomes the fixed-text error. AR2-F3: a lock-order error (A-51) passes
+ * unchanged, so it keeps its INTERNAL classification and is never reported as IO.
+ */
 export function withFixedFileErrors<T>(work: () => T): T {
   try {
     return work();
   } catch (error) {
+    if (error instanceof LockOrderError) throw error;
     throw fixedFileError(error);
   }
 }

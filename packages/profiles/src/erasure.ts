@@ -20,7 +20,9 @@
  *
  * R26-2 crash rule: each step's "done" check runs only after the matching writer has recovered and under its lock
  * (the vault writer for steps 1 and 2; the index writer for step 3, whose catalog is opened for writing so SQLite rolls
- * back a hot journal first). Step 2 starts only after step 1 is durable: an event reused from an earlier, interrupted
+ * back a hot journal first). The lock order is not a convention here: it is the global order of A-51, defined and
+ * enforced at run time in the codec's `lock-order.ts` (the vault writer is released before the index writer is taken).
+ * Step 2 starts only after step 1 is durable: an event reused from an earlier, interrupted
  * run is synced (its open stream files and folders) under the vault writer lock first. The second copies are counted
  * only after the steps; a register that cannot be read gives "copies not counted", never a failed erase.
  * `erasureStatus` never recovers or writes: an interrupted seal or a hot index catalog journal gives "recovery needed"

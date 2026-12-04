@@ -13,6 +13,13 @@ import {
 import { formatRecoveryKey } from '../src/recovery.ts';
 import { checkFrameSize, FRAME_OVERHEAD } from '../src/record.ts';
 import { blob, cases, event, fixture, identity, keyId, keyringPath, unlockFixture, writable } from './vault-fixture.mjs';
+import { inContenderThread } from './vault-fixture.mjs';
+// A-51 (AR-2): the global lock order (tested at the end of this file).
+import { existsSync as lockFileExists, readdirSync } from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
+import { Worker } from 'node:worker_threads';
+import { heldLockNames, LockOrderError, rankedLock } from '../src/index.ts';
+import { acquireWriterLock } from '../src/keyring-file.ts';
 
 function makeVault(t) {
   const temp = mkdtempDisposableSync(join(tmpdir(), 'foundry-vault-'));
@@ -427,8 +434,13 @@ test('a replayed prior HEAD without an interrupted seal is refused by the writer
 
 test('a second writer cannot enter while the vault lock is held', t => {
   const { directory, unlocked } = makeVault(t);
+  // A-51 / AR2-F1: the second writer is a real contender in another thread (the same thread is refused LOCK_ORDER).
+  const secondWriter = () => inContenderThread(`async ({ moduleUrl, directory }) => {
+    const codec = await import(moduleUrl);
+    codec.VaultWriter.open(directory, {}).release();
+  }`, { moduleUrl: new URL('../src/index.ts', import.meta.url).href, directory });
   withWriter(directory, unlocked, () => {
-    assert.throws(() => VaultWriter.open(directory, unlocked), /database is locked/u);
+    assert.throws(() => secondWriter(), /database is locked/u);
   });
   withWriter(directory, unlocked, writer => assert.equal(writer.closeSegment().segment, 0));
 });
@@ -542,5 +554,187 @@ test('killed appends and seals recover without losing closed history', async t =
         assert.equal(verifyVault(directory).position.lastEventSequence, expectedSequence);
       });
     }
+  }
+});
+
+// A-51 (AR-2). TEST ONLY: synthetic vaults and lock files in temporary folders.
+const LOCK_ORDER = { code: 'LOCK_ORDER', name: 'LockOrderError' };
+const homeStandIn = () => rankedLock('home', () => ({ release() {} }), 'release');
+const sqliteLock = (name, path) => rankedLock(name, () => acquireWriterLock(path), 'close');
+
+test('A-51: the five locks taken in the global order work, and each release unregisters its rank', t => {
+  const { directory, unlocked } = makeVault(t);
+  const scratch = mkdtempDisposableSync(join(tmpdir(), 'foundry-lock-order-'));
+  t.after(() => scratch.remove());
+  assert.deepEqual(heldLockNames(), []);
+  const home = homeStandIn();
+  const drive = sqliteLock('drive', join(scratch.path, 'drive.lock.sqlite'));
+  const writer = VaultWriter.open(directory, unlocked);
+  const index = rankedLock('index writer', () => new DatabaseSync(join(scratch.path, 'index.lock.sqlite')), 'close');
+  const publish = sqliteLock('keyring publish', join(scratch.path, 'keyring.lock.sqlite'));
+  assert.deepEqual(heldLockNames(), ['home', 'drive', 'vault writer', 'index writer', 'keyring publish']);
+  publish.close();
+  index.close();
+  writer.release();
+  assert.deepEqual(heldLockNames(), ['home', 'drive']);
+  drive.close();
+  home.release();
+  home.release(); // idempotent: nothing left to unregister
+  assert.deepEqual(heldLockNames(), []);
+});
+
+test('A-51: index writer then vault writer throws the internal error and leaves no vault lock file', t => {
+  const scratch = mkdtempDisposableSync(join(tmpdir(), 'foundry-lock-order-'));
+  t.after(() => scratch.remove());
+  const index = rankedLock('index writer', () => new DatabaseSync(join(scratch.path, 'index.lock.sqlite')), 'close');
+  const directory = join(scratch.path, 'vault');
+  try {
+    assert.throws(() => createVault(directory, { passphrase: 'TEST ONLY lock order' }), error =>
+      error instanceof LockOrderError && error.code === 'LOCK_ORDER'
+      && error.message === 'Internal error: lock order violated: the vault writer lock (rank 3) was requested while '
+        + 'the index writer lock (rank 4) is held. The order is home, drive, vault writer, index writer, keyring publish.');
+    assert.equal(lockFileExists(join(directory, '.writer.lock.sqlite')), false, 'no vault writer lock file');
+    assert.equal(lockFileExists(join(directory, 'VAULT.json')), false);
+    assert.equal(lockFileExists(directory), false, 'AR2-F5: the fresh destination folder is removed');
+    assert.deepEqual(heldLockNames(), ['index writer']);
+  } finally {
+    index.close();
+  }
+  assert.deepEqual(heldLockNames(), []);
+});
+
+test('A-51: a lock released in finally after an error is unregistered; a later acquisition in order works', t => {
+  const { directory, unlocked } = makeVault(t);
+  const failure = new Error('TEST ONLY failure under the writer');
+  assert.throws(() => withWriter(directory, unlocked, () => { throw failure; }), error => error === failure);
+  assert.deepEqual(heldLockNames(), []);
+  const home = homeStandIn();
+  try {
+    withWriter(directory, unlocked, writer => {
+      assert.deepEqual(heldLockNames(), ['home', 'vault writer']);
+      writer.appendBatch([event(1)]);
+    });
+  } finally {
+    home.release();
+  }
+  assert.deepEqual(heldLockNames(), []);
+});
+
+test('A-51, AR2-F1: a same-file and a fresh-path vault writer retry throw LOCK_ORDER at once and create no file', t => {
+  const first = makeVault(t);
+  const scratch = mkdtempDisposableSync(join(tmpdir(), 'foundry-lock-order-'));
+  t.after(() => scratch.remove());
+  const fresh = join(scratch.path, 'fresh');
+  withWriter(first.directory, first.unlocked, () => {
+    const before = readdirSync(first.directory).sort();
+    const started = Date.now();
+    assert.throws(() => VaultWriter.open(first.directory, first.unlocked), LOCK_ORDER);
+    assert.ok(Date.now() - started < 1000, 'no wait for the SQLite busy timeout');
+    assert.deepEqual(readdirSync(first.directory).sort(), before, 'the same-file retry creates nothing');
+    assert.throws(() => createVault(fresh, { passphrase: 'TEST ONLY lock order' }), LOCK_ORDER);
+    // AR2-F5: createVault removes the fresh folder it made when the lock is refused.
+    assert.equal(lockFileExists(fresh), false, 'the fresh-path retry leaves no folder');
+    assert.deepEqual(heldLockNames(), ['vault writer']);
+  });
+  assert.deepEqual(heldLockNames(), []);
+});
+
+test('A-51, AR2-F5: a refused createVault removes only the empty folders it made', t => {
+  const scratch = mkdtempDisposableSync(join(tmpdir(), 'foundry-lock-order-'));
+  t.after(() => scratch.remove());
+  const existing = join(scratch.path, 'existing');
+  mkdirSync(existing);
+  const nested = join(scratch.path, 'outer', 'middle', 'vault');
+  const index = rankedLock('index writer', () => new DatabaseSync(join(scratch.path, 'index.lock.sqlite')), 'close');
+  try {
+    assert.throws(() => createVault(nested, { passphrase: 'TEST ONLY lock order' }), LOCK_ORDER);
+    assert.equal(lockFileExists(join(scratch.path, 'outer')), false, 'every folder this call made is removed');
+    assert.throws(() => createVault(existing, { passphrase: 'TEST ONLY lock order' }), LOCK_ORDER);
+    assert.deepEqual(readdirSync(existing), [], 'a folder that existed before the call is kept, and stays empty');
+    // AR-2 review r3: an EMPTY folder that existed before the call, above the folders the call makes, is kept.
+    const emptyAncestor = join(scratch.path, 'empty-ancestor');
+    mkdirSync(emptyAncestor);
+    assert.throws(() => createVault(join(emptyAncestor, 'new', 'vault'), { passphrase: 'TEST ONLY lock order' }), LOCK_ORDER);
+    assert.ok(lockFileExists(emptyAncestor), 'the empty pre-existing ancestor is kept');
+    assert.deepEqual(readdirSync(emptyAncestor), [], 'every folder this call made below it is removed');
+    assert.ok(lockFileExists(join(scratch.path, 'index.lock.sqlite')), 'folders above the call are kept');
+  } finally {
+    index.close();
+  }
+  assert.deepEqual(heldLockNames(), []);
+});
+
+test('A-51, AR2-F1: the home rank is exempt from the equal-rank check (two homes in one thread)', () => {
+  const first = homeStandIn();
+  const second = homeStandIn();
+  assert.deepEqual(heldLockNames(), ['home']);
+  first.release();
+  assert.deepEqual(heldLockNames(), ['home'], 'the second home is still held');
+  second.release();
+  assert.deepEqual(heldLockNames(), []);
+});
+
+test('A-51, AR2-F1: a contender in another worker thread still gets the ordinary SQLite busy error', async t => {
+  const { directory, unlocked } = makeVault(t);
+  // The writer stays open across the await (withWriter would release it when the async callback returns its promise).
+  const writer = VaultWriter.open(directory, unlocked);
+  try {
+    const moduleUrl = new URL('../src/index.ts', import.meta.url).href;
+    const worker = new Worker(`
+      const { parentPort, workerData } = require('node:worker_threads');
+      (async () => {
+        const codec = await import(workerData.moduleUrl);
+        try {
+          codec.VaultWriter.open(workerData.directory, {});
+          parentPort.postMessage({ outcome: 'opened' });
+        } catch (error) {
+          parentPort.postMessage({ outcome: 'refused', name: error.name, code: error.code, busy: /locked|busy/iu.test(error.message) });
+        }
+      })().catch(error => parentPort.postMessage({ outcome: 'crashed', message: String(error) }));
+    `, { eval: true, workerData: { moduleUrl, directory } });
+    const [message] = await once(worker, 'message');
+    await once(worker, 'exit');
+    assert.equal(message.outcome, 'refused');
+    assert.notEqual(message.code, 'LOCK_ORDER');
+    assert.notEqual(message.name, 'LockOrderError');
+    assert.equal(message.busy, true, 'the real lock refused it as busy');
+  } finally {
+    writer.release();
+  }
+  assert.deepEqual(heldLockNames(), []);
+});
+
+test('A-51: ranks are tracked per thread; a worker that records home as held accepts a second home (AR2-F1) and the rest', async t => {
+  const scratch = mkdtempDisposableSync(join(tmpdir(), 'foundry-lock-order-'));
+  t.after(() => scratch.remove());
+  // The main thread holds a high rank; a worker thread has its own, empty record.
+  const index = rankedLock('index writer', () => new DatabaseSync(join(scratch.path, 'main.lock.sqlite')), 'close');
+  try {
+    const moduleUrl = new URL('../src/index.ts', import.meta.url).href;
+    const worker = new Worker(`
+      const { parentPort, workerData } = require('node:worker_threads');
+      (async () => {
+        const codec = await import(workerData.moduleUrl);
+        const { DatabaseSync } = require('node:sqlite');
+        const path = require('node:path');
+        const before = codec.heldLockNames();
+        codec.assumeLockHeld('home');
+        let homeAgain;
+        try { codec.rankedLock('home', () => ({ release() {} }), 'release'); homeAgain = 'taken'; }
+        catch (error) { homeAgain = error.code; }
+        const drive = codec.rankedLock('drive', () => new DatabaseSync(path.join(workerData.dir, 'worker.lock.sqlite')), 'close');
+        const during = codec.heldLockNames();
+        drive.close();
+        parentPort.postMessage({ before, homeAgain, during, after: codec.heldLockNames() });
+      })().catch(error => parentPort.postMessage({ error: String(error) }));
+    `, { eval: true, workerData: { moduleUrl, dir: scratch.path } });
+    const [message] = await once(worker, 'message');
+    await once(worker, 'exit');
+    assert.deepEqual(message, {
+      before: [], homeAgain: 'taken', during: ['home', 'drive'], after: ['home'],
+    });
+    assert.deepEqual(heldLockNames(), ['index writer'], 'the worker changed nothing in this thread');
+  } finally {
+    index.close();
   }
 });

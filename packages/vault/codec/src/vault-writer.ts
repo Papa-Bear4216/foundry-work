@@ -1,12 +1,13 @@
 import { Buffer } from 'node:buffer';
 import { createHmac } from 'node:crypto';
 import {
-  closeSync, fsyncSync, ftruncateSync, mkdirSync, openSync, readdirSync, unlinkSync, writeSync,
+  closeSync, fsyncSync, ftruncateSync, lstatSync, mkdirSync, openSync, readdirSync, rmdirSync, unlinkSync, writeSync,
 } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { canonical, check, integer, sha256 } from './bytes.ts';
 import { acquireWriterLock, renameWithRetry, syncDirectory } from './keyring-file.ts';
+import { LockOrderError, rankedLock } from './lock-order.ts';
 import { blobId, collectionIdKey } from './keyring.ts';
 import { create } from './keys.ts';
 import { decodeVaultMetadata, encodeManifest, signingPublicKey, streamOrdinal } from './manifest.ts';
@@ -62,10 +63,15 @@ function initialize(directory: string, identity: VaultIdentity): void {
   syncDirectory(directory);
 }
 
+/** A-51: the working vault's writer lock, rank 3 (a second-copy target's lock is the drive lock instead). */
+function vaultWriterLock(directory: string) {
+  return rankedLock('vault writer', () => acquireWriterLock(join(directory, LOCK)), 'close');
+}
+
 /** Initialize the directory with an identity returned by V-2 key creation. */
 export function initializeVault(directory: string, identity: VaultIdentity): void {
   mkdirSync(directory, { recursive: true, mode: 0o700 });
-  const lock = acquireWriterLock(join(directory, LOCK));
+  const lock = vaultWriterLock(directory);
   try {
     initialize(directory, identity);
   } finally {
@@ -82,10 +88,46 @@ export function initializeVaultLocked(directory: string, identity: VaultIdentity
   initialize(directory, identity);
 }
 
+/** The folders from `directory` upward that do not exist yet, deepest first (the ones `mkdirSync` recursive would make). */
+function missingFolders(directory: string): string[] {
+  // Any error other than "not found" ends the walk: `mkdirSync` then reports it exactly as before.
+  const missing: string[] = [];
+  for (let current = resolve(directory); ; current = dirname(current)) {
+    try {
+      lstatSync(current);
+      return missing;
+    } catch (error) {
+      if ((error as { code?: string }).code !== 'ENOENT') return missing;
+    }
+    missing.push(current);
+    if (dirname(current) === current) return missing;
+  }
+}
+
+/** Remove the folders in `created`, deepest first, each only while empty; stop at the first failure. */
+function removeCreatedFolders(created: readonly string[]): void {
+  for (const folder of created) {
+    try {
+      rmdirSync(folder);
+    } catch {
+      return;
+    }
+  }
+}
+
 /** Create the V-2 keyring and vault metadata. The returned recovery key is shown once by the caller. */
 export function createVault(directory: string, options: Parameters<typeof create>[1]) {
+  // The folders this call makes, recorded before it makes them (AR-2 r3: never compare paths mkdirSync returns).
+  const created = missingFolders(directory);
   mkdirSync(directory, { recursive: true, mode: 0o700 });
-  const lock = acquireWriterLock(join(directory, LOCK));
+  let lock: ReturnType<typeof vaultWriterLock>;
+  try {
+    lock = vaultWriterLock(directory);
+  } catch (error) {
+    // A-51 / AR2-F5: a refused lock (a programming mistake) leaves no folder this call made. Only empty folders go.
+    if (error instanceof LockOrderError) removeCreatedFolders(created);
+    throw error;
+  }
   try {
     check(!statIfPresent(join(directory, VAULT_METADATA)), 'INVENTORY');
     prepareEmptyLayout(directory);
@@ -213,7 +255,7 @@ export class VaultWriter {
   }
 
   static open(directory: string, unlocked: UnlockedKeyring, options: VaultWriterOptions = {}): VaultWriter {
-    const lock = acquireWriterLock(join(directory, LOCK));
+    const lock = vaultWriterLock(directory);
     try {
       return new VaultWriter(directory, unlocked, options, lock);
     } catch (error) {
