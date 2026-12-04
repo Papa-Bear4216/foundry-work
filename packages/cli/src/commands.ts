@@ -682,8 +682,8 @@ async function importRun(
   let tombstoneKey: Buffer | undefined;
   let batches = 0;
   try {
-    // A-49: the vault-wide tombstone key, derived with the codec's `tombstoneKey` (= `vaultKey(MK, vaultId,
-    // 'tombstone')`) like every other derived key, and zeroed in `finally`.
+    // A-49, A-50: the vault-wide tombstone key, derived with the codec's `tombstoneKey` (the only derivation of it),
+    // and zeroed in `finally`.
     tombstoneKey = vault.tombstoneKey(unlocked.masterKey, id);
     archive = await openParts(parts);
     const opened = writer = vault.VaultWriter.open(ctx.paths.vault, unlocked);

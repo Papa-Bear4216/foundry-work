@@ -1,5 +1,5 @@
 import type { Buffer } from 'node:buffer';
-import { createHash, hkdfSync, randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import {
   closeSync, copyFileSync, existsSync, fsyncSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync,
   rmSync, unlinkSync, writeSync,
@@ -9,7 +9,7 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { platform } from 'node:process';
 import { DatabaseSync } from 'node:sqlite';
 import {
-  decodeKeyring, decodeVaultMetadata, openVaultReplay, rankedLock, retireIndexKey, stageIndexKey, unlockVault,
+  decodeKeyring, decodeVaultMetadata, openVaultReplay, rankedLock, retireIndexKey, stageIndexKey, tombstoneKey, unlockVault,
 } from 'vault';
 import type { Unlock, VaultCredential, VerifyOptions } from 'vault';
 import { assertIndexPolicy, IndexError, openSqlDriver, transaction } from './driver.ts';
@@ -382,9 +382,9 @@ function capture(ctx: Context) {
     // R26-3: the non-index keys already destroyed when this capture (and a build from it) started.
     const destroyedKeys = ring.keyring.keys.filter(entry => entry.kind !== 'index' && entry.state === 'destroyed')
       .map(entry => entry.key_id).sort();
-    const tombstone = new Uint8Array(hkdfSync('sha256', ring.masterKey,
-      Uint8Array.from(ctx.vaultId.match(/../gu)!, byte => Number.parseInt(byte, 16)),
-      new TextEncoder().encode('foundry/tombstone/v1'), 32));
+    // A-50: the codec's `tombstoneKey` is the only derivation of the tombstone key. The returned Buffer (a Uint8Array)
+    // is kept as it is, with no copy, and zeroed in `close`.
+    const tombstone = tombstoneKey(ring.masterKey, ctx.vaultId);
     return {
       replay, ring, stamp, tombstone, destroyedKeys, indexed,
       checkKeys() {

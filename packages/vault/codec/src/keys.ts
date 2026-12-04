@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { check } from './bytes.ts';
 import {
   changeKeyringPassphrase, createUnlockSession, decodeKeyring, encodeKeyring, nextKeyringVersion, readKeyring,
-  replacementParallelism, resetKeyringPassphrase, snapshotCredential, unlockKeyring, validateParallelism, vaultKey,
+  replacementParallelism, resetKeyringPassphrase, snapshotCredential, tombstoneKey, unlockKeyring, validateParallelism,
 } from './keyring.ts';
 import type { KdfParallelism, UnlockSession, VaultCredential } from './keyring.ts';
 import { publishKeyring } from './keyring-file.ts';
@@ -186,9 +186,9 @@ export function rekeyAll(path: string, vaultId: string, credential: Credential, 
       const result = { recoveryKey: formatRecoveryKey(recovery), collectionIds, indexKeyId };
       const beforePublish = options.beforePublish;
       publishKeyring(path, next, previous, beforePublish && (() => {
-        const oldTombstoneKey = vaultKey(unlocked.masterKey, vaultId, 'tombstone');
+        const oldTombstoneKey = tombstoneKey(unlocked.masterKey, vaultId);
         try {
-          const newTombstoneKey = vaultKey(masterKey, vaultId, 'tombstone');
+          const newTombstoneKey = tombstoneKey(masterKey, vaultId);
           try {
             check(beforePublish({
               oldTombstoneKey, newTombstoneKey, collectionIds: new Map(collectionIds), indexKeyId,
