@@ -1192,16 +1192,16 @@ function printErasureState(ctx: Context, state: ErasureStateValue, limits: boole
 }
 
 /**
- * A-48/A-49 (AR-3): the step-3 index port of `foundry profile erase`, `collection erase` and `redact`. The index
- * options come from `indexOptions`; with a TEST ONLY `hook`, the projection checkpoint also fires
- * `index-before-publish` (inside the rebuild, before its publish). `generation` reads the published generation
- * (read-only); `ensure` runs `rebuildIndexUnlessCurrent` under the index writer lock (A-52 rule 1).
+ * A-48/A-49 (AR-3): the step-3 index port of `foundry profile erase`, `collection erase` and `redact`. The caller
+ * loads `options` with `indexOptions` and only then reads its TEST ONLY hook (the order before AR-3). With a `hook`,
+ * the projection checkpoint also fires `index-before-publish` (inside the rebuild, before its publish). `generation`
+ * reads the published generation (read-only); `ensure` runs `rebuildIndexUnlessCurrent` under the index writer lock
+ * (A-52 rule 1).
  */
-async function erasureIndexPort(
-  ctx: Context, session: UnlockSession, id: string, index: typeof import('foundry-index'),
+function erasureIndexPort(
+  ctx: Context, id: string, index: typeof import('foundry-index'), options: IndexStoreOptions,
   hook: ((point: 'index-before-publish') => void) | undefined,
-): Promise<ErasureIndex> {
-  const options = await indexOptions(ctx, session);
+): ErasureIndex {
   const base = options.projection ?? {};
   const rebuildOptions: IndexStoreOptions = hook === undefined ? options : {
     ...options,
@@ -1223,8 +1223,9 @@ async function eraseCommand(ctx: Context): Promise<void> {
   const secondCopy = await import('vault/second-copy');
   await keyed(ctx, async (session, id) => {
     await refuseOlderKeyring(ctx, session);
+    const options = await indexOptions(ctx, session);
     const checkpoint = ctx.hooks.eraseCheckpoint;
-    const port = await erasureIndexPort(ctx, session, id, index, checkpoint);
+    const port = erasureIndexPort(ctx, id, index, options, checkpoint);
     stall(ctx.hooks);
     // R26-2: no read-only replay before the steps. The vault writer recovers inside step 1, the index writer inside
     // step 3, and the copies are counted afterwards.
@@ -1308,8 +1309,9 @@ async function redactCommand(ctx: Context): Promise<void> {
   const index = await import('foundry-index');
   await keyed(ctx, async (session, id) => {
     await refuseOlderKeyring(ctx, session);
+    const options = await indexOptions(ctx, session);
     const checkpoint = ctx.hooks.redactCheckpoint;
-    const port = await erasureIndexPort(ctx, session, id, index, checkpoint);
+    const port = erasureIndexPort(ctx, id, index, options, checkpoint);
     stall(ctx.hooks);
     // A fresh credential was just read (never a key cache). The vault writer recovers inside step 1, the index writer
     // inside step 3.
