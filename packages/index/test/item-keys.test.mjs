@@ -80,11 +80,21 @@ async function importMail(vault, zipPath, extra = {}) {
       batchMaxItems: BATCH, itemKeys,
     });
   } finally {
-    itemKeys?.close();
-    writer.release();
-    await archive.close();
-    unlocked.masterKey.fill(0);
-    for (const key of unlocked.keys.values()) key.fill(0);
+    // AR2-F4: nested as the CLI does (commands.ts), so each later step runs even if an earlier one throws.
+    try {
+      itemKeys?.close();
+    } finally {
+      try {
+        writer.release();
+      } finally {
+        try {
+          await archive.close();
+        } finally {
+          unlocked.masterKey.fill(0);
+          for (const key of unlocked.keys.values()) key.fill(0);
+        }
+      }
+    }
   }
 }
 
