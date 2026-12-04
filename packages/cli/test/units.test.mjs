@@ -691,3 +691,40 @@ test('A-51, AR2-F3: a second home while the supervisor holds the first works; a 
   }
   assert.deepEqual(heldLockNames(), []);
 });
+
+// AR2-F6. TEST ONLY: a synthetic home and a synthetic stale lock in a scratch folder.
+test('A-51, AR2-F6: a real order violation raised from the stderr callback during stale-lock recovery is INTERNAL, not IO', async t => {
+  const dir = scratch(t);
+  mkdirSync(join(dir, 'home'));
+  const { home } = await initVault(join(dir, 'home'));
+  const stale = { pid: deadPid(), command: 'import', started: '2026-01-01T00:00:00.000Z', host: hostname() };
+  writeFileSync(join(home, 'foundry.lock'), JSON.stringify(stale));
+  // The reviewer's scenario: the programmatic stderr callback receives the recovery notice and, in it, a real lock
+  // order violation happens (an index writer is held, then a vault writer is requested).
+  let violations = 0;
+  let stderr = '';
+  const err = text => {
+    stderr += text;
+    if (!/recovered a stale lock/u.test(text)) return;
+    violations += 1;
+    const index = rankedLock('index writer', () => ({ close() {} }), 'close');
+    try {
+      rankedLock('vault writer', () => assert.fail('the physical lock is never taken'), 'close');
+    } finally {
+      index.close();
+    }
+  };
+  const fd = stdinFile(dir, '');
+  let code;
+  try {
+    code = await runCli(['vault', 'verify', '--vault', home], { stdinFd: fd, env: cleanEnv({}), stdout: () => {}, stderr: err });
+  } finally {
+    closeSync(fd);
+  }
+  assert.equal(violations, 1, 'the notice reached the callback once');
+  assert.equal(code, 2);
+  assert.match(stderr, /\[INTERNAL\]/u);
+  assert.doesNotMatch(stderr, /\[IO\]/u);
+  assert.equal(existsSync(join(home, 'foundry.lock.recover')), false, 'no recovery file is left');
+  assert.deepEqual(heldLockNames(), []);
+});

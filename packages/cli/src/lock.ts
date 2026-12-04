@@ -31,7 +31,7 @@ import { hostname } from 'node:os';
 import process from 'node:process';
 import { rankedLock } from 'vault';
 import { CliError } from './errors.ts';
-import { errnoCode, fileErrorMessage, fixedFileError, NOT_REGULAR, readSmallRegularFile } from './files.ts';
+import { errnoCode, fileErrorMessage, NOT_REGULAR, readSmallRegularFile, withFixedFileErrors } from './files.ts';
 
 export const LOCK_NAME = 'foundry.lock';
 export const RECOVERY_NAME = `${LOCK_NAME}.recover`;
@@ -168,17 +168,13 @@ function recoverStale(path: string, holder: LockInfo, info: LockInfo, hooks: Loc
 
 /**
  * Take the lock or throw `BUSY`. `notice` receives one line when a stale lock is recovered. Every file-system error
- * becomes the fixed-text `IO` error (no path); a `CliError` passes unchanged.
+ * becomes the fixed-text `IO` error (no path); a `CliError` and a `LockOrderError` (A-51) pass unchanged.
  */
 export function acquireLock(path: string, command: string, notice: (line: string) => void, hooks: LockHooks = {}): HeldLock {
   // A-51: the home lock, rank 1, tracked by this (the supervisor) thread; a command's worker assumes it held.
-  return rankedLock('home', () => {
-    try {
-      return takeLock(path, command, notice, hooks);
-    } catch (error) {
-      throw fixedFileError(error);
-    }
-  }, 'release');
+  // AR2-F6: `withFixedFileErrors` lets a lock-order error (for example one raised from `notice` during stale-lock
+  // recovery) reach the supervisor unchanged, so it is reported INTERNAL, never IO.
+  return rankedLock('home', () => withFixedFileErrors(() => takeLock(path, command, notice, hooks)), 'release');
 }
 
 function takeLock(path: string, command: string, notice: (line: string) => void, hooks: LockHooks): HeldLock {
