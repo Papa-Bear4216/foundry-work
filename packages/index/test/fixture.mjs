@@ -54,8 +54,9 @@ export function syntheticVault(directory, create = true) {
       }, passphrase, credential.recoveryKey));
     },
     tombstoneKey() {
+      // A-53: the tombstone key derives from the signing seed (written out independently of the codec).
       const unlocked = unlock();
-      const result = Buffer.from(hkdfSync('sha256', unlocked.masterKey, Buffer.from(vaultId, 'hex'),
+      const result = Buffer.from(hkdfSync('sha256', unlocked.keys.get('55'.repeat(16)), Buffer.from(vaultId, 'hex'),
         Buffer.from('foundry/tombstone/v1'), 32));
       unlocked.masterKey.fill(0);
       for (const bytes of unlocked.keys.values()) bytes.fill(0);

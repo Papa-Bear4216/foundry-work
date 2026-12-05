@@ -266,7 +266,8 @@ function digestBlobs(
   const out = new Map<string, { tombstone: string; idsByKey: ReadonlySet<string> }>();
   if (wanted.size === 0) return out;
   const keyIds = new Set([...wanted.values()].map(blob => blob.keyId));
-  const tombKey = tombstoneKey(unlocked.masterKey, vaultId);
+  // A-53: derived from the keyring's signing seed; it does not change with a rekey.
+  const tombKey = tombstoneKey(unlocked);
   const idKeys = new Map<string, Buffer>();
   try {
     for (const entry of unlocked.keyring.keys) {

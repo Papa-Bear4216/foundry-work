@@ -13,7 +13,7 @@ import { formatRecoveryKey } from '../src/recovery.ts';
 import {
   changePassphrase, collectionKeyId, create, createVault, decodeKeyring, decodeRecoveryKey, destroyErasureKeys, encodeKeyring,
   ensureCollectionKeys, readVaultRecord, rekeyAll, resetPassphrase, retireIndexKey, stageIndexKey, unlockByPassphrase,
-  unlockByRecovery, VaultWriter,
+  tombstoneKey, unlockByRecovery, VaultWriter,
 } from '../src/index.ts';
 
 const MARKER = 'foundry:collection-key-id-rule/v1';
@@ -297,4 +297,26 @@ test('A-53: the caller\'s recovery key unlocks the rekeyed keyring; the old reco
     assert.deepEqual(unlockByPassphrase(path, vaultId, replacement).masterKey, byRecovery.masterKey);
     assert.throws(() => unlockByRecovery(path, vaultId, oldRecovery), { code: 'AUTH' });
     assert.throws(() => unlockByPassphrase(path, vaultId, PASSPHRASE), { code: 'AUTH' });
+  });
+
+test('A-53 tombstone stability: the tombstone key is equal before and after two rekeys; an old tombstone still matches',
+  t => {
+    const ring = buildRing(t);
+    ensureCollectionKeys(ring.path, ring.vaultId, { recoveryKey: ring.recovery }, 'me', ['me/notes']);
+    const original = Buffer.from('TEST ONLY redacted original bytes');
+    const before = decode(ring.path, ring.vaultId, ring.recovery);
+    const keyBefore = tombstoneKey(before);
+    const tombstone = crypto.createHmac('sha256', keyBefore).update(original).digest('hex');
+    let recovery = ring.recovery;
+    for (const round of [1, 2]) {
+      recovery = rekey(t, ring, recovery).recovery;
+      const after = decode(ring.path, ring.vaultId, recovery);
+      assert.notDeepEqual(after.masterKey, before.masterKey, `round ${round}: the master key rotated`);
+      const keyAfter = tombstoneKey(after);
+      assert.deepEqual(keyAfter, keyBefore, `round ${round}: the tombstone key did not rotate`);
+      assert.equal(crypto.createHmac('sha256', keyAfter).update(original).digest('hex'), tombstone,
+        `round ${round}: a tombstone made before the rekeys matches`);
+      keyAfter.fill(0);
+    }
+    keyBefore.fill(0);
   });

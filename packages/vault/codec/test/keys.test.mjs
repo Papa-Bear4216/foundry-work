@@ -671,17 +671,34 @@ test('resetPassphrase validates the replacement passphrase exactly as changePass
   }
 });
 
-// A-50: `tombstoneKey` is the only derivation of the tombstone key. TEST ONLY: synthetic master key and vault ID.
-test('A-50: tombstoneKey equals HKDF-SHA256(MK, raw vault ID, foundry/tombstone/v1) and a fixed vector', () => {
-  const masterKey = Buffer.from(Array.from({ length: 32 }, (_, i) => i));
-  const vaultId = '00112233445566778899aabbccddeeff';
-  const expected = Buffer.from(crypto.hkdfSync('sha256', masterKey, Buffer.from(vaultId, 'hex'),
-    Buffer.from('foundry/tombstone/v1'), 32));
-  const key = tombstoneKey(masterKey, vaultId);
-  assert.equal(key.length, 32);
-  assert.deepEqual(key, expected);
-  assert.equal(key.toString('hex'), '744342df5613cf9ccbb79377f220ca64d73d43e66726c3f4e3b8a16e3e210a32');
-});
+// A-50: `tombstoneKey` is the only derivation of the tombstone key. TEST ONLY: synthetic seed, keys and vault ID.
+// A-53 (meaning change): the input key is now the keyring's signing seed, not the master key. The bytes 0..31 that
+// were the master key here are now the signing seed, so the fixed vector is unchanged.
+test('A-50, A-53: tombstoneKey equals HKDF-SHA256(signing seed, raw vault ID, foundry/tombstone/v1) and a fixed vector',
+  () => {
+    const seed = Buffer.from(Array.from({ length: 32 }, (_, i) => i));
+    const vaultId = '00112233445566778899aabbccddeeff';
+    const signingId = '04'.repeat(16);
+    const signing = { key_id: signingId, kind: 'signing', parent: 'master', state: 'active' };
+    const unlocked = { keyring: { vault_id: vaultId, keys: [signing] }, keys: new Map([[signingId, seed]]) };
+    const expected = Buffer.from(crypto.hkdfSync('sha256', seed, Buffer.from(vaultId, 'hex'),
+      Buffer.from('foundry/tombstone/v1'), 32));
+    const key = tombstoneKey(unlocked);
+    assert.equal(key.length, 32);
+    assert.deepEqual(key, expected);
+    assert.equal(key.toString('hex'), '744342df5613cf9ccbb79377f220ca64d73d43e66726c3f4e3b8a16e3e210a32');
+    assert.deepEqual(seed, Buffer.from(Array.from({ length: 32 }, (_, i) => i)), 'the caller keeps its seed');
+    // No active signing entry, two of them, or a missing seed: KEY.
+    const other = { ...signing, key_id: '05'.repeat(16) };
+    for (const [keys, map] of [
+      [[], new Map()],
+      [[{ ...signing, state: 'destroyed', wrapped: null }], new Map()],
+      [[signing, other], new Map([[signingId, seed], [other.key_id, seed]])],
+      [[signing], new Map()],
+    ]) {
+      assert.throws(() => tombstoneKey({ keyring: { vault_id: vaultId, keys }, keys: map }), { code: 'KEY' });
+    }
+  });
 
 /**
  * AR1-F1: every call whose callee is `vaultKey`, `derive` or `hkdfSync` (any qualified form) that passes the label
@@ -783,9 +800,10 @@ test('A-50, AR1-F1: the tombstone source gate flags every tombstone derivation f
   assert.equal(flagged("const k = codec['vaultKey'](mk, id, 'tombstone');"), 1, 'an element-access callee');
   assert.equal(flagged("const k = (0, codec.derive)(mk, 'tombstone', salt);"), 1, 'a comma-expression callee');
   assert.equal(flagged("const k = vaultKey(mk, id, 'collection-id');"), 0, 'another label is not flagged');
-  const canonical = 'export function tombstoneKey(masterKey: Buffer, vaultId: string): Buffer {\n'
-    + '  hex(vaultId, 16);\n'
-    + "  return vaultKey(masterKey, vaultId, 'tombstone');\n"
+  // A-53: the canonical call now derives from the signing seed (same callee and label, so the gate is unchanged).
+  const canonical = 'export function tombstoneKey(unlocked: Unlocked): Buffer {\n'
+    + '  const seed = unlocked.keys.get(signingId)!;\n'
+    + "  return vaultKey(seed, unlocked.keyring.vault_id, 'tombstone');\n"
     + '}\n';
   const keyringFile = join(REPO_ROOT, 'packages', 'vault', 'codec', 'src', 'keyring.ts');
   assert.deepEqual(forbiddenDerivations(keyringFile, canonical), [], 'the canonical keyring.ts call passes');

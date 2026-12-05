@@ -169,13 +169,24 @@ export function vaultKey(key: Buffer, vaultId: string, label: string): Buffer {
 }
 
 /**
- * A-49 (P-2b): the vault-wide tombstone key, `vaultKey(MK, vaultId, 'tombstone')` = HKDF-SHA256(MK, salt = the 16 raw
- * vault ID bytes, info `foundry/tombstone/v1`). A redaction stores HMAC-SHA256(this key, original bytes); the index and
- * the importer match against it. The caller zeroes the returned buffer.
+ * A-49 (P-2b), A-53 (P-2c1a, owner decision 2026-12-05 option B): the vault-wide tombstone key,
+ * `vaultKey(signing seed, vaultId, 'tombstone')` = HKDF-SHA256(signing seed, salt = the 16 raw vault ID bytes, info
+ * `foundry/tombstone/v1`). It is derived from the keyring's one active signing entry, not from the master key:
+ * `rekeyAll` retains the signing seed unchanged and no erase path destroys the signing entry, so this key never
+ * rotates and a tombstone made before a rekey still matches after it. A redaction stores HMAC-SHA256(this key,
+ * original bytes); the index and the importer match against it. Takes an unlocked keyring (`decodeKeyring` /
+ * `unlockKeyring` result); no active signing entry, more than one, or no unwrapped seed: KEY. The caller zeroes the
+ * returned buffer and still owns the unlocked keys.
  */
-export function tombstoneKey(masterKey: Buffer, vaultId: string): Buffer {
+export function tombstoneKey(unlocked: { keyring: Keyring; keys: ReadonlyMap<string, Buffer> }): Buffer {
+  const { keyring, keys } = unlocked;
+  const vaultId = keyring.vault_id;
   hex(vaultId, 16);
-  return vaultKey(masterKey, vaultId, 'tombstone');
+  const signing = keyring.keys.filter(entry => entry.kind === 'signing' && entry.state === 'active');
+  check(signing.length === 1, 'KEY');
+  const seed = keys.get(signing[0]!.key_id);
+  check(seed !== undefined && seed.length === 32, 'KEY');
+  return vaultKey(seed, vaultId, 'tombstone');
 }
 
 export function collectionIdKey(collectionKey: Buffer, vaultId: string): Buffer {
