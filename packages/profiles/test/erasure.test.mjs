@@ -304,9 +304,8 @@ test('R36-2: a finished collection erasure stays finished after a rekey (key des
   assert.deepEqual(status.keyDestroyed, { onCopies: 1, ofCopies: 1, stillHolding: [] });
 });
 
-test('R36-2: a retry of the erasure after a rekey is a no-op', {
-  todo: 'erasure.ts:430 calls destroyErasureKeys without the event key_id (outside the R36-8 edits); see the report',
-}, t => {
+test('R36-2: a retry of the erasure after a rekey is a no-op', t => {
+  // erasure.ts:430 passes the event's recorded key ID to destroyErasureKeys.
   const { vault, target, generation } = erasedThenRekeyed(t);
   const keys = keyStates(vault);
   const index = { generation: () => generation, ensure: isCurrent => (isCurrent(generation) ? false : assert.fail('rebuild')) };

@@ -428,7 +428,7 @@ function eraseUnlocked(
     options.checkpoint?.('after-event');
     options.checkpoint?.('before-keys');
     // Step 2: recomputed from the CURRENT keyring, so a key created after the event is destroyed too.
-    destroyed = destroyErasureKeys(keyringPath, vaultId, credential, target).destroyed;
+    destroyed = destroyErasureKeys(keyringPath, vaultId, credential, target, found.keyId).destroyed;
     return found;
   }, undefined, writerOptions);
   options.checkpoint?.('after-keys');
