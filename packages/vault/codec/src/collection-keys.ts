@@ -280,10 +280,10 @@ export function assertErasable(target: unknown): asserts target is ErasureTarget
  * through it.
  * - Profile target: the active profile key with that label and every collection key whose parent is that profile key
  *   (its data collections, its `system` collection and the A-41 rule marker), active or already destroyed.
- * - Collection target: the collection key under the A-41 ID rule for the full name under the active profile key.
- * Today there is one ID per collection, because no command rotates collection keys. P-2c (rekey) extends this
- * function to also return every historical ID of the collection (its lineage), so one erasure destroys them all; no
- * caller may compute erasure IDs any other way.
+ * - Collection target (A-53 lineage): the collection key under the A-41 ID rule for the full name under the active
+ *   profile key (the current ID), plus every active collection entry with the same parent and the same name label
+ *   (its historical IDs: `rekeyAll` retains each old current entry with its label), sorted. One erasure therefore
+ *   destroys every ID the collection ever had; no caller may compute erasure IDs any other way.
  *
  * Returns [] when no active profile has the label but some destroyed profile entry exists: a destroyed profile has no
  * label, so the keyring alone cannot say whether this target was already destroyed. The caller decides from the
@@ -318,17 +318,32 @@ export function erasureKeyIds(unlocked: UnlockedKeyring, target: ErasureTarget, 
     return [profileKeyId, ...entries.filter(entry => entry.kind === 'collection' && entry.parent === profileKeyId)
       .map(entry => entry.key_id)].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
   }
+  const id = currentCollectionId(unlocked, profileKeyId, target.collection);
+  // A-53 lineage: every active collection entry with the same parent and the same name label (its historical IDs
+  // after rekeys). Destroyed entries keep no label, so they cannot be matched (and need no second destruction).
+  const lineage = entries.filter(candidate => candidate.kind === 'collection' && candidate.state === 'active'
+    && candidate.parent === profileKeyId && unlocked.collectionLabels.get(candidate.key_id) === target.collection)
+    .map(candidate => candidate.key_id);
+  return [...new Set([id, ...lineage])].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+}
+
+/**
+ * The CURRENT collection key ID for `name` under the active profile `profileKeyId`: its A-41 ID under the current
+ * master key. No entry under that ID: ERASE_NOT_ALLOWED `unknown-target`. An entry of another kind or parent: KEY.
+ */
+function currentCollectionId(unlocked: UnlockedKeyring, profileKeyId: string, name: string): string {
+  const { keyring, masterKey } = unlocked;
   const nk = vaultKey(masterKey, keyring.vault_id, ID_LABEL);
   let id: string;
   try {
-    id = deriveId(nk, profileKeyId, target.collection);
+    id = deriveId(nk, profileKeyId, name);
   } finally {
     nk.fill(0);
   }
-  const entry = entries.find(candidate => candidate.key_id === id);
+  const entry = keyring.keys.find(candidate => candidate.key_id === id);
   if (!entry) throw new EraseNotAllowedError('unknown-target');
   check(entry.kind === 'collection' && entry.parent === profileKeyId, 'KEY');
-  return [id];
+  return id;
 }
 
 /**
@@ -344,7 +359,14 @@ export function erasureEventKeyId(unlocked: UnlockedKeyring, target: ErasureTarg
     if (error instanceof EraseNotAllowedError && error.reason === 'unknown-target') return undefined;
     throw error;
   }
-  if (target.collection !== undefined) return ids[0];
+  if (target.collection !== undefined) {
+    // A-53: the sorted lineage may start with a historical ID; the event names the CURRENT A-41 ID. A non-empty
+    // result here means exactly one active profile has the label (erasureKeyIds checked it).
+    if (ids.length === 0) return undefined;
+    const profile = unlocked.keyring.keys.find(entry => entry.kind === 'profile' && entry.state === 'active'
+      && unlocked.labels.get(entry.key_id) === target.profile)!;
+    return currentCollectionId(unlocked, profile.key_id, target.collection);
+  }
   return ids.find(id => unlocked.keyring.keys.find(entry => entry.key_id === id)?.kind === 'profile');
 }
 

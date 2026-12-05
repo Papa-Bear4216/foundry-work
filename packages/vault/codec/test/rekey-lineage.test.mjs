@@ -12,7 +12,7 @@ import { test } from 'node:test';
 import { formatRecoveryKey } from '../src/recovery.ts';
 import {
   changePassphrase, collectionKeyId, create, createVault, decodeKeyring, decodeRecoveryKey, destroyErasureKeys, encodeKeyring,
-  ensureCollectionKeys, readVaultRecord, rekeyAll, resetPassphrase, retireIndexKey, stageIndexKey, unlockByPassphrase,
+  ensureCollectionKeys, erasureEventKeyId, erasureKeyIds, readVaultRecord, rekeyAll, resetPassphrase, retireIndexKey, stageIndexKey, unlockByPassphrase,
   tombstoneKey, unlockByRecovery, VaultWriter,
 } from '../src/index.ts';
 
@@ -320,3 +320,48 @@ test('A-53 tombstone stability: the tombstone key is equal before and after two 
     }
     keyBefore.fill(0);
   });
+
+test('A-53 / A-48 lineage: after two rekeys erasureKeyIds returns all 3 IDs and one publish destroys them all', t => {
+  const ring = buildRing(t);
+  // Several collections, so a bug that relies on the sort order of the IDs cannot pass by luck.
+  const names = ['me/a', 'me/b', 'me/c', 'me/d'];
+  const first = ensureCollectionKeys(ring.path, ring.vaultId, { recoveryKey: ring.recovery }, 'me', names);
+  const lineage = new Map(names.map(name => [name, [first.keyIds.get(name)]]));
+  let recovery = ring.recovery;
+  for (const round of [1, 2]) {
+    const result = rekey(t, ring, recovery);
+    recovery = result.recovery;
+    for (const ids of lineage.values()) ids.push(result.collectionIds.get(ids.at(-1)));
+    assert.ok([...lineage.values()].every(ids => ids.at(-1)), `round ${round}: every collection rotates`);
+  }
+  const unlocked = decode(ring.path, ring.vaultId, recovery);
+  for (const [name, ids] of lineage) {
+    assert.equal(new Set(ids).size, 3, `${name}: three distinct IDs`);
+    for (const id of ids) assert.equal(unlocked.collectionLabels.get(id), name, `${name}: one label on every entry`);
+    assert.deepEqual(erasureKeyIds(unlocked, { profile: 'me', collection: name }), [...ids].sort(), name);
+    assert.equal(erasureEventKeyId(unlocked, { profile: 'me', collection: name }), ids.at(-1),
+      `${name}: the event names the current ID`);
+    assert.equal(collectionKeyId(unlocked, 'me', name), ids.at(-1));
+  }
+
+  const before = JSON.parse(readFileSync(ring.path, 'utf8'));
+  const erased = destroyErasureKeys(ring.path, ring.vaultId, { recoveryKey: recovery }, { profile: 'me', collection: 'me/b' });
+  assert.deepEqual(erased.keyIds, [...lineage.get('me/b')].sort());
+  assert.equal(erased.destroyed, 3, 'all three in one call');
+  assert.equal(erased.version, before.version + 1, 'one publish');
+  const after = decode(ring.path, ring.vaultId, recovery);
+  for (const id of lineage.get('me/b')) {
+    assert.equal(entryOf(after, id).state, 'destroyed');
+    assert.throws(() => after.collectionEncryptionKey(id), { code: 'ERASED' });
+  }
+  for (const name of ['me/a', 'me/c', 'me/d']) {
+    for (const id of lineage.get(name)) {
+      assert.deepEqual(entryOf(after, id), before.keys.find(entry => entry.key_id === id),
+        `${name}: another collection of the same profile is untouched`);
+    }
+  }
+  const again = destroyErasureKeys(ring.path, ring.vaultId, { recoveryKey: recovery }, { profile: 'me', collection: 'me/b' });
+  assert.equal(again.destroyed, 0, 'a repeated erasure writes nothing');
+  assert.throws(() => ensureCollectionKeys(ring.path, ring.vaultId, { recoveryKey: recovery }, 'me', ['me/b']),
+    { code: 'ERASED' }, 'the erased name gets no new key');
+});
