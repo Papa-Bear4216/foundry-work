@@ -31,6 +31,8 @@ const cases = JSON.parse(vector('cases.json'));
 const vectorId = cases.metadata.vault_id;
 const vectorRecovery = Buffer.from(cases.recovery_key, 'hex');
 const vectorText = formatRecoveryKey(vectorRecovery);
+// A-53: a synthetic new recovery key for rekeyAll (the caller supplies it).
+const NEW_RECOVERY = formatRecoveryKey(Buffer.alloc(32, 0x6e));
 
 function testPath(t, initial) {
   const directory = mkdtempDisposableSync(join(tmpdir(), 'vault-keys-'));
@@ -100,29 +102,30 @@ test('rekey rotates future write keys, keeps history readable and preserves eras
   const initial = Buffer.from(canonical({ ...body, mac }));
   writeFileSync(path, initial);
   const { collection, profile, index, signing, erased } = cases.ids;
-  const options = { passphrase: third, currentCollectionIds: [collection], historicalCollectionIds: [] };
+  // A-53: the new recovery key comes from the caller (TEST ONLY synthetic bytes).
+  const newRecovery = formatRecoveryKey(Buffer.alloc(32, 0x61));
+  const options = { passphrase: third, recoveryKey: newRecovery };
+  assert.throws(() => rekeyAll(path, vectorId, { recoveryKey: vectorText }, { ...options, recoveryKey: 'TEST ONLY' }),
+    /format/u);
   assert.throws(() => rekeyAll(path, vectorId, { recoveryKey: vectorText }, {
-    ...options, currentCollectionIds: [erased],
+    ...options, recoveryKey: Buffer.alloc(31),
   }), { code: 'KEY' });
   assert.deepEqual(readFileSync(path), initial);
 
   let handoff;
-  let newTombstoneKey;
-  const { recoveryKey, collectionIds, indexKeyId } = rekeyAll(path, vectorId, { recoveryKey: vectorText }, {
+  const { collectionIds, indexKeyId } = rekeyAll(path, vectorId, { recoveryKey: vectorText }, {
     ...options,
     beforePublish(value) {
       handoff = value;
       assert.deepEqual(readFileSync(path), initial);
-      assert.deepEqual(value.oldTombstoneKey, derive(before.masterKey, 'tombstone', Buffer.from(vectorId, 'hex')));
-      newTombstoneKey = Buffer.from(value.newTombstoneKey);
     },
   });
-  const currentCollection = collectionIds.get(collection);
-  assert.equal(collectionIds.size, 1);
-  assert.notEqual(currentCollection, collection);
-  assert.notEqual(recoveryKey, vectorText);
+  // A-53 (meaning change): the vector's collection ID is not the A-41 ID of its label and the vector has no rule
+  // marker, so the collection has no current entry. It is retained as historical WITH its label; nothing new is made.
+  // The rotation of current collections is tested in rekey-lineage.test.mjs.
+  assert.equal(collectionIds.size, 0);
   const after = unlockByPassphrase(path, vectorId, third);
-  assert.deepEqual(unlockByRecovery(path, vectorId, recoveryKey).masterKey, after.masterKey);
+  assert.deepEqual(unlockByRecovery(path, vectorId, newRecovery).masterKey, after.masterKey);
   assert.throws(() => unlockByRecovery(path, vectorId, vectorText), { code: 'AUTH' });
   assert.throws(() => unlockByPassphrase(path, vectorId, cases.passphrase), { code: 'AUTH' });
   assert.equal(after.keyring.version, body.version + 1);
@@ -132,12 +135,10 @@ test('rekey rotates future write keys, keeps history readable and preserves eras
   assert.notEqual(indexKeyId, index);
   assert.notDeepEqual(after.keys.get(indexKeyId), before.keys.get(index));
   assert.equal(after.keys.has(index), false);
-  assert.deepEqual(handoff.collectionIds, collectionIds);
-  assert.equal(handoff.indexKeyId, indexKeyId);
-  assert.deepEqual(newTombstoneKey, derive(after.masterKey, 'tombstone', Buffer.from(vectorId, 'hex')));
-  assert.deepEqual(handoff.oldTombstoneKey, Buffer.alloc(32));
-  assert.deepEqual(handoff.newTombstoneKey, Buffer.alloc(32));
+  assert.deepEqual(handoff, { collectionIds, indexKeyId }, 'the handoff carries only the new IDs');
   assert.deepEqual(after.labels, before.labels);
+  assert.deepEqual(after.collectionLabels, before.collectionLabels);
+  assert.equal(after.collectionLabels.get(collection), 'fixture \u{1f512}/mail');
   assert.deepEqual(after.keys.get(signing), before.keys.get(signing));
   const entry = (ring, id) => ring.keyring.keys.find(key => key.key_id === id);
   assert.notEqual(entry(after, signing).wrapped, entry(before, signing).wrapped);
@@ -148,25 +149,23 @@ test('rekey rotates future write keys, keeps history readable and preserves eras
   });
   assert.deepEqual(entry(after, erased), entry(before, erased));
   assert.throws(() => after.collectionEncryptionKey(erased), { code: 'ERASED' });
+  assert.equal(after.keyring.keys.length, before.keyring.keys.length + 1, 'only the new index key is added');
   const oldKey = before.collectionEncryptionKey(collection);
-  const newKey = after.collectionEncryptionKey(currentCollection);
   assert.deepEqual(after.collectionEncryptionKey(collection), oldKey);
-  assert.notDeepEqual(newKey, oldKey);
-  assert.equal(decodeRecord(vector('event.fvr'), vectorId, oldKey).type, 1);
-  assert.throws(() => decodeRecord(vector('event.fvr'), vectorId, newKey), { code: 'AUTH' });
-  assert.deepEqual(pythonUnlock(readFileSync(path), vectorId, third, recoveryKey, [collection, currentCollection]),
-    [oldKey.toString('hex'), newKey.toString('hex')]);
+  assert.equal(decodeRecord(vector('event.fvr'), vectorId, after.collectionEncryptionKey(collection)).type, 1);
+  assert.deepEqual(pythonUnlock(readFileSync(path), vectorId, third, newRecovery, [collection]),
+    [oldKey.toString('hex')]);
 
-  const again = rekeyAll(path, vectorId, { recoveryKey }, {
-    passphrase: third, currentCollectionIds: [currentCollection], historicalCollectionIds: [collection],
-  });
-  const latest = unlockByRecovery(path, vectorId, again.recoveryKey);
-  assert.equal(latest.keyring.keys.length, after.keyring.keys.length + 2);
+  const latestRecovery = formatRecoveryKey(Buffer.alloc(32, 0x62));
+  const again = rekeyAll(path, vectorId, { recoveryKey: newRecovery }, { passphrase: third, recoveryKey: latestRecovery });
+  assert.equal(again.collectionIds.size, 0);
+  const latest = unlockByRecovery(path, vectorId, latestRecovery);
+  assert.equal(latest.keyring.keys.length, after.keyring.keys.length + 1);
   assert.deepEqual(entry(latest, index), entry(after, index));
   assert.equal(entry(latest, indexKeyId).state, 'destroyed');
   assert.notEqual(again.indexKeyId, indexKeyId);
   assert.deepEqual(latest.collectionEncryptionKey(collection), oldKey);
-  assert.deepEqual(latest.collectionEncryptionKey(currentCollection), newKey);
+  assert.deepEqual(latest.collectionLabels, before.collectionLabels, 'the label survives a second rekey');
 });
 
 test('out-of-bounds headers and upgrades fail before scrypt', t => {
@@ -182,21 +181,21 @@ test('out-of-bounds headers and upgrades fail before scrypt', t => {
       assert.throws(() => unlockByRecovery(path, vectorId, vectorText), { code: 'KDF' });
       assert.throws(() => changePassphrase(path, vectorId, first, { passphrase: second }), { code: 'KDF' });
       assert.throws(() => rekeyAll(path, vectorId, { passphrase: first }, {
-        passphrase: second, currentCollectionIds: [cases.ids.collection], historicalCollectionIds: [],
+        passphrase: second, recoveryKey: NEW_RECOVERY,
       }), { code: 'KDF' });
     }
     writeFileSync(path, vector('ring-p2.json'));
     for (const parallelism of [0, 1, 3]) {
       assert.throws(() => changePassphrase(path, vectorId, first, { passphrase: second, parallelism }), { code: 'KDF' });
       assert.throws(() => rekeyAll(path, vectorId, { passphrase: first }, {
-        passphrase: second, parallelism, currentCollectionIds: [cases.ids.collection], historicalCollectionIds: [],
+        passphrase: second, parallelism, recoveryKey: NEW_RECOVERY,
       }), { code: 'KDF' });
     }
     assert.throws(() => create(path, { passphrase: first, parallelism: 3 }), { code: 'KDF' });
     writeFileSync(path, vector(cases.changed_keyring));
     assert.throws(() => changePassphrase(path, vectorId, first, { passphrase: second }), { code: 'SCHEMA' });
     assert.throws(() => rekeyAll(path, vectorId, { passphrase: first }, {
-      passphrase: second, currentCollectionIds: [cases.ids.collection], historicalCollectionIds: [],
+      passphrase: second, recoveryKey: NEW_RECOVERY,
     }), { code: 'SCHEMA' });
     assert.equal(mockKdf.mock.callCount(), 0);
   } finally {
@@ -218,30 +217,24 @@ test('slot and vault transplantation fail authentication before the MAC check', 
   assert.throws(() => decodeKeyring(vector('entry-slot-swap.json'), { recoveryKey: vectorRecovery }, vectorId), { code: 'AUTH' });
 });
 
-test('rekey requires a full, disjoint partition and exactly one credential before scrypt', t => {
-  const ring = JSON.parse(vector(cases.keyring));
-  const { collection } = cases.ids;
-  const another = 'fe'.repeat(16);
-  ring.keys.push({ ...ring.keys.find(key => key.key_id === collection), key_id: another });
-  ring.keys.sort((a, b) => a.key_id.localeCompare(b.key_id));
-  const initial = Buffer.from(canonical(ring));
+// A-53 (meaning change): the caller no longer passes a current/historical partition (rekeyAll derives it). This test
+// now checks the caller's new recovery key and the single-credential rule, both before scrypt.
+test('rekey requires a valid new recovery key and exactly one credential before scrypt', t => {
+  const initial = vector(cases.keyring);
   const path = testPath(t, initial);
   const mockKdf = t.mock.method(crypto, 'scryptSync', () => assert.fail('scrypt must not run'));
   syncBuiltinESMExports();
   try {
     const credential = { passphrase: first };
-    for (const [currentCollectionIds, historicalCollectionIds] of [
-      [[collection], []],
-      [[collection], [collection]],
-      [[collection], ['ff'.repeat(16)]],
-      [[collection, another], undefined],
-    ]) {
-      assert.throws(() => rekeyAll(path, vectorId, credential, {
-        passphrase: second, currentCollectionIds, historicalCollectionIds,
-      }), { code: 'KEY' });
+    for (const recoveryKey of [undefined, null, 42, Buffer.alloc(31), Buffer.alloc(33), new Uint16Array(16)]) {
+      assert.throws(() => rekeyAll(path, vectorId, credential, { passphrase: second, recoveryKey }), { code: 'KEY' });
     }
+    assert.throws(() => rekeyAll(path, vectorId, credential, { passphrase: second, recoveryKey: 'TEST ONLY' }), /format/u);
+    const badChecksum = NEW_RECOVERY.slice(0, -1) + (NEW_RECOVERY.endsWith('A') ? 'B' : 'A');
+    assert.throws(() => rekeyAll(path, vectorId, credential, { passphrase: second, recoveryKey: badChecksum }),
+      /checksum/u);
     assert.throws(() => rekeyAll(path, vectorId, { ...credential, recoveryKey: vectorText }, {
-      passphrase: second, currentCollectionIds: [collection], historicalCollectionIds: [another],
+      passphrase: second, recoveryKey: NEW_RECOVERY,
     }), { code: 'KEY' });
     assert.throws(() => decodeKeyring(initial, { ...credential, recoveryKey: vectorRecovery }, vectorId), { code: 'KEY' });
     assert.equal(mockKdf.mock.callCount(), 0);
@@ -252,7 +245,7 @@ test('rekey requires a full, disjoint partition and exactly one credential befor
   }
 });
 
-test('a throwing rekey handoff leaves the original bytes and clears borrowed keys', t => {
+test('a throwing rekey handoff leaves the original bytes and no pending file', t => {
   const initial = vector(cases.keyring);
   const path = testPath(t, initial);
   const failure = new Error('TEST ONLY staging failure');
@@ -261,15 +254,15 @@ test('a throwing rekey handoff leaves the original bytes and clears borrowed key
   syncBuiltinESMExports();
   try {
     assert.throws(() => rekeyAll(path, vectorId, { passphrase: cases.passphrase }, {
-      passphrase: second, currentCollectionIds: [cases.ids.collection], historicalCollectionIds: [],
+      passphrase: second, recoveryKey: NEW_RECOVERY,
       beforePublish(value) {
         handoff = value;
         throw failure;
       },
     }), error => error === failure);
     assert.equal(mockKdf.mock.callCount(), 2);
-    assert.deepEqual(handoff.oldTombstoneKey, Buffer.alloc(32));
-    assert.deepEqual(handoff.newTombstoneKey, Buffer.alloc(32));
+    // A-53: the handoff no longer lends tombstone keys (the tombstone key does not rotate).
+    assert.deepEqual(Object.keys(handoff).sort(), ['collectionIds', 'indexKeyId']);
     assert.deepEqual(readFileSync(path), initial);
     assert.deepEqual(pendingFiles(path), []);
   } finally {

@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
-  createVault, encodeKeyring, encodeRecord, FRAME_BYTES, readVaultRecord, rekeyAll, sha256, unlockByRecovery,
+  createVault, encodeKeyring, encodeRecord, ensureCollectionKeys, FRAME_BYTES, readVaultRecord, rekeyAll, sha256, unlockByRecovery,
   VaultWriter, verifyVault, verifyVaultDeep,
 } from '../src/index.ts';
 import { formatRecoveryKey } from '../src/recovery.ts';
@@ -112,19 +112,28 @@ test('append, read, seal, deduplicate, continue through an event-free segment, a
 });
 
 test('rekey keeps sealed history readable and scopes blob deduplication to a collection key', t => {
-  const { directory, unlocked } = makeVault(t);
-  const item = blob('TEST ONLY duplicated content across collections');
+  const { directory, unlocked: initial } = makeVault(t);
+  // A-53: rekeyAll rotates a collection whose ID follows A-41 (the vector collection does not), so this test makes one
+  // with ensureCollectionKeys under a new synthetic profile. Version 1 first: the vector starts one below the ceiling.
+  writeFixtureKeyring(directory, initial, fixtureKeyEntries(initial), 1);
+  const { keyIds } = ensureCollectionKeys(keyringPath(directory), identity.vaultId,
+    { recoveryKey: Buffer.from(cases.recovery_key, 'hex') }, 'TEST ONLY rekey profile', ['TEST ONLY/collection']);
+  const current = keyIds.get('TEST ONLY/collection');
+  const unlocked = unlockFixture(directory);
+  const item = { ...blob('TEST ONLY duplicated content across collections'), keyId: current };
   const old = withWriter(directory, unlocked, writer => {
     const [stored] = writer.appendBatch([item]);
     writer.closeSegment();
     return stored;
   });
-  const { recoveryKey, collectionIds } = rekeyAll(keyringPath(directory), identity.vaultId, {
+  const recoveryKey = formatRecoveryKey(Buffer.alloc(32, 0x52));
+  const { collectionIds } = rekeyAll(keyringPath(directory), identity.vaultId, {
     recoveryKey: formatRecoveryKey(Buffer.from(cases.recovery_key, 'hex')),
-  }, { passphrase: 'TEST ONLY rotate the vault', currentCollectionIds: [keyId], historicalCollectionIds: [] });
+  }, { passphrase: 'TEST ONLY rotate the vault', recoveryKey });
   const rotated = unlockByRecovery(keyringPath(directory), identity.vaultId, recoveryKey);
+  assert.ok(collectionIds.has(current));
   const [next, duplicate] = withWriter(directory, rotated, writer => {
-    const newItem = { ...item, keyId: collectionIds.get(keyId) };
+    const newItem = { ...item, keyId: collectionIds.get(current) };
     const results = writer.appendBatch([newItem, newItem]);
     writer.closeSegment();
     return results;
@@ -173,7 +182,7 @@ function setCollectionState(directory, unlocked, destroyed) {
     if (entry.key_id !== collection) return entry;
     const { key_id, kind, parent } = entry;
     return destroyed ? { key_id, kind, parent, state: 'destroyed', destroyed_at: date }
-      : { key_id, kind, parent, state: 'active', created_at: date, key: Buffer.alloc(32, 0x42) };
+      : { key_id, kind, parent, state: 'active', created_at: date, key: Buffer.alloc(32, 0x42), label: 'TEST ONLY/erased' };
   });
   return writeFixtureKeyring(directory, unlocked, entries, destroyed ? 2 : 1);
 }
@@ -182,7 +191,9 @@ function fixtureKeyEntries(unlocked) {
   return unlocked.keyring.keys.map(({ key_id, kind, parent, state, created_at, destroyed_at }) => {
     const entry = { key_id, kind, parent };
     if (state === 'destroyed') return { ...entry, state, destroyed_at };
-    return { ...entry, state, created_at, key: unlocked.keys.get(key_id), label: unlocked.labels.get(key_id) };
+    // A-53 (format 2): a collection entry carries its label too.
+    const label = kind === 'collection' ? unlocked.collectionLabels.get(key_id) : unlocked.labels.get(key_id);
+    return { ...entry, state, created_at, key: unlocked.keys.get(key_id), label };
   });
 }
 
@@ -201,9 +212,10 @@ for (const [kind, destroyedId] of [['index', cases.ids.index], ['profile', '06'.
         key_id: destroyedId, kind, parent: 'master', state: 'destroyed', destroyed_at: identity.createdAt,
       }], 1);
     }
-    const { recoveryKey } = rekeyAll(keyringPath(directory), identity.vaultId, {
+    const recoveryKey = formatRecoveryKey(Buffer.alloc(32, 0x52));
+    rekeyAll(keyringPath(directory), identity.vaultId, {
       recoveryKey: formatRecoveryKey(Buffer.from(cases.recovery_key, 'hex')),
-    }, { passphrase: 'TEST ONLY rotate the vault', currentCollectionIds: [keyId], historicalCollectionIds: [] });
+    }, { passphrase: 'TEST ONLY rotate the vault', recoveryKey });
     const rotated = unlockByRecovery(keyringPath(directory), identity.vaultId, recoveryKey);
     const entry = rotated.keyring.keys.find(item => item.key_id === destroyedId);
     assert.equal(entry.kind, kind);

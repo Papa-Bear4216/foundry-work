@@ -63,6 +63,22 @@ function deriveId(nk: Buffer, profileKeyId: string, name: string): string {
 }
 
 /**
+ * A-53: the A-41 IDs of (profile key ID, collection name) pairs under one master key, in input order. `rekeyAll` uses
+ * it to find each collection's current entry under the old MK and its new ID under the new MK. The name is the entry's
+ * collection label (the rule marker's label is its reserved marker name). Zeroes NK; does not touch `masterKey`.
+ */
+export function deriveCollectionKeyIds(
+  masterKey: Buffer, vaultId: string, pairs: readonly (readonly [profileKeyId: string, name: string])[],
+): string[] {
+  const nk = vaultKey(masterKey, vaultId, ID_LABEL);
+  try {
+    return pairs.map(([profileKeyId, name]) => deriveId(nk, profileKeyId, name));
+  } finally {
+    nk.fill(0);
+  }
+}
+
+/**
  * A-48 (P-2a): what the caller knows from the vault's `key.destroyed` events (the profiles store derives both sets).
  * `profiles` holds erased profile labels, `collections` erased collection names (keyring names, `<profile>/...`).
  * A set that is given replaces the conservative rule below; a caller that passes nothing keeps it.
@@ -179,10 +195,11 @@ export function ensureCollectionKeys(
     } else {
       if (!hasCollections) {
         check(!entries.some(entry => entry.key_id === markerId), 'KEY');
-        additions.push({ key_id: markerId, kind: 'collection', parent: profileKeyId, key: fresh() });
+        additions.push({ key_id: markerId, kind: 'collection', parent: profileKeyId, key: fresh(), label: RULE_MARKER });
       }
+      // A-53: every new collection entry carries its name as its label (the marker: its reserved marker name).
       for (const name of absent) {
-        additions.push({ key_id: ids.get(name)!, kind: 'collection', parent: profileKeyId, key: fresh() });
+        additions.push({ key_id: ids.get(name)!, kind: 'collection', parent: profileKeyId, key: fresh(), label: name });
       }
       publishKeyring(keyringPath, appendKeyringEntries(ring, unlocked.masterKey, unlocked.keys, additions), previous);
     }
@@ -378,5 +395,6 @@ export function destroyErasureKeys(
     for (const key of unlocked.keys.values()) key.fill(0);
     unlocked.masterKey.fill(0);
     unlocked.labels.clear();
+    unlocked.collectionLabels.clear();
   }
 }

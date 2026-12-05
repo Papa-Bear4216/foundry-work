@@ -1,10 +1,11 @@
-import type { Buffer } from 'node:buffer';
+import { Buffer } from 'node:buffer';
 import { randomBytes } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { check } from './bytes.ts';
+import { deriveCollectionKeyIds } from './collection-keys.ts';
 import {
   changeKeyringPassphrase, createUnlockSession, decodeKeyring, encodeKeyring, nextKeyringVersion, readKeyring,
-  replacementParallelism, resetKeyringPassphrase, snapshotCredential, tombstoneKey, unlockKeyring, validateParallelism,
+  replacementParallelism, resetKeyringPassphrase, snapshotCredential, unlockKeyring, validateParallelism,
 } from './keyring.ts';
 import type { KdfParallelism, UnlockSession, VaultCredential } from './keyring.ts';
 import { publishKeyring } from './keyring-file.ts';
@@ -100,113 +101,134 @@ export function resetPassphrase(
 }
 
 interface RekeyOptions extends PassphraseOptions {
-  /** Together these lists must partition all active collection IDs. */
-  currentCollectionIds: readonly string[];
-  historicalCollectionIds: readonly string[];
-  /** Called synchronously under the writer lock. The tombstone buffers are borrowed for the call. */
+  /**
+   * A-53: the new recovery key, chosen and shown by the caller BEFORE any lock (P-2c1b). 32 bytes or its printed form
+   * (validated as `decodeRecoveryKey` does). `rekeyAll` copies it and zeroes its copy; the caller owns its own buffer.
+   */
+  recoveryKey: Buffer | string;
+  /** Called synchronously under the writer lock, after the new keyring is encoded and before it is published. */
   beforePublish?: (handoff: RekeyHandoff) => undefined;
 }
 
 export interface RekeyHandoff {
-  oldTombstoneKey: Buffer;
-  newTombstoneKey: Buffer;
   collectionIds: ReadonlyMap<string, string>;
   indexKeyId: string;
 }
 
-/** Rotate keys for future writes. The result contains a new, one-time recovery key and the writer's new collection IDs. */
+/** A-53: read the caller's new recovery key once into a fresh 32-byte buffer that this call owns. */
+function newRecoveryKey(value: unknown): Buffer {
+  if (typeof value === 'string') return decodeRecoveryKey(value);
+  check(value instanceof Uint8Array && value.length === 32, 'KEY');
+  return Buffer.from(value);
+}
+
+/**
+ * Rotate keys for future writes (A-32, A-53). The new master key is random; the new recovery key comes from the caller.
+ * A-53 (R-C1, R-C2): the current/historical split of collection keys is derived, not passed in. For each active
+ * collection entry the CURRENT entry of its (parent profile, label) pair is the active entry whose key ID equals the
+ * A-41 ID of that name under the OLD master key; every other active entry with that parent and label is historical.
+ * Each current collection (the A-41 rule marker included) gets a new entry with the A-41 ID under the NEW master key,
+ * the same label and a new random key; the old entry is retained as historical WITH its label. A pair whose derived
+ * ID is absent or destroyed has no current entry: its entries are retained as historical and nothing new is created
+ * (a rekey never revives an erased collection). An active collection under an inactive profile cannot occur:
+ * `validateKeyring` refuses it. Profile key IDs stay with new keys and the same labels; the signing entry is retained
+ * unchanged; the active index key is destroyed and a new one returned; destroyed entries stay destroyed.
+ * The result holds the new collection IDs (old current ID -> new current ID) and the new index key ID.
+ */
 export function rekeyAll(path: string, vaultId: string, credential: Credential, options: RekeyOptions) {
   if (options.parallelism !== undefined) validateParallelism(options.parallelism);
-  const previous = readFileSync(path);
-  const ring = readKeyring(previous, vaultId);
-  const version = nextKeyringVersion(ring.version);
-  const parallelism = replacementParallelism(ring.kdf.p, options.parallelism);
-  const activeCollections = new Set(ring.keys.filter(entry => entry.kind === 'collection' && entry.state === 'active')
-    .map(entry => entry.key_id));
-  check(Array.isArray(options.currentCollectionIds) && Array.isArray(options.historicalCollectionIds), 'KEY');
-  const currentIds = new Set(options.currentCollectionIds);
-  const historicalIds = new Set(options.historicalCollectionIds);
-  check(currentIds.size === options.currentCollectionIds.length
-    && historicalIds.size === options.historicalCollectionIds.length
-    && currentIds.size + historicalIds.size === activeCollections.size
-    && [...currentIds].every(id => activeCollections.has(id))
-    && [...historicalIds].every(id => activeCollections.has(id) && !currentIds.has(id)), 'KEY');
-  const snapshot = snapshotCredential(credential, true);
-  const hasPassphrase = 'passphrase' in snapshot;
-  const hasRecovery = 'recoveryKey' in snapshot;
-  const oldRecovery = hasRecovery ? decodeRecoveryKey((snapshot as { recoveryKey: string }).recoveryKey) : undefined;
+  const recovery = newRecoveryKey(options.recoveryKey);
   try {
-    const unlocked = unlockKeyring(
-      ring,
-      hasRecovery ? { recoveryKey: oldRecovery! }
-        : hasPassphrase ? { passphrase: (snapshot as { passphrase: string }).passphrase }
-          : { session: (snapshot as { session: UnlockSession }).session },
-    );
-    const generated: Buffer[] = [];
+    const previous = readFileSync(path);
+    const ring = readKeyring(previous, vaultId);
+    const version = nextKeyringVersion(ring.version);
+    const parallelism = replacementParallelism(ring.kdf.p, options.parallelism);
+    const snapshot = snapshotCredential(credential, true);
+    const hasPassphrase = 'passphrase' in snapshot;
+    const hasRecovery = 'recoveryKey' in snapshot;
+    const oldRecovery = hasRecovery ? decodeRecoveryKey((snapshot as { recoveryKey: string }).recoveryKey) : undefined;
     try {
-      const newKey = () => {
-        const key = randomBytes(32);
-        generated.push(key);
-        return key;
-      };
-      const masterKey = newKey();
-      const recovery = newKey();
-      const created_at = now();
-      const ids = new Set(ring.keys.map(entry => entry.key_id));
-      const newId = () => {
-        let id: string;
-        do id = randomBytes(16).toString('hex'); while (ids.has(id));
-        ids.add(id);
-        return id;
-      };
-      const collectionIds = new Map<string, string>();
-      const entries = ring.keys.flatMap<Parameters<typeof encodeKeyring>[0]['entries'][number]>(entry => {
-        if (entry.state === 'destroyed') return [entry];
-        const { key_id, kind, parent, state } = entry;
-        if (kind === 'index') return [{ key_id, kind, parent, state: 'destroyed', destroyed_at: created_at }];
-        const identity = { key_id, kind, parent, state };
-        const oldKey = unlocked.keys.get(key_id)!;
-        const retained = { ...identity, created_at: entry.created_at, key: oldKey };
-        if (kind === 'collection') {
-          if (!currentIds.has(key_id)) return [retained];
-          const nextId = newId();
-          collectionIds.set(key_id, nextId);
-          return [retained, { ...identity, key_id: nextId, created_at, key: newKey() }];
-        }
-        if (kind === 'signing') return [retained];
-        return [{ ...identity, created_at, key: newKey(), label: unlocked.labels.get(key_id) }];
-      });
-      const indexKeyId = newId();
-      entries.push({ key_id: indexKeyId, kind: 'index', parent: 'master', state: 'active', created_at, key: newKey() });
-      const next = encodeKeyring({ vaultId, version, masterKey, entries, parallelism }, options.passphrase, recovery);
-      const verified = decodeKeyring(next, { recoveryKey: recovery }, vaultId);
-      verified.masterKey.fill(0);
-      for (const key of verified.keys.values()) key.fill(0);
+      const unlocked = unlockKeyring(
+        ring,
+        hasRecovery ? { recoveryKey: oldRecovery! }
+          : hasPassphrase ? { passphrase: (snapshot as { passphrase: string }).passphrase }
+            : { session: (snapshot as { session: UnlockSession }).session },
+      );
+      const generated: Buffer[] = [];
+      try {
+        const newKey = () => {
+          const key = randomBytes(32);
+          generated.push(key);
+          return key;
+        };
+        const masterKey = newKey();
+        const created_at = now();
+        const ids = new Set(ring.keys.map(entry => entry.key_id));
+        const newId = () => {
+          let id: string;
+          do id = randomBytes(16).toString('hex'); while (ids.has(id));
+          ids.add(id);
+          return id;
+        };
 
-      const result = { recoveryKey: formatRecoveryKey(recovery), collectionIds, indexKeyId };
-      const beforePublish = options.beforePublish;
-      publishKeyring(path, next, previous, beforePublish && (() => {
-        const oldTombstoneKey = tombstoneKey(unlocked.masterKey, vaultId);
-        try {
-          const newTombstoneKey = tombstoneKey(masterKey, vaultId);
-          try {
-            check(beforePublish({
-              oldTombstoneKey, newTombstoneKey, collectionIds: new Map(collectionIds), indexKeyId,
-            }) === undefined, 'KEY');
-          } finally {
-            newTombstoneKey.fill(0);
+        // Derived partition: an active collection is current when its ID is the A-41 ID of its label under the old MK.
+        const activeCollections = ring.keys.filter(entry => entry.kind === 'collection' && entry.state === 'active');
+        const pairs = activeCollections.map(entry => {
+          const label = unlocked.collectionLabels.get(entry.key_id);
+          check(label !== undefined, 'KEY');
+          return [entry.parent, label] as const;
+        });
+        const oldIds = deriveCollectionKeyIds(unlocked.masterKey, vaultId, pairs);
+        const newIds = deriveCollectionKeyIds(masterKey, vaultId, pairs);
+        const nextIdFor = new Map<string, string>();
+        activeCollections.forEach((entry, index) => {
+          if (entry.key_id !== oldIds[index]) return;
+          const nextId = newIds[index]!;
+          check(!ids.has(nextId), 'KEY');
+          ids.add(nextId);
+          nextIdFor.set(entry.key_id, nextId);
+        });
+
+        const collectionIds = new Map<string, string>();
+        const entries = ring.keys.flatMap<Parameters<typeof encodeKeyring>[0]['entries'][number]>(entry => {
+          if (entry.state === 'destroyed') return [entry];
+          const { key_id, kind, parent, state } = entry;
+          if (kind === 'index') return [{ key_id, kind, parent, state: 'destroyed', destroyed_at: created_at }];
+          const identity = { key_id, kind, parent, state };
+          const oldKey = unlocked.keys.get(key_id)!;
+          if (kind === 'signing') return [{ ...identity, created_at: entry.created_at, key: oldKey }];
+          if (kind === 'collection') {
+            const label = unlocked.collectionLabels.get(key_id)!;
+            const retained = { ...identity, created_at: entry.created_at, key: oldKey, label };
+            const nextId = nextIdFor.get(key_id);
+            if (nextId === undefined) return [retained];
+            collectionIds.set(key_id, nextId);
+            return [retained, { ...identity, key_id: nextId, created_at, key: newKey(), label }];
           }
-        } finally {
-          oldTombstoneKey.fill(0);
-        }
-      }));
-      return result;
+          return [{ ...identity, created_at, key: newKey(), label: unlocked.labels.get(key_id) }];
+        });
+        const indexKeyId = newId();
+        entries.push({ key_id: indexKeyId, kind: 'index', parent: 'master', state: 'active', created_at, key: newKey() });
+        const next = encodeKeyring({ vaultId, version, masterKey, entries, parallelism }, options.passphrase, recovery);
+        const verified = decodeKeyring(next, { recoveryKey: recovery }, vaultId);
+        verified.masterKey.fill(0);
+        for (const key of verified.keys.values()) key.fill(0);
+
+        const result = { collectionIds, indexKeyId };
+        const beforePublish = options.beforePublish;
+        publishKeyring(path, next, previous, beforePublish && (() => {
+          check(beforePublish({ collectionIds: new Map(collectionIds), indexKeyId }) === undefined, 'KEY');
+        }));
+        return result;
+      } finally {
+        for (const key of generated) key.fill(0);
+        for (const key of unlocked.keys.values()) key.fill(0);
+        unlocked.masterKey.fill(0);
+      }
     } finally {
-      for (const key of generated) key.fill(0);
-      for (const key of unlocked.keys.values()) key.fill(0);
-      unlocked.masterKey.fill(0);
+      oldRecovery?.fill(0);
     }
   } finally {
-    oldRecovery?.fill(0);
+    recovery.fill(0);
   }
 }

@@ -71,9 +71,9 @@ function createVault(vaultDir, { secondCollection = false } = {}) {
     entries: [
       { key_id: randomBytes(16).toString('hex'), kind: 'signing', parent: 'master', state: 'active', created_at: createdAt, key: signingSeed },
       { key_id: profileKeyId, kind: 'profile', parent: 'master', state: 'active', created_at: createdAt, key: randomBytes(32), label: 'me' },
-      { key_id: collectionKeyId, kind: 'collection', parent: profileKeyId, state: 'active', created_at: createdAt, key: randomBytes(32) },
+      { key_id: collectionKeyId, kind: 'collection', parent: profileKeyId, state: 'active', created_at: createdAt, key: randomBytes(32), label: 'TEST ONLY collection' },
       ...(secondCollection
-        ? [{ key_id: secondCollectionKeyId, kind: 'collection', parent: profileKeyId, state: 'active', created_at: createdAt, key: randomBytes(32) }]
+        ? [{ key_id: secondCollectionKeyId, kind: 'collection', parent: profileKeyId, state: 'active', created_at: createdAt, key: randomBytes(32), label: 'TEST ONLY second collection' }]
         : []),
     ],
   }, 'TEST ONLY v7 item-key passphrase', recoveryKey));

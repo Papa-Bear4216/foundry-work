@@ -45,7 +45,9 @@ function withFakeKdf(t, action) {
 const newId = () => crypto.randomBytes(16).toString('hex');
 const signing = () => ({ key_id: newId(), kind: 'signing', parent: 'master', state: 'active' });
 const profile = (key_id, label) => ({ key_id, kind: 'profile', parent: 'master', state: 'active', label });
-const collection = (key_id, parent) => ({ key_id, kind: 'collection', parent, state: 'active' });
+// A-53 (format 2): every active collection entry carries a label (its collection name).
+const collection = (key_id, parent, label = `TEST ONLY/${key_id}`) =>
+  ({ key_id, kind: 'collection', parent, state: 'active', label });
 const destroyed = (key_id, kind, parent) => ({ key_id, kind, parent, state: 'destroyed', destroyed_at: CREATED });
 
 /** A keyring built with encodeKeyring (scrypt mocked). Unlock it with the recovery key or a session. */
@@ -113,11 +115,16 @@ test('on a keyring made by create(): one profile "me", the marker and three coll
   assert.equal(unlocked.keyring.version, 2, 'one version step');
   assert.equal(unlocked.keyring.keys.length, 6, 'signing + profile + marker + 3 collections');
   const markerId = expectedId(unlocked.masterKey, vaultId, P, MARKER);
-  assert.deepEqual({ ...entryOf(unlocked, markerId), created_at: undefined, wrapped: undefined },
-    { key_id: markerId, kind: 'collection', parent: P, state: 'active', created_at: undefined, wrapped: undefined });
+  assert.deepEqual({ ...entryOf(unlocked, markerId), created_at: undefined, wrapped: undefined, label_enc: undefined },
+    { key_id: markerId, kind: 'collection', parent: P, state: 'active', created_at: undefined, wrapped: undefined,
+      label_enc: undefined });
+  // A-53: the marker's label is its reserved marker name, in collectionLabels and never in the profile labels map.
+  assert.equal(unlocked.collectionLabels.get(markerId), MARKER);
+  assert.equal(unlocked.collectionLabels.size, 4);
   for (const name of names) {
     const id = result.keyIds.get(name);
     assert.equal(id, expectedId(unlocked.masterKey, vaultId, P, name), name);
+    assert.equal(unlocked.collectionLabels.get(id), name, 'A-53: the label decodes to the collection name');
     assert.equal(entryOf(unlocked, id).parent, P);
     assert.equal(collectionKeyId(unlocked, 'me', name), id);
     const key = unlocked.collectionEncryptionKey(id);
@@ -154,22 +161,33 @@ test('marker rule: collections without the marker fail KEY; a profile without co
   assert.equal(entryOf(unlocked, expectedId(fresh.masterKey, fresh.vaultId, P, MARKER)).state, 'active');
 });
 
-test('marker rule after rekeyAll: both functions fail KEY and the failed call leaves the keyring unchanged', t => {
+// A-53 (meaning change, R-C1): before P-2c1a this test asserted that both functions failed KEY after a rekey (the
+// new collection IDs were random and no marker existed under the new MK). Now rekeyAll derives the new IDs with the
+// A-41 rule under the new MK and makes the new marker in the same publish, so both functions keep working.
+// Two rekeys and the full set of checks: rekey-lineage.test.mjs.
+test('marker rule after rekeyAll: both functions find the new A-41 IDs and a new name still works', t => {
   const ring = buildRing(t, [signing()]);
   const first = ensureCollectionKeys(ring.path, ring.vaultId, ring.credential, 'me', ['google-takeout/mail/2024']);
   const active = unlock(ring).keyring.keys.filter(entry => entry.kind === 'collection' && entry.state === 'active')
     .map(entry => entry.key_id);
   assert.equal(active.length, 2, 'the collection key and the marker');
-  const { recoveryKey } = withFakeKdf(t, () => rekeyAll(ring.path, ring.vaultId,
-    { recoveryKey: formatRecoveryKey(ring.recovery) },
-    { passphrase: UNUSED_PASSPHRASE, currentCollectionIds: active, historicalCollectionIds: [] }));
-  const credential = { recoveryKey: decodeRecoveryKey(recoveryKey) };
-  for (const names of [['google-takeout/mail/2024'], ['google-takeout/mail/2025']]) {
-    assertFailsUnchanged(ring.path, () => ensureCollectionKeys(ring.path, ring.vaultId, credential, 'me', names), 'KEY');
-  }
+  const recovery = crypto.randomBytes(32);
+  const { collectionIds } = withFakeKdf(t, () => rekeyAll(ring.path, ring.vaultId,
+    { recoveryKey: formatRecoveryKey(ring.recovery) }, { passphrase: UNUSED_PASSPHRASE, recoveryKey: recovery }));
+  assert.deepEqual([...collectionIds.keys()].sort(), [...active].sort(), 'both current entries rotate');
+  const credential = { recoveryKey: recovery };
   const after = decodeKeyring(readFileSync(ring.path), credential, ring.vaultId);
   assert.equal(entryOf(after, first.profileKeyId).kind, 'profile', 'rekeyAll keeps the profile key ID');
-  assert.throws(() => collectionKeyId(after, 'me', 'google-takeout/mail/2024'), { code: 'KEY' });
+  const current = expectedId(after.masterKey, ring.vaultId, first.profileKeyId, 'google-takeout/mail/2024');
+  assert.equal(collectionIds.get(first.keyIds.get('google-takeout/mail/2024')), current);
+  assert.equal(collectionKeyId(after, 'me', 'google-takeout/mail/2024'), current);
+  const existing = ensureCollectionKeys(ring.path, ring.vaultId, credential, 'me', ['google-takeout/mail/2024']);
+  assert.equal(existing.created, 0);
+  assert.equal(existing.keyIds.get('google-takeout/mail/2024'), current);
+  const added = ensureCollectionKeys(ring.path, ring.vaultId, credential, 'me', ['google-takeout/mail/2025']);
+  assert.equal(added.created, 1);
+  assert.equal(added.keyIds.get('google-takeout/mail/2025'),
+    expectedId(after.masterKey, ring.vaultId, first.profileKeyId, 'google-takeout/mail/2025'));
 });
 
 test('erased-profile rule: a destroyed profile and no active "me" fail ERASED; an active "me" beside it works', t => {
@@ -530,3 +548,7 @@ test('P-2a step-1 window: an erased profile or collection whose keys are still a
   assert.equal(ensureCollectionKeys(ring.path, ring.vaultId, ring.credential, 'partner', ['partner/test-source/2025'],
     collectionGone).created, 1);
 });
+
+// P-2c1a (A-53): the rekey-lineage tests live in their own file. The package test list in package.json is fixed for
+// this package (P-2c1a may not edit package.json), so this listed file loads them and `npm test` runs them.
+await import('./rekey-lineage.test.mjs');

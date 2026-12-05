@@ -73,7 +73,7 @@ function createTestVaultWithCollections(vaultDir, passphrase) {
       entries: [
         { key_id: randomBytes(16).toString('hex'), kind: 'signing', parent: 'master', state: 'active', created_at: createdAt, key: signingSeed },
         { key_id: profileKeyId, kind: 'profile', parent: 'master', state: 'active', created_at: createdAt, key: profileKey, label: 'me' },
-        { key_id: collectionKeyId, kind: 'collection', parent: profileKeyId, state: 'active', created_at: createdAt, key: collectionKey },
+        { key_id: collectionKeyId, kind: 'collection', parent: profileKeyId, state: 'active', created_at: createdAt, key: collectionKey, label: 'TEST ONLY collection' },
       ],
     },
     passphrase,

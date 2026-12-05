@@ -1,0 +1,300 @@
+// P-2c1a (A-53): keyring format 2 (collection labels), rekeyAll with the derived current/historical split, and the
+// recovery key from the caller. Run through collection-keys.test.mjs, which imports this file (the package test list
+// is fixed in package.json).
+// TEST ONLY: every credential, key, vault ID and collection name in this file is synthetic.
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import { mkdtempDisposableSync, readFileSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { formatRecoveryKey } from '../src/recovery.ts';
+import {
+  changePassphrase, collectionKeyId, create, createVault, decodeKeyring, decodeRecoveryKey, destroyErasureKeys, encodeKeyring,
+  ensureCollectionKeys, readVaultRecord, rekeyAll, resetPassphrase, retireIndexKey, stageIndexKey, unlockByPassphrase,
+  unlockByRecovery, VaultWriter,
+} from '../src/index.ts';
+
+const MARKER = 'foundry:collection-key-id-rule/v1';
+const PASSPHRASE = 'TEST ONLY rekey lineage passphrase';
+const CREATED = '2026-12-05T00:00:00Z';
+
+function tempDir(t) {
+  const directory = mkdtempDisposableSync(join(tmpdir(), 'vault-rekey-lineage-'));
+  t.after(() => directory.remove());
+  return directory.path;
+}
+
+/** Run `action` with scrypt replaced by a constant (TEST ONLY), so these fixtures run no real KDF. */
+function withFakeKdf(t, action) {
+  const mock = t.mock.method(crypto, 'scryptSync', () => Buffer.alloc(32, 0x5a));
+  syncBuiltinESMExports();
+  try {
+    return action();
+  } finally {
+    mock.mock.restore();
+    syncBuiltinESMExports();
+  }
+}
+
+/** A keyring with only a signing entry (scrypt mocked). Unlock it with the recovery key. */
+function buildRing(t) {
+  const vaultId = crypto.randomBytes(16).toString('hex');
+  const recovery = crypto.randomBytes(32);
+  const entries = [{ key_id: crypto.randomBytes(16).toString('hex'), kind: 'signing', parent: 'master', state: 'active',
+    created_at: CREATED, key: crypto.randomBytes(32) }];
+  const bytes = withFakeKdf(t, () => encodeKeyring({ vaultId, version: 1, masterKey: crypto.randomBytes(32), entries },
+    PASSPHRASE, recovery));
+  const path = join(tempDir(t), 'KEYRING.json');
+  writeFileSync(path, bytes);
+  return { path, vaultId, recovery };
+}
+
+/** The pinned A-41 rule, written out independently of the code under test. */
+function expectedId(masterKey, vaultId, profileKeyId, name) {
+  const nk = Buffer.from(crypto.hkdfSync('sha256', masterKey, Buffer.from(vaultId, 'hex'),
+    Buffer.from('foundry/collection-key-id/v1', 'ascii'), 32));
+  const message = Buffer.concat([Buffer.from(profileKeyId, 'ascii'), Buffer.from([0x0a]), Buffer.from(name, 'utf8')]);
+  return crypto.createHmac('sha256', nk).update(message).digest().subarray(0, 16).toString('hex');
+}
+
+const decode = (path, vaultId, recovery) => decodeKeyring(readFileSync(path), { recoveryKey: recovery }, vaultId);
+const entryOf = (unlocked, id) => unlocked.keyring.keys.find(entry => entry.key_id === id);
+const activeCollections = unlocked => unlocked.keyring.keys
+  .filter(entry => entry.kind === 'collection' && entry.state === 'active');
+
+/** Every active collection entry has a label that decodes to `names.get(key_id)`, only in `collectionLabels`. */
+function assertLabels(unlocked, names, message) {
+  const active = activeCollections(unlocked);
+  assert.deepEqual(new Set(active.map(entry => entry.key_id)), new Set(names.keys()), message);
+  for (const entry of active) {
+    assert.equal(unlocked.collectionLabels.get(entry.key_id), names.get(entry.key_id), message);
+    assert.equal(unlocked.labels.has(entry.key_id), false, message);
+  }
+  assert.equal(unlocked.collectionLabels.size, active.length, message);
+}
+
+/**
+ * One rekey unlocked with the 32-byte `oldRecovery`, with a fresh caller-supplied recovery key (scrypt mocked).
+ * Returns the result and the new 32-byte recovery key.
+ */
+function rekey(t, ring, oldRecovery) {
+  const recovery = crypto.randomBytes(32);
+  const result = withFakeKdf(t, () => rekeyAll(ring.path, ring.vaultId, { recoveryKey: formatRecoveryKey(oldRecovery) },
+    { passphrase: PASSPHRASE, recoveryKey: recovery }));
+  return { ...result, recovery };
+}
+
+test('A-53 format: ensureCollectionKeys labels every collection entry; a missing label or format 1 is refused', t => {
+  const ring = buildRing(t);
+  const credential = { recoveryKey: ring.recovery };
+  // A collection named like the profile: a profile lookup by label must never match it.
+  const me = ensureCollectionKeys(ring.path, ring.vaultId, credential, 'me', ['me', 'system', 'me/mail']);
+  const unlocked = decode(ring.path, ring.vaultId, ring.recovery);
+  const P = me.profileKeyId;
+  const markerId = expectedId(unlocked.masterKey, ring.vaultId, P, MARKER);
+  assertLabels(unlocked, new Map([[markerId, MARKER], ...[...me.keyIds].map(([name, id]) => [id, name])]));
+  assert.deepEqual([...unlocked.labels], [[P, 'me']], 'the profile labels map holds the profile only');
+  const again = ensureCollectionKeys(ring.path, ring.vaultId, credential, 'me', ['me']);
+  assert.equal(again.profileKeyId, P, 'the profile "me" is found, not the collection named "me"');
+  assert.equal(again.created, 0);
+
+  // An active collection entry without a label: KEY when encoding.
+  const signing = { key_id: '01'.repeat(16), kind: 'signing', parent: 'master', state: 'active', created_at: CREATED,
+    key: Buffer.alloc(32, 1) };
+  const profile = { key_id: '02'.repeat(16), kind: 'profile', parent: 'master', state: 'active', created_at: CREATED,
+    key: Buffer.alloc(32, 2), label: 'me' };
+  const unlabelled = { key_id: '03'.repeat(16), kind: 'collection', parent: profile.key_id, state: 'active',
+    created_at: CREATED, key: Buffer.alloc(32, 3) };
+  for (const label of [undefined, '', '\ud800', 7]) {
+    assert.throws(() => withFakeKdf(t, () => encodeKeyring({ vaultId: ring.vaultId, version: 1,
+      masterKey: Buffer.alloc(32, 4), entries: [signing, profile, { ...unlabelled, label }] }, PASSPHRASE, ring.recovery)),
+    { code: 'KEY' }, String(label));
+  }
+  // A stored active collection entry without `label_enc` fails the shape check, as a profile without one does.
+  const stored = JSON.parse(readFileSync(ring.path, 'utf8'));
+  const withoutLabel = structuredClone(stored);
+  delete withoutLabel.keys.find(entry => entry.key_id === markerId).label_enc;
+  assert.throws(() => decodeKeyring(Buffer.from(JSON.stringify(withoutLabel)), credential, ring.vaultId),
+    { code: 'SCHEMA' });
+  // Format 1 is refused before any KDF call (no migration, no reading of `foundry-keyring/1`).
+  const formatOne = { ...stored, format: 'foundry-keyring/1' };
+  const before = readFileSync(ring.path);
+  writeFileSync(ring.path, JSON.stringify(formatOne));
+  assert.throws(() => decodeKeyring(readFileSync(ring.path), credential, ring.vaultId), { code: 'VERSION' });
+  assert.throws(() => ensureCollectionKeys(ring.path, ring.vaultId, credential, 'me', ['me/new']), { code: 'VERSION' });
+  assert.throws(() => rekeyAll(ring.path, ring.vaultId, { recoveryKey: formatRecoveryKey(ring.recovery) },
+    { passphrase: PASSPHRASE, recoveryKey: crypto.randomBytes(32) }), { code: 'VERSION' });
+  writeFileSync(ring.path, before);
+});
+
+test('A-53 label survival: every keyring writer in turn keeps every active collection label', t => {
+  const ring = buildRing(t);
+  let recovery = ring.recovery;
+  const credential = () => ({ recoveryKey: recovery });
+  const names = new Map();
+  const remember = (result, profileLabel) => {
+    const unlocked = decode(ring.path, ring.vaultId, recovery);
+    names.set(expectedId(unlocked.masterKey, ring.vaultId, result.profileKeyId, MARKER), MARKER);
+    for (const [name, id] of result.keyIds) names.set(id, name);
+    return profileLabel;
+  };
+  const check = step => assertLabels(decode(ring.path, ring.vaultId, recovery), names, step);
+
+  remember(ensureCollectionKeys(ring.path, ring.vaultId, credential(), 'me', ['me/a', 'me/b', 'system']), 'me');
+  remember(ensureCollectionKeys(ring.path, ring.vaultId, credential(), 'work', ['work/x']), 'work');
+  check('ensureCollectionKeys');
+
+  const erased = destroyErasureKeys(ring.path, ring.vaultId, credential(), { profile: 'me', collection: 'me/b' });
+  assert.equal(erased.destroyed, 1);
+  for (const id of erased.keyIds) names.delete(id);
+  check('destroyErasureKeys');
+  assert.equal(entryOf(decode(ring.path, ring.vaultId, recovery), erased.keyIds[0]).label_enc, undefined,
+    'a destroyed entry keeps no label');
+
+  const indexKeyId = 'ab'.repeat(16);
+  stageIndexKey(ring.path, ring.vaultId, credential(), indexKeyId).fill(0);
+  check('stageIndexKey');
+  retireIndexKey(ring.path, ring.vaultId, credential(), indexKeyId);
+  check('retireIndexKey');
+
+  withFakeKdf(t, () => resetPassphrase(ring.path, ring.vaultId, formatRecoveryKey(recovery),
+    { passphrase: 'TEST ONLY reset passphrase' }));
+  check('resetPassphrase');
+  withFakeKdf(t, () => changePassphrase(ring.path, ring.vaultId, 'TEST ONLY reset passphrase',
+    { passphrase: 'TEST ONLY changed passphrase' }));
+  check('changePassphrase');
+
+  for (const round of [1, 2]) {
+    const result = rekey(t, ring, recovery);
+    recovery = result.recovery;
+    for (const [oldId, newId] of result.collectionIds) names.set(newId, names.get(oldId));
+    check(`rekeyAll ${round}`);
+  }
+  remember(ensureCollectionKeys(ring.path, ring.vaultId, credential(), 'me', ['me/c']), 'me');
+  check('ensureCollectionKeys after two rekeys');
+});
+
+test('A-53 / A-41 after rekey: after one and after two rekeys existing names resolve to the new IDs and new names work',
+  t => {
+    const ring = buildRing(t);
+    let credential = { recoveryKey: ring.recovery };
+    const first = ensureCollectionKeys(ring.path, ring.vaultId, credential, 'me', ['me/mail', 'me/photos']);
+    const P = first.profileKeyId;
+    let current = new Map(first.keyIds);
+    for (const round of [1, 2]) {
+      const result = rekey(t, ring, credential.recoveryKey);
+      credential = { recoveryKey: result.recovery };
+      const after = decode(ring.path, ring.vaultId, result.recovery);
+      assert.equal(entryOf(after, P).kind, 'profile', 'the profile key ID stays');
+      const marker = entryOf(after, expectedId(after.masterKey, ring.vaultId, P, MARKER));
+      assert.equal(marker?.state, 'active', `round ${round}: the marker exists under the new MK`);
+      assert.equal(after.collectionLabels.get(marker.key_id), MARKER);
+      for (const [name, oldId] of current) {
+        const id = expectedId(after.masterKey, ring.vaultId, P, name);
+        assert.equal(result.collectionIds.get(oldId), id, `round ${round}: ${name}`);
+        assert.equal(collectionKeyId(after, 'me', name), id);
+        current.set(name, id);
+      }
+      const existing = ensureCollectionKeys(ring.path, ring.vaultId, credential, 'me', [...current.keys()]);
+      assert.equal(existing.created, 0, `round ${round}: no new key for an existing name`);
+      assert.deepEqual(existing.keyIds, current);
+      const name = `me/new-${round}`;
+      const added = ensureCollectionKeys(ring.path, ring.vaultId, credential, 'me', [name]);
+      assert.equal(added.created, 1);
+      const latest = decode(ring.path, ring.vaultId, result.recovery);
+      assert.equal(added.keyIds.get(name), expectedId(latest.masterKey, ring.vaultId, P, name));
+      assert.equal(collectionKeyId(latest, 'me', name), added.keyIds.get(name));
+      current.set(name, added.keyIds.get(name));
+    }
+  });
+
+test('A-53: a pair whose derived ID is absent or destroyed has no current entry and is retained, never revived', t => {
+  const ring = buildRing(t);
+  const kept = ensureCollectionKeys(ring.path, ring.vaultId, { recoveryKey: ring.recovery }, 'me', ['me/kept', 'me/gone']);
+  const before = decode(ring.path, ring.vaultId, ring.recovery);
+  const P = kept.profileKeyId;
+  const goneId = kept.keyIds.get('me/gone');
+  // TEST ONLY, built directly: `odd` is labelled `me/kept` but is not the A-41 ID of that name (an extra historical
+  // entry beside a real current one); `orphan` is labelled `me/gone`, whose A-41 entry is destroyed (no current entry).
+  const odd = 'fe'.repeat(16);
+  const orphan = 'fd'.repeat(16);
+  const entries = before.keyring.keys.map(entry => entry.key_id === goneId
+    ? { key_id: goneId, kind: 'collection', parent: P, state: 'destroyed', destroyed_at: CREATED }
+    : { key_id: entry.key_id, kind: entry.kind, parent: entry.parent, state: 'active', created_at: entry.created_at,
+      key: before.keys.get(entry.key_id),
+      label: entry.kind === 'profile' ? before.labels.get(entry.key_id) : before.collectionLabels.get(entry.key_id) });
+  entries.push(
+    { key_id: odd, kind: 'collection', parent: P, state: 'active', created_at: CREATED, key: Buffer.alloc(32, 9),
+      label: 'me/kept' },
+    { key_id: orphan, kind: 'collection', parent: P, state: 'active', created_at: CREATED, key: Buffer.alloc(32, 8),
+      label: 'me/gone' },
+  );
+  writeFileSync(ring.path, withFakeKdf(t, () => encodeKeyring({ vaultId: ring.vaultId, version: 2,
+    masterKey: before.masterKey, entries }, PASSPHRASE, ring.recovery)));
+
+  const result = rekey(t, ring, ring.recovery);
+  const after = decode(ring.path, ring.vaultId, result.recovery);
+  const markerId = expectedId(before.masterKey, ring.vaultId, P, MARKER);
+  assert.deepEqual(new Set(result.collectionIds.keys()), new Set([kept.keyIds.get('me/kept'), markerId]),
+    'only the real current entries rotate');
+  for (const [id, label, key] of [[odd, 'me/kept', 9], [orphan, 'me/gone', 8]]) {
+    assert.equal(entryOf(after, id).state, 'active', label);
+    assert.equal(after.collectionLabels.get(id), label, 'retained with its label');
+    assert.deepEqual(after.keys.get(id), Buffer.alloc(32, key), 'and with its old key');
+  }
+  assert.equal(entryOf(after, goneId).state, 'destroyed', 'the erased current entry stays destroyed');
+  const goneEntries = activeCollections(after).filter(entry => after.collectionLabels.get(entry.key_id) === 'me/gone');
+  assert.deepEqual(goneEntries.map(entry => entry.key_id), [orphan], 'no new entry revives the erased name');
+  assert.equal(entryOf(after, expectedId(after.masterKey, ring.vaultId, P, 'me/gone')), undefined);
+});
+
+test('A-53: records written under historical keys stay readable after two rekeys (vault read path)', t => {
+  const directory = join(tempDir(t), 'vault');
+  const created = withFakeKdf(t, () => createVault(directory, { passphrase: PASSPHRASE }));
+  const keyring = join(directory, 'keyring', 'keyring.json');
+  let recovery = decodeRecoveryKey(created.recoveryKey);
+  const unlock = () => unlockByRecovery(keyring, created.vaultId, formatRecoveryKey(recovery));
+  const { keyIds } = ensureCollectionKeys(keyring, created.vaultId, { recoveryKey: recovery }, 'me', ['me/notes']);
+  const write = (unlocked, keyId, text) => {
+    const writer = VaultWriter.open(directory, unlocked);
+    try {
+      const [stored] = writer.appendBatch([{ type: 'blob', keyId, plaintext: Buffer.from(text) }]);
+      writer.closeSegment();
+      return stored.location;
+    } finally {
+      writer.release();
+    }
+  };
+  const written = [[write(unlock(), keyIds.get('me/notes'), 'TEST ONLY generation 0'), 'TEST ONLY generation 0']];
+  let keyId = keyIds.get('me/notes');
+  for (const round of [1, 2]) {
+    const result = rekey(t, { path: keyring, vaultId: created.vaultId }, recovery);
+    recovery = result.recovery;
+    keyId = result.collectionIds.get(keyId);
+    assert.ok(keyId, `round ${round}: the collection rotates`);
+    const text = `TEST ONLY generation ${round}`;
+    written.push([write(unlock(), keyId, text), text]);
+  }
+  const latest = unlock();
+  for (const [location, text] of written) {
+    assert.equal(readVaultRecord(directory, location, latest).plaintext.toString(), text);
+  }
+});
+
+test('A-53: the caller\'s recovery key unlocks the rekeyed keyring; the old recovery key and old passphrase do not',
+  t => {
+    const path = join(tempDir(t), 'KEYRING.json');
+    const { vaultId, recoveryKey: oldRecovery } = create(path, { passphrase: PASSPHRASE });
+    const replacement = 'TEST ONLY rekeyed passphrase';
+    const supplied = crypto.randomBytes(32);
+    const copy = Buffer.from(supplied);
+    const result = rekeyAll(path, vaultId, { passphrase: PASSPHRASE }, { passphrase: replacement, recoveryKey: supplied });
+    assert.deepEqual(supplied, copy, 'the caller keeps its own buffer unchanged');
+    assert.deepEqual(Object.keys(result).sort(), ['collectionIds', 'indexKeyId'], 'no recovery key in the result');
+    const byRecovery = unlockByRecovery(path, vaultId, formatRecoveryKey(supplied));
+    assert.deepEqual(unlockByPassphrase(path, vaultId, replacement).masterKey, byRecovery.masterKey);
+    assert.throws(() => unlockByRecovery(path, vaultId, oldRecovery), { code: 'AUTH' });
+    assert.throws(() => unlockByPassphrase(path, vaultId, PASSPHRASE), { code: 'AUTH' });
+  });

@@ -17,6 +17,8 @@ import { blob, cases, event, fixture, identity, keyId, keyringPath, writable } f
 
 // TEST ONLY: all credentials, keys and content are synthetic.
 const recoveryKey = () => Buffer.from(cases.recovery_key, 'hex');
+// A-53: rekeyAll takes the new recovery key from the caller (TEST ONLY synthetic bytes).
+const NEW_RECOVERY = Buffer.alloc(32, 0x6e);
 
 function setupVault(t, dirName = 'vault') {
   const temp = mkdtempDisposableSync(join(tmpdir(), 'foundry-session-'));
@@ -27,7 +29,7 @@ function setupVault(t, dirName = 'vault') {
   const vaultId = identity.vaultId;
   // Rewrite keyring to version 1 so stage/retire/rekey have version headroom.
   const entries = vector.keyring.keys.map(entry => entry.state === 'destroyed' ? entry : {
-    ...entry, key: vector.keys.get(entry.key_id), label: vector.labels.get(entry.key_id),
+    ...entry, key: vector.keys.get(entry.key_id), label: vector.labels.get(entry.key_id) ?? vector.collectionLabels.get(entry.key_id),
   });
   const initialKeyring = encodeKeyring(
     { vaultId, version: 1, masterKey: vector.masterKey, entries },
@@ -210,8 +212,7 @@ test('recovery-key session runs zero scrypt KDF calls and rekeyAll accepts a ses
     // rekeyAll with { session } runs scrypt only once (for the replacement passphrase wrap).
     rekeyAll(vault.path, vault.vaultId, { session }, {
       passphrase: 'TEST ONLY rekeyed passphrase',
-      currentCollectionIds: [keyId],
-      historicalCollectionIds: [],
+      recoveryKey: NEW_RECOVERY,
     });
     assert.equal(getKdfCallCountForTest(), 1);
   } finally {
@@ -243,8 +244,7 @@ test('dispose zeroes key material and rejects every later use with KEY; forged a
     error => error instanceof VaultFormatError && error.code === 'KEY');
   assert.throws(() => rekeyAll(vault.path, vault.vaultId, { session }, {
     passphrase: 'TEST ONLY unused',
-    currentCollectionIds: [keyId],
-    historicalCollectionIds: [],
+    recoveryKey: NEW_RECOVERY,
   }), error => error instanceof VaultFormatError && error.code === 'KEY');
   assert.deepEqual(readFileSync(vault.path), beforeBytes);
   assert.equal(getKdfCallCountForTest(), 0);
@@ -268,7 +268,7 @@ test('wrong vaultId, rekeyed keyring, and tampered keyring fail KEY or AUTH with
   const otherVaultId = '77'.repeat(16);
   const ringB = decodeKeyring(vaultB.initialKeyring, { recoveryKey: recoveryKey() }, vaultB.vaultId);
   const entriesB = ringB.keyring.keys.map(entry => entry.state === 'destroyed' ? entry : {
-    ...entry, key: ringB.keys.get(entry.key_id), label: ringB.labels.get(entry.key_id),
+    ...entry, key: ringB.keys.get(entry.key_id), label: ringB.labels.get(entry.key_id) ?? ringB.collectionLabels.get(entry.key_id),
   });
   const otherKeyringBytes = encodeKeyring(
     { vaultId: otherVaultId, version: 1, masterKey: ringB.masterKey, entries: entriesB },
@@ -294,8 +294,7 @@ test('wrong vaultId, rekeyed keyring, and tampered keyring fail KEY or AUTH with
     // 2) Rekeyed keyring (same vaultId, new master key via rekeyAll).
     rekeyAll(vaultA.path, vaultA.vaultId, { passphrase: cases.passphrase }, {
       passphrase: 'TEST ONLY post-rekey passphrase',
-      currentCollectionIds: [keyId],
-      historicalCollectionIds: [],
+      recoveryKey: NEW_RECOVERY,
     });
     const rekeyedBytes = readFileSync(vaultA.path);
     resetKdfCallCountForTest();
@@ -356,8 +355,7 @@ test('legacy credentials with session: undefined unlock the committed fixture wh
   const recoveryText = formatRecoveryKey(recoveryKey());
   const rekeyOptions = {
     passphrase: 'TEST ONLY rekey legacy dispatch',
-    currentCollectionIds: [keyId],
-    historicalCollectionIds: [],
+    recoveryKey: NEW_RECOVERY,
   };
 
   // Both legacy forms with session: undefined unlock the committed fixture via decodeKeyring.
@@ -379,13 +377,15 @@ test('legacy credentials with session: undefined unlock the committed fixture wh
   const pathRecovery = join(temp.path, 'ring-recovery.json');
   writeFileSync(pathRecovery, fixtureBytes);
   const rekeyedByRecovery = rekeyAll(pathRecovery, vaultId, { recoveryKey: recoveryText, session: undefined }, rekeyOptions);
-  assert.equal(rekeyedByRecovery.collectionIds.size, 1);
+  // A-53: the vector collection is not an A-41 ID, so it is historical and gets no new ID.
+  assert.equal(rekeyedByRecovery.collectionIds.size, 0);
   assert.equal(JSON.parse(readFileSync(pathRecovery, 'utf8')).version, 9007199254740991);
 
   const pathPassphrase = join(temp.path, 'ring-passphrase.json');
   writeFileSync(pathPassphrase, fixtureBytes);
   const rekeyedByPassphrase = rekeyAll(pathPassphrase, vaultId, { passphrase: cases.passphrase, session: undefined }, rekeyOptions);
-  assert.equal(rekeyedByPassphrase.collectionIds.size, 1);
+  // A-53: the vector collection is not an A-41 ID, so it is historical and gets no new ID.
+  assert.equal(rekeyedByPassphrase.collectionIds.size, 0);
   assert.equal(JSON.parse(readFileSync(pathPassphrase, 'utf8')).version, 9007199254740991);
 
   // unlockVault also accepts legacy forms with session: undefined and rejects bare { session: undefined }.
@@ -462,10 +462,10 @@ test('credential fields are read once into a snapshot, so a getter that changes 
     const viaRekey = changing('session', real, forged);
     const rekeyed = rekeyAll(vault.path, vault.vaultId, viaRekey.credential, {
       passphrase: 'TEST ONLY snapshot rekey passphrase',
-      currentCollectionIds: [keyId],
-      historicalCollectionIds: [],
+      recoveryKey: NEW_RECOVERY,
     });
-    assert.equal(rekeyed.collectionIds.size, 1);
+    // A-53: the vector collection is not an A-41 ID, so it is historical and gets no new ID.
+    assert.equal(rekeyed.collectionIds.size, 0);
     assert.equal(viaRekey.counter.reads, 1);
   } finally {
     real.dispose();
@@ -530,8 +530,7 @@ test('rekeyAll runs scrypt twice with a passphrase-backed session and once with 
   const vault = setupVault(t, 'vault-rekey-kdf');
   const rekeyOptions = {
     passphrase: 'TEST ONLY rekey replacement passphrase',
-    currentCollectionIds: [keyId],
-    historicalCollectionIds: [],
+    recoveryKey: NEW_RECOVERY,
   };
 
   // Passphrase-backed session: 1 scrypt to open the session + 1 scrypt to wrap the new master key = 2.

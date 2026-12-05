@@ -14,8 +14,8 @@ const vaultId = cases.metadata.vault_id;
 const current = cases.passphrase;
 const passphrase = 'TEST ONLY replacement for memory measurement';
 const recoveryKey = formatRecoveryKey(Buffer.from(cases.recovery_key, 'hex'));
-const currentCollectionIds = [cases.ids.collection];
-const historicalCollectionIds = [];
+// A-53: rekeyAll takes the new recovery key from the caller (TEST ONLY synthetic bytes).
+const newRecoveryKey = formatRecoveryKey(Buffer.alloc(32, 0x77));
 const initial = vector('ring-p2.json');
 const initialVersion = JSON.parse(initial).version;
 
@@ -27,7 +27,7 @@ for (const [label, command, input] of [
   ['unlock by recovery', 'unlock-recovery', { vaultId, recoveryKey }],
   ['passphrase change (p=2)', 'change', { vaultId, current, passphrase }],
   ['passphrase reset with the recovery key (p=2)', 'reset-passphrase', { vaultId, recoveryKey, passphrase }],
-  ['rekey all (p=2)', 'rekey', { vaultId, current, passphrase, currentCollectionIds, historicalCollectionIds }],
+  ['rekey all (p=2)', 'rekey', { vaultId, current, passphrase, recoveryKey: newRecoveryKey }],
 ]) {
   using directory = mkdtempDisposableSync(join(tmpdir(), 'vault-key-budget-'));
   const path = join(directory.path, 'KEYRING.json');

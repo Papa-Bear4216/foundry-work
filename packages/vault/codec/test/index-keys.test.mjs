@@ -21,7 +21,9 @@ test('durably stage, reopen, publish, and retry retirement without altering unre
   const vaultId = identity.vaultId;
   const credential = { recoveryKey: Buffer.from(cases.recovery_key, 'hex') };
   const entries = vector.keyring.keys.map(entry => entry.state === 'destroyed' ? entry : {
-    ...entry, key: vector.keys.get(entry.key_id), label: vector.labels.get(entry.key_id),
+    // A-53 (format 2): a collection entry carries its label too.
+    ...entry, key: vector.keys.get(entry.key_id),
+    label: vector.labels.get(entry.key_id) ?? vector.collectionLabels.get(entry.key_id),
   });
   // The fixed vectors exercise the version ceiling. This test needs room for two rewrites.
   const bytes = encodeKeyring({ vaultId, version: 1, masterKey: vector.masterKey, entries },
