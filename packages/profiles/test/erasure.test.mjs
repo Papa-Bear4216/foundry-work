@@ -1,13 +1,13 @@
 // TEST ONLY: P-2a (A-48) erasure tests for `foundry-profiles`. Imported from `profiles.test.mjs` (the package test
 // script lists its files explicitly). Every label, name and passphrase here is synthetic.
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { mkdtempDisposableSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import {
-  createVault, decodeKeyring, decodeRecoveryKey, ensureCollectionKeys, erasureKeyIds, openVaultReplay, verifyVault,
+  createVault, decodeKeyring, decodeRecoveryKey, ensureCollectionKeys, erasureKeyIds, openVaultReplay, rekeyAll, verifyVault,
 } from 'vault';
 import {
   addProfile,
@@ -270,4 +270,47 @@ test('P-2a erasureStatus: M = 1 + copies; a copy counts only with the digest of 
   ];
   const status = erasureStatus(vault.vaultDir, vault.credential, { profile: 'partner', collection: DATA_B }, { index, copies });
   assert.deepEqual(status.keyDestroyed, { onCopies: 2, ofCopies: 4, stillHolding: ['TEST ONLY older', 'TEST ONLY unknown'] });
+});
+
+/**
+ * R36-2: erase DATA_A (the partner profile stays active), then rekey with the vault's erased targets. Returns the
+ * vault with the new credential, the key ID the event recorded and a generation rebuilt after the rekey that records
+ * that destroyed key (as the index records the keys destroyed when its build starts, R26-3).
+ */
+function erasedThenRekeyed(t) {
+  const vault = erasureVault(t);
+  const target = { profile: 'partner', collection: DATA_A };
+  eraseTarget(vault.vaultDir, vault.credential, target, { index: fakeIndex(vault) });
+  const [{ body }] = destroyedEvents(vault);
+  const erased = erasedTargetsOf(loadVaultProfileState(vault.vaultDir, vault.credential));
+  const recoveryKey = randomBytes(32); // TEST ONLY
+  const { indexKeyId } = rekeyAll(vault.keyringPath, vault.vaultId, { passphrase: PASSPHRASE },
+    { passphrase: 'TEST ONLY rekeyed erasure passphrase', recoveryKey, erased });
+  const rekeyed = { ...vault, credential: { recoveryKey } };
+  const generation = {
+    active: indexKeyId, staged: null, retiring: null,
+    lastSeq: loadVaultProfileState(rekeyed.vaultDir, rekeyed.credential).lastEventSeq, destroyedKeys: [body.key_id],
+  };
+  return { vault: rekeyed, target, recorded: body.key_id, generation };
+}
+
+test('R36-2: a finished collection erasure stays finished after a rekey (key destroyed, removed from the index)', t => {
+  const { vault, target, recorded, generation } = erasedThenRekeyed(t);
+  assert.ok(keyStates(vault).includes(`${recorded}:collection:destroyed`), 'the destroyed entry keeps its old ID');
+  // erasure.ts keysDestroyed (lines 295-297) and indexCurrent (lines 323-326) pass the event's key_id to listedKeys.
+  const status = erasureStatus(vault.vaultDir, vault.credential, target, { index: { generation: () => generation }, copies: [] });
+  assert.equal(status.hidden, true);
+  assert.equal(status.removedFromIndex, true, 'the rebuilt generation records the destroyed key');
+  assert.deepEqual(status.keyDestroyed, { onCopies: 1, ofCopies: 1, stillHolding: [] });
+});
+
+test('R36-2: a retry of the erasure after a rekey is a no-op', {
+  todo: 'erasure.ts:430 calls destroyErasureKeys without the event key_id (outside the R36-8 edits); see the report',
+}, t => {
+  const { vault, target, generation } = erasedThenRekeyed(t);
+  const keys = keyStates(vault);
+  const index = { generation: () => generation, ensure: isCurrent => (isCurrent(generation) ? false : assert.fail('rebuild')) };
+  const again = eraseTarget(vault.vaultDir, vault.credential, target, { index });
+  assert.deepEqual([again.appendedEvent, again.keysDestroyed, again.rebuiltIndex], [false, 0, false]);
+  assert.deepEqual(keyStates(vault), keys);
 });

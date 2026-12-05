@@ -278,6 +278,7 @@ export function withKeyring<T>(
     unlocked.masterKey.fill(0);
     for (const key of unlocked.keys.values()) key.fill(0);
     unlocked.labels.clear();
+    unlocked.collectionLabels.clear();
   }
 }
 
