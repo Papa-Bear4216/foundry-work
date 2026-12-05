@@ -359,9 +359,11 @@ keyring MAC. The rewrite can use the current passphrase to unlock MK and needs n
   and knows the earlier passphrase can still unwrap the keys that keyring held. After a
   suspected passphrase leak, use `foundry vault rekey --all` with a fresh passphrase.
 - `foundry vault rekey --all` rotates MK and the profile, collection and index keys
-  for future writes. It issues a new recovery key, which is shown once; the command
-  generates and shows it before it takes any lock and passes it to the library
-  (`rekeyAll` does not generate it). The new keyring keeps historical collection keys,
+  for future writes. It issues a new recovery key; the command generates it and passes
+  it to the library (`rekeyAll` does not generate it), then shows it once after the
+  publish, like `init`, with no confirmation step. The current recovery key is refused
+  as the new one. A rekey is refused (`ERASED`) while an erasure is recorded but not
+  finished: the erasure must finish first. The new keyring keeps historical collection keys,
   with their name labels, wrapped under the new hierarchy so it can read existing
   records by their original IDs. The library derives which collection keys are current:
   for each (profile, collection name label) pair, the current entry is the active entry
@@ -530,7 +532,7 @@ Append-only storage and "delete my data" are reconciled by destroying keys.
 | Request | Mechanism | Effect |
 |---|---|---|
 | Erase a profile | Destroy the profile key and all its collection keys in the keyring; append `key.destroyed`; purge the profile's rows from the index and vacuum | Every copy of that data, sealed or not, is unreadable once every keyring copy is updated |
-| Erase a collection | Same, for one collection key | Same, narrower |
+| Erase a collection | Same, for every key of the collection's lineage (its current key and every historical key a rekey kept) | Same, narrower |
 | Erase one item | Append `redaction.applied` (hidden from all projections at once). Physical removal needs `foundry vault rekey <collection>`: remaining items are re-encrypted under a new collection key into new segments and the old key is destroyed | Hidden immediately; unreadable after the re-key |
 
 Order of operations. Each step is durable before the next starts, and an interrupted
@@ -569,8 +571,11 @@ so confirm redactions made after a rekey. A rekey after a suspected passphrase l
 not protect that fact.
 
 A collection erasure covers each historical ID of that collection as well as its current
-ID: the lineage of a collection is every collection entry with the same parent profile
-and the same name label, and the one erasure mapping returns them all (A-48, A-53). The
+ID: the lineage of a collection is every active collection entry with the same parent
+profile and the same authenticated name label, plus the key the erasure event recorded,
+and the one erasure mapping returns them all (A-48, A-53). The lookup is by label: an
+entry with another label never matches, even at the ID the key ID rule gives for the
+name. The
 command that recovers the switch to the new write IDs and index generation after a
 vault-wide rekey is planned separately (P-2c1b).
 
