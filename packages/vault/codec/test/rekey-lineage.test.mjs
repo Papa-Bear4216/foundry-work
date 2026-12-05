@@ -3,12 +3,14 @@
 // is fixed in package.json).
 // TEST ONLY: every credential, key, vault ID and collection name in this file is synthetic.
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import { mkdtempDisposableSync, readFileSync, writeFileSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { formatRecoveryKey } from '../src/recovery.ts';
 import {
   changePassphrase, collectionKeyId, create, createVault, decodeKeyring, decodeRecoveryKey, destroyErasureKeys, encodeKeyring,
@@ -57,6 +59,22 @@ function expectedId(masterKey, vaultId, profileKeyId, name) {
     Buffer.from('foundry/collection-key-id/v1', 'ascii'), 32));
   const message = Buffer.concat([Buffer.from(profileKeyId, 'ascii'), Buffer.from([0x0a]), Buffer.from(name, 'utf8')]);
   return crypto.createHmac('sha256', nk).update(message).digest().subarray(0, 16).toString('hex');
+}
+
+/** Same helper as collection-keys.test.mjs; returns undefined when no Python interpreter can be started. */
+function pythonUnlock(keyring, vaultId, passphrase, recoveryKey, collectionIds) {
+  const script = fileURLToPath(new URL('../../reference/check_keyring.py', import.meta.url));
+  const result = spawnSync(process.env.VAULT_TEST_PYTHON || 'python', ['-B', script], {
+    input: JSON.stringify({
+      keyring: keyring.toString('base64'), vaultId, passphrase,
+      recovery: decodeRecoveryKey(recoveryKey).toString('hex'), collectionIds,
+    }),
+    encoding: 'utf8', timeout: 60_000,
+  });
+  if (result.error?.code === 'ENOENT') return undefined;
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, result.stderr);
+  return JSON.parse(result.stdout);
 }
 
 const decode = (path, vaultId, recovery) => decodeKeyring(readFileSync(path), { recoveryKey: recovery }, vaultId);
@@ -287,6 +305,8 @@ test('A-53: the caller\'s recovery key unlocks the rekeyed keyring; the old reco
   t => {
     const path = join(tempDir(t), 'KEYRING.json');
     const { vaultId, recoveryKey: oldRecovery } = create(path, { passphrase: PASSPHRASE });
+    // A collection and its marker, so the rekeyed keyring holds rotated current entries and labelled historical ones.
+    ensureCollectionKeys(path, vaultId, { recoveryKey: decodeRecoveryKey(oldRecovery) }, 'me', ['me/notes']);
     const replacement = 'TEST ONLY rekeyed passphrase';
     const supplied = crypto.randomBytes(32);
     const copy = Buffer.from(supplied);
@@ -297,6 +317,17 @@ test('A-53: the caller\'s recovery key unlocks the rekeyed keyring; the old reco
     assert.deepEqual(unlockByPassphrase(path, vaultId, replacement).masterKey, byRecovery.masterKey);
     assert.throws(() => unlockByRecovery(path, vaultId, oldRecovery), { code: 'AUTH' });
     assert.throws(() => unlockByPassphrase(path, vaultId, PASSPHRASE), { code: 'AUTH' });
+
+    // The Python reference reader opens the rekeyed format-2 keyring with both new credentials and derives the same
+    // keys for the historical entries (old IDs) and the rotated current entries (new IDs).
+    assert.equal(result.collectionIds.size, 2, 'the collection and the marker rotate');
+    const ids = [...result.collectionIds.keys(), ...result.collectionIds.values()];
+    const python = pythonUnlock(readFileSync(path), vaultId, replacement, formatRecoveryKey(supplied), ids);
+    if (python === undefined) {
+      t.diagnostic('Python is not available; the reference-reader check was skipped.');
+    } else {
+      assert.deepEqual(python, ids.map(id => byRecovery.collectionEncryptionKey(id).toString('hex')));
+    }
   });
 
 test('A-53 tombstone stability: the tombstone key is equal before and after two rekeys; an old tombstone still matches',
@@ -364,4 +395,15 @@ test('A-53 / A-48 lineage: after two rekeys erasureKeyIds returns all 3 IDs and 
   assert.equal(again.destroyed, 0, 'a repeated erasure writes nothing');
   assert.throws(() => ensureCollectionKeys(ring.path, ring.vaultId, { recoveryKey: recovery }, 'me', ['me/b']),
     { code: 'ERASED' }, 'the erased name gets no new key');
+
+  // After a further rekey the erased lineage stays destroyed and gets no new entry. The erased set from the vault's
+  // `key.destroyed` events (A-48 `erased`) still refuses the name. (Without `erased`, the keyring alone no longer
+  // refuses it, because the name's A-41 ID under the new MK is absent: reported for P-2c1b, not asserted here.)
+  const rotated = rekey(t, ring, recovery);
+  const latest = decode(ring.path, ring.vaultId, rotated.recovery);
+  for (const id of lineage.get('me/b')) assert.equal(entryOf(latest, id).state, 'destroyed');
+  assert.equal(entryOf(latest, expectedId(latest.masterKey, ring.vaultId, first.profileKeyId, 'me/b')), undefined);
+  assert.throws(() => ensureCollectionKeys(ring.path, ring.vaultId, { recoveryKey: rotated.recovery }, 'me', ['me/b'],
+    { collections: new Set(['me/b']) }), { code: 'ERASED' });
+  assert.throws(() => collectionKeyId(latest, 'me', 'me/b', { collections: new Set(['me/b']) }), { code: 'ERASED' });
 });
