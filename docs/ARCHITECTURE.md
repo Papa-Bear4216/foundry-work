@@ -359,11 +359,18 @@ keyring MAC. The rewrite can use the current passphrase to unlock MK and needs n
   and knows the earlier passphrase can still unwrap the keys that keyring held. After a
   suspected passphrase leak, use `foundry vault rekey --all` with a fresh passphrase.
 - `foundry vault rekey --all` rotates MK and the profile, collection and index keys
-  for future writes. It issues a new recovery key, which is shown once. The new
-  keyring keeps historical collection keys wrapped under the new hierarchy so it
-  can read existing records by their original IDs. New writes use fresh collection
-  IDs, and the index must be rebuilt under the new index key. Sealed segments stay
-  byte-identical. It preserves the vault signing key and printed anchor. If
+  for future writes. It issues a new recovery key, which is shown once; the command
+  generates and shows it before it takes any lock and passes it to the library
+  (`rekeyAll` does not generate it). The new keyring keeps historical collection keys,
+  with their name labels, wrapped under the new hierarchy so it can read existing
+  records by their original IDs. The library derives which collection keys are current:
+  for each (profile, collection name label) pair, the current entry is the active entry
+  whose ID is the collection key ID rule's ID for that name under the old MK; all other
+  active entries with that pair are historical. Each current collection, the rule marker
+  included, gets a new key under the ID the rule gives for its name under the new MK, so
+  collection bindings keep working after the rekey. The index must be rebuilt under the
+  new index key. Sealed segments stay byte-identical. It preserves the vault signing key
+  and printed anchor, and so the tombstone key (5.7). See A-53 in DECISIONS.md. If
   the signing key may be compromised, create a new vault and import the old vault's
   contents. The new vault has its own vault ID, signing key and printed anchor.
 
@@ -374,14 +381,14 @@ must be kept in step across copies.
 
 ```json
 {
-  "format": "foundry-keyring/1",
+  "format": "foundry-keyring/2",
   "vault_id": "<32 hex>",
   "version": 41,
   "kdf": { "name": "scrypt", "N": 131072, "r": 8, "p": 1, "salt": "<base64>" },
   "master": { "by_passphrase": "<base64>", "by_recovery": "<base64>" },
   "keys": [
     { "key_id": "<32 hex>", "kind": "profile", "parent": "master", "label_enc": "<base64>", "wrapped": "<base64>", "state": "active", "created_at": "2026-11-19T00:00:00Z" },
-    { "key_id": "<32 hex>", "kind": "collection", "parent": "<profile key id>", "wrapped": "<base64>", "state": "active", "created_at": "2026-11-19T00:00:00Z" },
+    { "key_id": "<32 hex>", "kind": "collection", "parent": "<profile key id>", "label_enc": "<base64>", "wrapped": "<base64>", "state": "active", "created_at": "2026-11-19T00:00:00Z" },
     { "key_id": "<32 hex>", "kind": "collection", "parent": "<profile key id>", "wrapped": null, "state": "destroyed", "destroyed_at": "2026-11-20T00:00:00Z" }
   ],
   "mac": "<base64>"
@@ -401,14 +408,18 @@ must be kept in step across copies.
   signing entries have parent `master`. A collection's parent is a profile entry ID,
   and that profile must be active if the collection is active. A destroyed entry keeps
   its identity and `destroyed_at` with `wrapped: null`. An active entry carries
-  `created_at` and `wrapped`. Only an active profile has `label_enc`.
+  `created_at` and `wrapped`. An active profile and an active collection have
+  `label_enc`, and only they do (format 2, A-53): a profile's label is its profile label,
+  a collection's label is its collection name (the rule marker's label is
+  `foundry:collection-key-id-rule/v1`). A destroyed entry keeps no label. Format 1
+  (`foundry-keyring/1`) is refused with `VERSION`; it is not migrated.
 - Each encrypted field is base64 of `nonce[12] || ciphertext || GCM tag[16]` using
   AES-256-GCM. Use a fresh cryptographically random 12-byte nonce for each encryption.
   Never reuse a nonce under the same key, including across rewrites. A key wrap
   encrypts exactly 32 raw bytes (the Ed25519 seed for signing), giving 60 bytes before
-  base64. A profile label encrypts nonempty UTF-8 text.
+  base64. A profile or collection label encrypts nonempty UTF-8 text.
 - AAD is the canonical JSON array
-  `["foundry-keyring/1", vault_id, key_id, kind, parent, kdf_or_null]`. IDs in the
+  `["foundry-keyring/2", vault_id, key_id, kind, parent, kdf_or_null]`. IDs in the
   array use their JSON string representation. Use these exact values.
 
   | Field | `key_id` | `kind` | `parent` | `kdf_or_null` | Encryption key |
@@ -416,17 +427,20 @@ must be kept in step across copies.
   | `master.by_passphrase` | `master` | `master` | `passphrase` | complete `kdf` object | scrypt KEK |
   | `master.by_recovery` | `master` | `master` | `recovery` | JSON null | recovery wrapping key |
   | `keys[].wrapped` | entry key ID | entry kind | entry parent | JSON null | MK or raw parent PK |
-  | `keys[].label_enc` | profile key ID | `profile-label` | `master` | JSON null | profile label key |
+  | `keys[].label_enc` (profile) | profile key ID | `profile-label` | `master` | JSON null | profile label key |
+  | `keys[].label_enc` (collection) | collection key ID | `collection-label` | entry parent (profile key ID) | JSON null | collection label key |
 
 - Both master wraps bind the format, vault ID and slot label in their AAD to prevent
   moving a wrap between vaults or slots. The passphrase slot also binds the complete
   KDF header (`name`, `N`, `r`, `p` and `salt`). The recovery slot's AAD is independent
   of the passphrase KDF header.
-- Derive the 32-byte recovery wrapping, profile label and keyring MAC keys using
-  HKDF-SHA256 with the 16 raw vault ID bytes as salt. For recovery, use the 32 raw
-  recovery bytes and ASCII info `foundry/recovery-wrap/v1`. For the other two, use
-  MK and ASCII info `foundry/profile-label/v1` and `foundry/keyring-mac/v1`,
-  respectively.
+- Derive the 32-byte recovery wrapping, profile label, collection label and keyring MAC
+  keys using HKDF-SHA256 with the 16 raw vault ID bytes as salt. For recovery, use the
+  32 raw recovery bytes and ASCII info `foundry/recovery-wrap/v1`. For the other three,
+  use MK and ASCII info `foundry/profile-label/v1`, `foundry/collection-label/v1` and
+  `foundry/keyring-mac/v1`, respectively. Decoding returns collection labels in their own
+  map (`collectionLabels`), separate from the profile labels, so a lookup of a profile by
+  label never matches a collection.
 - `mac` is base64 of raw HMAC-SHA256 over the canonical keyring object, including
   the KDF header, with only its `mac` member removed. Use the keyring MAC key. Check
   the format, KDF bounds and vault ID, unwrap MK using either credential, and verify
@@ -443,13 +457,13 @@ must be kept in step across copies.
   byte 0x0A and the exact UTF-8 bytes of `N`, with no case folding, normalization or
   trimming. `NK` is HKDF-SHA256 with MK as input key material, the 16 raw vault ID
   bytes as salt and ASCII info `foundry/collection-key-id/v1`. The collection key itself
-  stays random. Names that start with `foundry:` are reserved. The rule finds only
-  collections whose keys it allocated under the current MK: after a `rekeyAll`, bindings
-  made under the old MK are no longer found, while a profile without collection entries
-  can still get its first keys under the new MK; a
+  stays random. Names that start with `foundry:` are reserved. The rule finds
+  collections under the current MK. A `rekeyAll` gives every current collection, and the
+  marker, its rule ID under the new MK in the same publish (A-53), so bindings made before
+  the rekey are still found after it. A
   marker entry (the ID derived from `foundry:collection-key-id-rule/v1`) turns a profile
   with collections but no active marker into a `KEY` failure. See
-  [A-41 in DECISIONS.md](DECISIONS.md).
+  [A-41 and A-53 in DECISIONS.md](DECISIONS.md).
 - The working device keeps a register of every keyring copy Foundry has written: which
   second copy, which keyring version, when. `foundry erase` prints the copies that still
   hold the old key.
@@ -540,16 +554,25 @@ old copy can therefore never bring withdrawn data back into view. If a copy is o
 the newest withdrawal known to the working device, the product says so before it opens the copy.
 
 **Tombstones.** `redaction.applied` stores `HMAC(tombstone key, original bytes)`, where the
-tombstone key is derived from MK. The importer checks new items against the tombstones, so
+tombstone key is HKDF-SHA256 over the vault's signing seed (the keyring's one active
+signing entry), with the 16 raw vault ID bytes as salt and ASCII info
+`foundry/tombstone/v1` (A-53). The importer checks new items against the tombstones, so
 re-importing the same archive does not restore a redacted item. The trade: the vault's
 owner can later confirm that a given file was once redacted. Erasing a whole profile
 records no per-item tombstones.
 
-The V-2 library rotates keys at the keyring boundary. Before enabling vault-wide
-rekey on a populated vault, the command must carry forward the ability to match
-existing tombstones across the MK change and recover the switch to the new write
-IDs and index generation. A later collection erasure must cover each historical
-ID for that collection as well as its current ID.
+The tombstone key does not rotate. `rekeyAll` keeps the signing seed unchanged and no
+erasure destroys the signing entry, so tombstones made before a rekey still match after
+it, with no carry-forward step. The trade (owner decision 2026-12-05): anyone who holds an
+old keyring and its old passphrase or recovery key can derive the same tombstone key and
+so confirm redactions made after a rekey. A rekey after a suspected passphrase leak does
+not protect that fact.
+
+A collection erasure covers each historical ID of that collection as well as its current
+ID: the lineage of a collection is every collection entry with the same parent profile
+and the same name label, and the one erasure mapping returns them all (A-48, A-53). The
+command that recovers the switch to the new write IDs and index generation after a
+vault-wide rekey is planned separately (P-2c1b).
 
 **Items about more than one person.** A photo or a conversation is stored once, in the
 collection of the profile that imported it. A per-profile key cannot erase it for one
