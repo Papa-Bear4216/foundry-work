@@ -104,7 +104,7 @@ test('rekey rotates future write keys, keeps history readable and preserves eras
   const { collection, profile, index, signing, erased } = cases.ids;
   // A-53: the new recovery key comes from the caller (TEST ONLY synthetic bytes).
   const newRecovery = formatRecoveryKey(Buffer.alloc(32, 0x61));
-  const options = { passphrase: third, recoveryKey: newRecovery };
+  const options = { passphrase: third, recoveryKey: newRecovery, erased: {} };
   assert.throws(() => rekeyAll(path, vectorId, { recoveryKey: vectorText }, { ...options, recoveryKey: 'TEST ONLY' }),
     /format/u);
   assert.throws(() => rekeyAll(path, vectorId, { recoveryKey: vectorText }, {
@@ -157,7 +157,7 @@ test('rekey rotates future write keys, keeps history readable and preserves eras
     [oldKey.toString('hex')]);
 
   const latestRecovery = formatRecoveryKey(Buffer.alloc(32, 0x62));
-  const again = rekeyAll(path, vectorId, { recoveryKey: newRecovery }, { passphrase: third, recoveryKey: latestRecovery });
+  const again = rekeyAll(path, vectorId, { recoveryKey: newRecovery }, { passphrase: third, recoveryKey: latestRecovery, erased: {} });
   assert.equal(again.collectionIds.size, 0);
   const latest = unlockByRecovery(path, vectorId, latestRecovery);
   assert.equal(latest.keyring.keys.length, after.keyring.keys.length + 1);
@@ -181,21 +181,21 @@ test('out-of-bounds headers and upgrades fail before scrypt', t => {
       assert.throws(() => unlockByRecovery(path, vectorId, vectorText), { code: 'KDF' });
       assert.throws(() => changePassphrase(path, vectorId, first, { passphrase: second }), { code: 'KDF' });
       assert.throws(() => rekeyAll(path, vectorId, { passphrase: first }, {
-        passphrase: second, recoveryKey: NEW_RECOVERY,
+        passphrase: second, recoveryKey: NEW_RECOVERY, erased: {},
       }), { code: 'KDF' });
     }
     writeFileSync(path, vector('ring-p2.json'));
     for (const parallelism of [0, 1, 3]) {
       assert.throws(() => changePassphrase(path, vectorId, first, { passphrase: second, parallelism }), { code: 'KDF' });
       assert.throws(() => rekeyAll(path, vectorId, { passphrase: first }, {
-        passphrase: second, parallelism, recoveryKey: NEW_RECOVERY,
+        passphrase: second, parallelism, recoveryKey: NEW_RECOVERY, erased: {},
       }), { code: 'KDF' });
     }
     assert.throws(() => create(path, { passphrase: first, parallelism: 3 }), { code: 'KDF' });
     writeFileSync(path, vector(cases.changed_keyring));
     assert.throws(() => changePassphrase(path, vectorId, first, { passphrase: second }), { code: 'SCHEMA' });
     assert.throws(() => rekeyAll(path, vectorId, { passphrase: first }, {
-      passphrase: second, recoveryKey: NEW_RECOVERY,
+      passphrase: second, recoveryKey: NEW_RECOVERY, erased: {},
     }), { code: 'SCHEMA' });
     assert.equal(mockKdf.mock.callCount(), 0);
   } finally {
@@ -227,14 +227,14 @@ test('rekey requires a valid new recovery key and exactly one credential before 
   try {
     const credential = { passphrase: first };
     for (const recoveryKey of [undefined, null, 42, Buffer.alloc(31), Buffer.alloc(33), new Uint16Array(16)]) {
-      assert.throws(() => rekeyAll(path, vectorId, credential, { passphrase: second, recoveryKey }), { code: 'KEY' });
+      assert.throws(() => rekeyAll(path, vectorId, credential, { passphrase: second, recoveryKey, erased: {} }), { code: 'KEY' });
     }
-    assert.throws(() => rekeyAll(path, vectorId, credential, { passphrase: second, recoveryKey: 'TEST ONLY' }), /format/u);
+    assert.throws(() => rekeyAll(path, vectorId, credential, { passphrase: second, recoveryKey: 'TEST ONLY', erased: {} }), /format/u);
     const badChecksum = NEW_RECOVERY.slice(0, -1) + (NEW_RECOVERY.endsWith('A') ? 'B' : 'A');
-    assert.throws(() => rekeyAll(path, vectorId, credential, { passphrase: second, recoveryKey: badChecksum }),
+    assert.throws(() => rekeyAll(path, vectorId, credential, { passphrase: second, recoveryKey: badChecksum, erased: {} }),
       /checksum/u);
     assert.throws(() => rekeyAll(path, vectorId, { ...credential, recoveryKey: vectorText }, {
-      passphrase: second, recoveryKey: NEW_RECOVERY,
+      passphrase: second, recoveryKey: NEW_RECOVERY, erased: {},
     }), { code: 'KEY' });
     assert.throws(() => decodeKeyring(initial, { ...credential, recoveryKey: vectorRecovery }, vectorId), { code: 'KEY' });
     assert.equal(mockKdf.mock.callCount(), 0);
@@ -254,7 +254,7 @@ test('a throwing rekey handoff leaves the original bytes and no pending file', t
   syncBuiltinESMExports();
   try {
     assert.throws(() => rekeyAll(path, vectorId, { passphrase: cases.passphrase }, {
-      passphrase: second, recoveryKey: NEW_RECOVERY,
+      passphrase: second, recoveryKey: NEW_RECOVERY, erased: {},
       beforePublish(value) {
         handoff = value;
         throw failure;

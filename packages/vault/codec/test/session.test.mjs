@@ -213,6 +213,7 @@ test('recovery-key session runs zero scrypt KDF calls and rekeyAll accepts a ses
     rekeyAll(vault.path, vault.vaultId, { session }, {
       passphrase: 'TEST ONLY rekeyed passphrase',
       recoveryKey: NEW_RECOVERY,
+      erased: {},
     });
     assert.equal(getKdfCallCountForTest(), 1);
   } finally {
@@ -245,6 +246,7 @@ test('dispose zeroes key material and rejects every later use with KEY; forged a
   assert.throws(() => rekeyAll(vault.path, vault.vaultId, { session }, {
     passphrase: 'TEST ONLY unused',
     recoveryKey: NEW_RECOVERY,
+    erased: {},
   }), error => error instanceof VaultFormatError && error.code === 'KEY');
   assert.deepEqual(readFileSync(vault.path), beforeBytes);
   assert.equal(getKdfCallCountForTest(), 0);
@@ -295,6 +297,7 @@ test('wrong vaultId, rekeyed keyring, and tampered keyring fail KEY or AUTH with
     rekeyAll(vaultA.path, vaultA.vaultId, { passphrase: cases.passphrase }, {
       passphrase: 'TEST ONLY post-rekey passphrase',
       recoveryKey: NEW_RECOVERY,
+      erased: {},
     });
     const rekeyedBytes = readFileSync(vaultA.path);
     resetKdfCallCountForTest();
@@ -356,6 +359,7 @@ test('legacy credentials with session: undefined unlock the committed fixture wh
   const rekeyOptions = {
     passphrase: 'TEST ONLY rekey legacy dispatch',
     recoveryKey: NEW_RECOVERY,
+    erased: {},
   };
 
   // Both legacy forms with session: undefined unlock the committed fixture via decodeKeyring.
@@ -463,6 +467,7 @@ test('credential fields are read once into a snapshot, so a getter that changes 
     const rekeyed = rekeyAll(vault.path, vault.vaultId, viaRekey.credential, {
       passphrase: 'TEST ONLY snapshot rekey passphrase',
       recoveryKey: NEW_RECOVERY,
+      erased: {},
     });
     // A-53: the vector collection is not an A-41 ID, so it is historical and gets no new ID.
     assert.equal(rekeyed.collectionIds.size, 0);
@@ -531,6 +536,7 @@ test('rekeyAll runs scrypt twice with a passphrase-backed session and once with 
   const rekeyOptions = {
     passphrase: 'TEST ONLY rekey replacement passphrase',
     recoveryKey: NEW_RECOVERY,
+    erased: {},
   };
 
   // Passphrase-backed session: 1 scrypt to open the session + 1 scrypt to wrap the new master key = 2.

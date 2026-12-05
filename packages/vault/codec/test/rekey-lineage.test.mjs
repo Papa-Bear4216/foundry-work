@@ -1,6 +1,5 @@
 // P-2c1a (A-53): keyring format 2 (collection labels), rekeyAll with the derived current/historical split, and the
-// recovery key from the caller. Run through collection-keys.test.mjs, which imports this file (the package test list
-// is fixed in package.json).
+// recovery key from the caller. Listed in the package `test` script (R36-8).
 // TEST ONLY: every credential, key, vault ID and collection name in this file is synthetic.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -17,6 +16,7 @@ import {
   ensureCollectionKeys, erasureEventKeyId, erasureKeyIds, readVaultRecord, rekeyAll, resetPassphrase, retireIndexKey, stageIndexKey, unlockByPassphrase,
   tombstoneKey, unlockByRecovery, VaultWriter,
 } from '../src/index.ts';
+import { writable } from './vault-fixture.mjs';
 
 const MARKER = 'foundry:collection-key-id-rule/v1';
 const PASSPHRASE = 'TEST ONLY rekey lineage passphrase';
@@ -94,13 +94,13 @@ function assertLabels(unlocked, names, message) {
 }
 
 /**
- * One rekey unlocked with the 32-byte `oldRecovery`, with a fresh caller-supplied recovery key (scrypt mocked).
- * Returns the result and the new 32-byte recovery key.
+ * One rekey unlocked with the 32-byte `oldRecovery`, with a fresh caller-supplied recovery key (scrypt mocked) and the
+ * vault's erased targets (R36-3; none by default). Returns the result and the new 32-byte recovery key.
  */
-function rekey(t, ring, oldRecovery) {
+function rekey(t, ring, oldRecovery, erased = {}) {
   const recovery = crypto.randomBytes(32);
   const result = withFakeKdf(t, () => rekeyAll(ring.path, ring.vaultId, { recoveryKey: formatRecoveryKey(oldRecovery) },
-    { passphrase: PASSPHRASE, recoveryKey: recovery }));
+    { passphrase: PASSPHRASE, recoveryKey: recovery, erased }));
   return { ...result, recovery };
 }
 
@@ -143,7 +143,7 @@ test('A-53 format: ensureCollectionKeys labels every collection entry; a missing
   assert.throws(() => decodeKeyring(readFileSync(ring.path), credential, ring.vaultId), { code: 'VERSION' });
   assert.throws(() => ensureCollectionKeys(ring.path, ring.vaultId, credential, 'me', ['me/new']), { code: 'VERSION' });
   assert.throws(() => rekeyAll(ring.path, ring.vaultId, { recoveryKey: formatRecoveryKey(ring.recovery) },
-    { passphrase: PASSPHRASE, recoveryKey: crypto.randomBytes(32) }), { code: 'VERSION' });
+    { passphrase: PASSPHRASE, recoveryKey: crypto.randomBytes(32), erased: {} }), { code: 'VERSION' });
   writeFileSync(ring.path, before);
 });
 
@@ -266,10 +266,128 @@ test('A-53: a pair whose derived ID is absent or destroyed has no current entry 
   const goneEntries = activeCollections(after).filter(entry => after.collectionLabels.get(entry.key_id) === 'me/gone');
   assert.deepEqual(goneEntries.map(entry => entry.key_id), [orphan], 'no new entry revives the erased name');
   assert.equal(entryOf(after, expectedId(after.masterKey, ring.vaultId, P, 'me/gone')), undefined);
+
+  // R36-1 (a): a collection with only historical keys is found by its label and erased: every key of it is destroyed.
+  const target = { profile: 'me', collection: 'me/gone' };
+  assert.deepEqual(erasureKeyIds(after, target), [orphan]);
+  assert.equal(erasureEventKeyId(after, target), orphan, 'no current entry: the event names the lowest matching ID');
+  const erased = destroyErasureKeys(ring.path, ring.vaultId, { recoveryKey: result.recovery }, target);
+  assert.deepEqual([erased.keyIds, erased.destroyed], [[orphan], 1]);
+  const latest = decode(ring.path, ring.vaultId, result.recovery);
+  for (const id of [orphan, goneId]) assert.equal(entryOf(latest, id).state, 'destroyed');
+  assert.deepEqual(activeCollections(latest).filter(entry => latest.collectionLabels.get(entry.key_id) === 'me/gone'), [],
+    'no key of me/gone is left');
+  assert.equal(entryOf(latest, odd).state, 'active', 'another name is untouched');
+  assert.equal(destroyErasureKeys(ring.path, ring.vaultId, { recoveryKey: result.recovery }, target, orphan).destroyed, 0,
+    'with the recorded ID a repeat finds the target and writes nothing');
+});
+
+test('R36-1 (b): an entry with another label at the A-41 ID of the target is never destroyed or named', t => {
+  const ring = buildRing(t);
+  const credential = { recoveryKey: ring.recovery };
+  const made = ensureCollectionKeys(ring.path, ring.vaultId, credential, 'me', ['me/victim', 'me/other']);
+  const P = made.profileKeyId;
+  const victimId = made.keyIds.get('me/victim');
+  const before = decode(ring.path, ring.vaultId, ring.recovery);
+  // TEST ONLY, built through the public encoder: the entry at me/victim's A-41 ID is labelled me/other.
+  const relabel = extra => before.keyring.keys.map(entry => ({ key_id: entry.key_id, kind: entry.kind, parent: entry.parent,
+    state: 'active', created_at: entry.created_at, key: before.keys.get(entry.key_id),
+    label: entry.kind === 'profile' ? before.labels.get(entry.key_id)
+      : entry.key_id === victimId ? 'me/other' : before.collectionLabels.get(entry.key_id) })).concat(extra);
+  const write = (version, extra) => writeFileSync(ring.path, withFakeKdf(t, () => encodeKeyring({ vaultId: ring.vaultId,
+    version, masterKey: before.masterKey, entries: relabel(extra) }, PASSPHRASE, ring.recovery)));
+  const target = { profile: 'me', collection: 'me/victim' };
+
+  // No entry is labelled me/victim: unknown target, nothing written, the foreign entry stays active.
+  write(2, []);
+  const foreign = decode(ring.path, ring.vaultId, ring.recovery);
+  assert.equal(foreign.collectionLabels.get(victimId), 'me/other');
+  assert.throws(() => erasureKeyIds(foreign, target), { code: 'ERASE_NOT_ALLOWED', reason: 'unknown-target' });
+  assert.equal(erasureEventKeyId(foreign, target), undefined);
+  const bytes = readFileSync(ring.path);
+  assert.throws(() => destroyErasureKeys(ring.path, ring.vaultId, credential, target), { reason: 'unknown-target' });
+  assert.deepEqual(readFileSync(ring.path), bytes, 'nothing written');
+
+  // A historical me/victim entry exists: only it is erased; the foreign entry is neither destroyed nor named.
+  const historical = 'fc'.repeat(16);
+  write(3, [{ key_id: historical, kind: 'collection', parent: P, state: 'active', created_at: CREATED,
+    key: Buffer.alloc(32, 7), label: 'me/victim' }]);
+  const mixed = decode(ring.path, ring.vaultId, ring.recovery);
+  assert.deepEqual(erasureKeyIds(mixed, target), [historical]);
+  assert.equal(erasureEventKeyId(mixed, target), historical, 'the event never names the foreign entry');
+  const erased = destroyErasureKeys(ring.path, ring.vaultId, credential, target);
+  assert.deepEqual([erased.keyIds, erased.destroyed], [[historical], 1]);
+  const after = decode(ring.path, ring.vaultId, ring.recovery);
+  assert.equal(entryOf(after, historical).state, 'destroyed');
+  assert.equal(entryOf(after, victimId).state, 'active', 'the foreign entry is never destroyed');
+  assert.equal(after.collectionLabels.get(victimId), 'me/other');
+  assert.deepEqual(after.keys.get(victimId), before.keys.get(victimId), 'and keeps its key');
+});
+
+test('R36-2 (codec): a finished collection erasure stays known after a rekey through its recorded key ID', t => {
+  const ring = buildRing(t);
+  const made = ensureCollectionKeys(ring.path, ring.vaultId, { recoveryKey: ring.recovery }, 'me', ['me/a', 'me/b']);
+  const target = { profile: 'me', collection: 'me/b' };
+  const recorded = erasureEventKeyId(decode(ring.path, ring.vaultId, ring.recovery), target);
+  assert.equal(recorded, made.keyIds.get('me/b'), 'the event names the current ID');
+  destroyErasureKeys(ring.path, ring.vaultId, { recoveryKey: ring.recovery }, target);
+  const destroyed = decode(ring.path, ring.vaultId, ring.recovery);
+  assert.deepEqual(erasureKeyIds(destroyed, target), [recorded], 'before a rekey the destroyed entry at the derived ID is listed');
+  const rotated = rekey(t, ring, ring.recovery, { collections: new Set(['me/b']) });
+  const after = decode(ring.path, ring.vaultId, rotated.recovery);
+  assert.equal(entryOf(after, recorded).state, 'destroyed');
+  assert.deepEqual(erasureKeyIds(after, target, recorded), [recorded], 'the recorded ID is honoured with the profile active');
+  const bytes = readFileSync(ring.path);
+  const again = destroyErasureKeys(ring.path, ring.vaultId, { recoveryKey: rotated.recovery }, target, recorded);
+  assert.deepEqual([again.keyIds, again.destroyed], [[recorded], 0], 'a retry with the recorded ID is a no-op');
+  assert.deepEqual(readFileSync(ring.path), bytes, 'nothing written');
+});
+
+test('R36-3: rekey refuses ERASED while an erasure is recorded but not finished; afterwards it creates no entry', t => {
+  const ring = buildRing(t);
+  const made = ensureCollectionKeys(ring.path, ring.vaultId, { recoveryKey: ring.recovery }, 'me', ['me/a', 'me/b']);
+  ensureCollectionKeys(ring.path, ring.vaultId, { recoveryKey: ring.recovery }, 'partner', ['partner/x']);
+  const bytes = readFileSync(ring.path);
+  // The `key.destroyed` event is recorded (the erased set names the target) but the keys are still active.
+  for (const erased of [{ collections: new Set(['me/b']) }, { profiles: new Set(['partner']) }]) {
+    assert.throws(() => rekey(t, ring, ring.recovery, erased), { code: 'ERASED' }, JSON.stringify([...Object.keys(erased)]));
+    assert.deepEqual(readFileSync(ring.path), bytes, 'keyring bytes unchanged');
+  }
+  // The required option: missing or not an object is KEY, before any file read.
+  for (const erased of [undefined, null, 'me/b']) {
+    assert.throws(() => rekeyAll(ring.path, ring.vaultId, { recoveryKey: formatRecoveryKey(ring.recovery) },
+      { passphrase: PASSPHRASE, recoveryKey: crypto.randomBytes(32), erased }), { code: 'KEY' });
+  }
+  // After the erasure finishes, the rekey works and creates no entry for the erased name.
+  destroyErasureKeys(ring.path, ring.vaultId, { recoveryKey: ring.recovery }, { profile: 'me', collection: 'me/b' });
+  const rotated = rekey(t, ring, ring.recovery, { collections: new Set(['me/b']) });
+  const after = decode(ring.path, ring.vaultId, rotated.recovery);
+  assert.equal(entryOf(after, made.keyIds.get('me/b')).state, 'destroyed');
+  assert.deepEqual(activeCollections(after).filter(entry => after.collectionLabels.get(entry.key_id) === 'me/b'), [],
+    'no entry for the erased name');
+  assert.equal(entryOf(after, expectedId(after.masterKey, ring.vaultId, made.profileKeyId, 'me/b')), undefined);
+  assert.ok(entryOf(after, expectedId(after.masterKey, ring.vaultId, made.profileKeyId, 'me/a')), 'me/a rotates');
+});
+
+test('R36-4: the current recovery key is refused as the new one (KEY), nothing written', t => {
+  const ring = buildRing(t);
+  ensureCollectionKeys(ring.path, ring.vaultId, { recoveryKey: ring.recovery }, 'me', ['me/a']);
+  const bytes = readFileSync(ring.path);
+  for (const supplied of [ring.recovery, formatRecoveryKey(ring.recovery)]) {
+    assert.throws(() => withFakeKdf(t, () => rekeyAll(ring.path, ring.vaultId, { recoveryKey: formatRecoveryKey(ring.recovery) },
+      { passphrase: PASSPHRASE, recoveryKey: supplied, erased: {} })), { code: 'KEY' });
+    assert.deepEqual(readFileSync(ring.path), bytes, 'keyring unchanged');
+  }
+  const rotated = rekey(t, ring, ring.recovery);
+  assert.throws(() => decode(ring.path, ring.vaultId, ring.recovery), Error, 'the old recovery key no longer unlocks');
+  assert.ok(decode(ring.path, ring.vaultId, rotated.recovery));
 });
 
 test('A-53: records written under historical keys stay readable after two rekeys (vault read path)', t => {
-  const directory = join(tempDir(t), 'vault');
+  // R36-9: the vault leaves read-only segment folders on POSIX; restore write access before removal (iso.test.mjs).
+  const temp = mkdtempDisposableSync(join(tmpdir(), 'vault-rekey-lineage-'));
+  const directory = join(temp.path, 'vault');
+  t.after(() => { writable(directory); temp.remove(); });
   const created = withFakeKdf(t, () => createVault(directory, { passphrase: PASSPHRASE }));
   const keyring = join(directory, 'keyring', 'keyring.json');
   let recovery = decodeRecoveryKey(created.recoveryKey);
@@ -310,7 +428,7 @@ test('A-53: the caller\'s recovery key unlocks the rekeyed keyring; the old reco
     const replacement = 'TEST ONLY rekeyed passphrase';
     const supplied = crypto.randomBytes(32);
     const copy = Buffer.from(supplied);
-    const result = rekeyAll(path, vaultId, { passphrase: PASSPHRASE }, { passphrase: replacement, recoveryKey: supplied });
+    const result = rekeyAll(path, vaultId, { passphrase: PASSPHRASE }, { passphrase: replacement, recoveryKey: supplied, erased: {} });
     assert.deepEqual(supplied, copy, 'the caller keeps its own buffer unchanged');
     assert.deepEqual(Object.keys(result).sort(), ['collectionIds', 'indexKeyId'], 'no recovery key in the result');
     const byRecovery = unlockByRecovery(path, vaultId, formatRecoveryKey(supplied));

@@ -173,7 +173,7 @@ test('marker rule after rekeyAll: both functions find the new A-41 IDs and a new
   assert.equal(active.length, 2, 'the collection key and the marker');
   const recovery = crypto.randomBytes(32);
   const { collectionIds } = withFakeKdf(t, () => rekeyAll(ring.path, ring.vaultId,
-    { recoveryKey: formatRecoveryKey(ring.recovery) }, { passphrase: UNUSED_PASSPHRASE, recoveryKey: recovery }));
+    { recoveryKey: formatRecoveryKey(ring.recovery) }, { passphrase: UNUSED_PASSPHRASE, recoveryKey: recovery, erased: {} }));
   assert.deepEqual([...collectionIds.keys()].sort(), [...active].sort(), 'both current entries rotate');
   const credential = { recoveryKey: recovery };
   const after = decodeKeyring(readFileSync(ring.path), credential, ring.vaultId);
@@ -548,7 +548,3 @@ test('P-2a step-1 window: an erased profile or collection whose keys are still a
   assert.equal(ensureCollectionKeys(ring.path, ring.vaultId, ring.credential, 'partner', ['partner/test-source/2025'],
     collectionGone).created, 1);
 });
-
-// P-2c1a (A-53): the rekey-lineage tests live in their own file. The package test list in package.json is fixed for
-// this package (P-2c1a may not edit package.json), so this listed file loads them and `npm test` runs them.
-await import('./rekey-lineage.test.mjs');

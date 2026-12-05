@@ -1,7 +1,7 @@
 import { Buffer, isUtf8 } from 'node:buffer';
 import { createHmac, randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
 import {
-  base64, canonical, check, derive, hex, integer, object, open, parseCanonical, seal, timestamp,
+  base64, canonical, check, derive, hex, integer, object, open, parseCanonical, seal, timestamp, VaultFormatError,
 } from './bytes.ts';
 import type { Json } from './bytes.ts';
 
@@ -492,6 +492,25 @@ export function snapshotCredential(
   check(allowSession || !hasSession, 'KEY');
   check(Number(hasPassphrase) + Number(hasRecovery) + Number(hasSession) === 1, 'KEY');
   return hasPassphrase ? { passphrase } : hasRecovery ? { recoveryKey } : { session };
+}
+
+/**
+ * A-53 (R36-4): true when `recovery` unwraps this keyring's `master.by_recovery` (no KDF: the recovery wrap key is
+ * HKDF). Only the unwrap's AUTH failure means false; any other error propagates. The unwrapped master key and the
+ * wrap key are zeroed. The caller has read the keyring with `readKeyring`.
+ */
+export function recoveryKeyOpens(keyring: Keyring, recovery: Buffer): boolean {
+  const vaultId = keyring.vault_id;
+  const wrappingKey = vaultKey(recovery, vaultId, 'recovery-wrap');
+  try {
+    unwrap(wrappingKey, aad(vaultId, 'master', 'master', 'recovery'), keyring.master.by_recovery).fill(0);
+    return true;
+  } catch (error) {
+    if (error instanceof VaultFormatError && error.code === 'AUTH') return false;
+    throw error;
+  } finally {
+    wrappingKey.fill(0);
+  }
 }
 
 function unlockMaster(keyring: Keyring, input: Unlock): Buffer {

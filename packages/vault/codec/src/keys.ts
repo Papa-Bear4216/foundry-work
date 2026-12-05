@@ -3,9 +3,10 @@ import { randomBytes } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { check } from './bytes.ts';
 import { deriveCollectionKeyIds } from './collection-keys.ts';
+import type { ErasedTargets } from './collection-keys.ts';
 import {
   changeKeyringPassphrase, createUnlockSession, decodeKeyring, encodeKeyring, nextKeyringVersion, readKeyring,
-  replacementParallelism, resetKeyringPassphrase, snapshotCredential, unlockKeyring, validateParallelism,
+  recoveryKeyOpens, replacementParallelism, resetKeyringPassphrase, snapshotCredential, unlockKeyring, validateParallelism,
 } from './keyring.ts';
 import type { KdfParallelism, UnlockSession, VaultCredential } from './keyring.ts';
 import { publishKeyring } from './keyring-file.ts';
@@ -106,6 +107,11 @@ interface RekeyOptions extends PassphraseOptions {
    * (validated as `decodeRecoveryKey` does). `rekeyAll` copies it and zeroes its copy; the caller owns its own buffer.
    */
   recoveryKey: Buffer | string;
+  /**
+   * A-53 (R36-3, required): the vault's erased targets, the same shape `ensureCollectionKeys` takes (from the vault's
+   * `key.destroyed` events). An erasure that is recorded but not finished refuses the rekey with ERASED.
+   */
+  erased: ErasedTargets;
   /** Called synchronously under the writer lock, after the new keyring is encoded and before it is published. */
   beforePublish?: (handoff: RekeyHandoff) => undefined;
 }
@@ -133,16 +139,23 @@ function newRecoveryKey(value: unknown): Buffer {
  * (a rekey never revives an erased collection). An active collection under an inactive profile cannot occur:
  * `validateKeyring` refuses it. Profile key IDs stay with new keys and the same labels; the signing entry is retained
  * unchanged; the active index key is destroyed and a new one returned; destroyed entries stay destroyed.
+ * R36-3: an active profile, an active collection or its parent profile named in the required `erased` targets means an
+ * erasure is recorded but not finished: ERASED before any write. R36-4: a new recovery key that unwraps the current
+ * `master.by_recovery` is the current one: KEY before any write.
  * The result holds the new collection IDs (old current ID -> new current ID) and the new index key ID.
  */
 export function rekeyAll(path: string, vaultId: string, credential: Credential, options: RekeyOptions) {
   if (options.parallelism !== undefined) validateParallelism(options.parallelism);
+  const erased = options.erased;
+  check(typeof erased === 'object' && erased !== null, 'KEY');
   const recovery = newRecoveryKey(options.recoveryKey);
   try {
     const previous = readFileSync(path);
     const ring = readKeyring(previous, vaultId);
     const version = nextKeyringVersion(ring.version);
     const parallelism = replacementParallelism(ring.kdf.p, options.parallelism);
+    // R36-4: the new recovery key must differ from the current one (a holder of the old key must not unlock the result).
+    check(!recoveryKeyOpens(ring, recovery), 'KEY');
     const snapshot = snapshotCredential(credential, true);
     const hasPassphrase = 'passphrase' in snapshot;
     const hasRecovery = 'recoveryKey' in snapshot;
@@ -170,6 +183,17 @@ export function rekeyAll(path: string, vaultId: string, credential: Credential, 
           ids.add(id);
           return id;
         };
+
+        // R36-3: an erasure recorded in the vault but not finished (a key of its target still active) refuses the rekey
+        // before any write: the erasure must finish first.
+        for (const entry of ring.keys) {
+          if (entry.state !== 'active') continue;
+          if (entry.kind === 'profile') check(!erased.profiles?.has(unlocked.labels.get(entry.key_id)!), 'ERASED');
+          if (entry.kind !== 'collection') continue;
+          check(!erased.collections?.has(unlocked.collectionLabels.get(entry.key_id)!), 'ERASED');
+          const parentLabel = unlocked.labels.get(entry.parent);
+          check(parentLabel === undefined || !erased.profiles?.has(parentLabel), 'ERASED');
+        }
 
         // Derived partition: an active collection is current when its ID is the A-41 ID of its label under the old MK.
         const activeCollections = ring.keys.filter(entry => entry.kind === 'collection' && entry.state === 'active');

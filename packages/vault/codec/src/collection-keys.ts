@@ -280,10 +280,13 @@ export function assertErasable(target: unknown): asserts target is ErasureTarget
  * through it.
  * - Profile target: the active profile key with that label and every collection key whose parent is that profile key
  *   (its data collections, its `system` collection and the A-41 rule marker), active or already destroyed.
- * - Collection target (A-53 lineage): the collection key under the A-41 ID rule for the full name under the active
- *   profile key (the current ID), plus every active collection entry with the same parent and the same name label
- *   (its historical IDs: `rekeyAll` retains each old current entry with its label), sorted. One erasure therefore
- *   destroys every ID the collection ever had; no caller may compute erasure IDs any other way.
+ * - Collection target (A-53 lineage, R36-1): found by its authenticated LABEL, never by the derived ID alone. Every
+ *   active collection entry whose parent is the active profile key and whose label is the name (the current entry and
+ *   every historical one: `rekeyAll` retains each old current entry with its label), plus `recordedKeyId` when it
+ *   names a collection entry with that parent (any state), plus the entry at the name's A-41 ID when that entry is a
+ *   DESTROYED collection entry with that parent (destroyed entries keep no label; listing it again destroys nothing
+ *   and keeps a finished erasure listed). An active entry at the derived ID with another label never matches. Sorted.
+ *   One erasure therefore destroys every ID the collection ever had; no caller may compute erasure IDs any other way.
  *
  * Returns [] when no active profile has the label but some destroyed profile entry exists: a destroyed profile has no
  * label, so the keyring alone cannot say whether this target was already destroyed. The caller decides from the
@@ -293,12 +296,12 @@ export function assertErasable(target: unknown): asserts target is ErasureTarget
  * key ID gives that key and every collection key whose parent it is (destroyed entries keep `parent`), and a recorded
  * collection key ID gives that one key, so a finished erasure still knows exactly which keys were its own.
  * Unknown target (no such profile and no destroyed profile at all, or no key for the collection name): ERASE_NOT_ALLOWED
- * `unknown-target`. Two active profiles with the label, or an entry of another kind or parent under the derived ID: KEY.
+ * `unknown-target`. Two active profiles with the label: KEY.
  * Pure: reads no file and does not zero the caller's keys.
  */
 export function erasureKeyIds(unlocked: UnlockedKeyring, target: ErasureTarget, recordedKeyId?: string): string[] {
   assertErasable(target);
-  const { keyring, labels, masterKey } = unlocked;
+  const { keyring, labels } = unlocked;
   const entries = keyring.keys;
   const matches = entries.filter(entry => entry.kind === 'profile' && entry.state === 'active'
     && labels.get(entry.key_id) === target.profile);
@@ -318,32 +321,29 @@ export function erasureKeyIds(unlocked: UnlockedKeyring, target: ErasureTarget, 
     return [profileKeyId, ...entries.filter(entry => entry.kind === 'collection' && entry.parent === profileKeyId)
       .map(entry => entry.key_id)].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
   }
-  const id = currentCollectionId(unlocked, profileKeyId, target.collection);
-  // A-53 lineage: every active collection entry with the same parent and the same name label (its historical IDs
-  // after rekeys). Destroyed entries keep no label, so they cannot be matched (and need no second destruction).
-  const lineage = entries.filter(candidate => candidate.kind === 'collection' && candidate.state === 'active'
-    && candidate.parent === profileKeyId && unlocked.collectionLabels.get(candidate.key_id) === target.collection)
-    .map(candidate => candidate.key_id);
-  return [...new Set([id, ...lineage])].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  const name = target.collection;
+  const ids = new Set(entries.filter(candidate => candidate.kind === 'collection' && candidate.state === 'active'
+    && candidate.parent === profileKeyId && unlocked.collectionLabels.get(candidate.key_id) === name)
+    .map(candidate => candidate.key_id));
+  const recorded = recordedKeyId === undefined ? undefined : entries.find(entry => entry.key_id === recordedKeyId);
+  if (recorded !== undefined && recorded.kind === 'collection' && recorded.parent === profileKeyId) ids.add(recorded.key_id);
+  const derived = derivedCollectionId(unlocked, profileKeyId, name);
+  const atDerived = entries.find(entry => entry.key_id === derived);
+  if (atDerived !== undefined && atDerived.kind === 'collection' && atDerived.state === 'destroyed'
+    && atDerived.parent === profileKeyId) ids.add(derived);
+  if (ids.size === 0) throw new EraseNotAllowedError('unknown-target');
+  return [...ids].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
 }
 
-/**
- * The CURRENT collection key ID for `name` under the active profile `profileKeyId`: its A-41 ID under the current
- * master key. No entry under that ID: ERASE_NOT_ALLOWED `unknown-target`. An entry of another kind or parent: KEY.
- */
-function currentCollectionId(unlocked: UnlockedKeyring, profileKeyId: string, name: string): string {
+/** The A-41 ID of `name` under the profile key `profileKeyId` and the CURRENT master key. Reads no entry. */
+function derivedCollectionId(unlocked: UnlockedKeyring, profileKeyId: string, name: string): string {
   const { keyring, masterKey } = unlocked;
   const nk = vaultKey(masterKey, keyring.vault_id, ID_LABEL);
-  let id: string;
   try {
-    id = deriveId(nk, profileKeyId, name);
+    return deriveId(nk, profileKeyId, name);
   } finally {
     nk.fill(0);
   }
-  const entry = keyring.keys.find(candidate => candidate.key_id === id);
-  if (!entry) throw new EraseNotAllowedError('unknown-target');
-  check(entry.kind === 'collection' && entry.parent === profileKeyId, 'KEY');
-  return id;
 }
 
 /**
@@ -360,12 +360,18 @@ export function erasureEventKeyId(unlocked: UnlockedKeyring, target: ErasureTarg
     throw error;
   }
   if (target.collection !== undefined) {
-    // A-53: the sorted lineage may start with a historical ID; the event names the CURRENT A-41 ID. A non-empty
-    // result here means exactly one active profile has the label (erasureKeyIds checked it).
+    // A-53 (R36-1): the event names the CURRENT entry, the active entry at the name's A-41 ID, but only when that
+    // entry's label is the name. Otherwise (no current entry: only historical keys, or a foreign label at the derived
+    // ID) it names the lowest-sorted matching ID. A non-empty result means one active profile has the label.
     if (ids.length === 0) return undefined;
-    const profile = unlocked.keyring.keys.find(entry => entry.kind === 'profile' && entry.state === 'active'
-      && unlocked.labels.get(entry.key_id) === target.profile)!;
-    return currentCollectionId(unlocked, profile.key_id, target.collection);
+    const { keyring, labels, collectionLabels } = unlocked;
+    const profile = keyring.keys.find(entry => entry.kind === 'profile' && entry.state === 'active'
+      && labels.get(entry.key_id) === target.profile)!;
+    const derived = derivedCollectionId(unlocked, profile.key_id, target.collection);
+    const current = keyring.keys.find(entry => entry.key_id === derived);
+    if (current !== undefined && current.kind === 'collection' && current.state === 'active'
+      && current.parent === profile.key_id && collectionLabels.get(derived) === target.collection) return derived;
+    return ids[0];
   }
   return ids.find(id => unlocked.keyring.keys.find(entry => entry.key_id === id)?.kind === 'profile');
 }
@@ -392,11 +398,13 @@ export function setErasureKeysObserverForTest(
  * A-48, Architecture 5.7 step 2: mark every entry of `erasureKeyIds(current keyring, target)` destroyed in ONE keyring
  * publish (pending file, fsync, rename, MAC), like `retireIndexKey`. Already destroyed entries are a no-op, so a
  * repeated call writes nothing. The IDs are recomputed from the keyring read here, so a resumed erasure also destroys
- * a key created after its `key.destroyed` event. Validation (and the me / system refusals) run before any file read.
+ * a key created after its `key.destroyed` event. R36-2: `recordedKeyId` (the event's `key_id`) is passed to
+ * `erasureKeyIds`, so a finished collection erasure stays known after a rekey (its destroyed entry keeps the old ID).
+ * Validation (and the me / system refusals) run before any file read.
  * Every unlocked key buffer is zeroed before return. The caller holds the vault writer lock.
  */
 export function destroyErasureKeys(
-  keyringPath: string, vaultId: string, credential: Unlock, target: ErasureTarget,
+  keyringPath: string, vaultId: string, credential: Unlock, target: ErasureTarget, recordedKeyId?: string,
 ): DestroyErasureKeysResult {
   assertErasable(target);
   const previous = readFileSync(keyringPath);
@@ -404,7 +412,7 @@ export function destroyErasureKeys(
   const unlocked = unlockKeyring(ring, credential);
   try {
     erasureKeysObserver?.({ masterKey: unlocked.masterKey, keys: [...unlocked.keys.values()] });
-    const keyIds = erasureKeyIds(unlocked, target);
+    const keyIds = erasureKeyIds(unlocked, target, recordedKeyId);
     const active = keyIds.filter(id => ring.keys.find(entry => entry.key_id === id)?.state === 'active');
     const next = destroyKeyringEntries(ring, unlocked.masterKey, active);
     if (next === undefined) {

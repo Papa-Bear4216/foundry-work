@@ -129,7 +129,7 @@ test('rekey keeps sealed history readable and scopes blob deduplication to a col
   const recoveryKey = formatRecoveryKey(Buffer.alloc(32, 0x52));
   const { collectionIds } = rekeyAll(keyringPath(directory), identity.vaultId, {
     recoveryKey: formatRecoveryKey(Buffer.from(cases.recovery_key, 'hex')),
-  }, { passphrase: 'TEST ONLY rotate the vault', recoveryKey });
+  }, { passphrase: 'TEST ONLY rotate the vault', recoveryKey, erased: {} });
   const rotated = unlockByRecovery(keyringPath(directory), identity.vaultId, recoveryKey);
   assert.ok(collectionIds.has(current));
   const [next, duplicate] = withWriter(directory, rotated, writer => {
@@ -215,7 +215,7 @@ for (const [kind, destroyedId] of [['index', cases.ids.index], ['profile', '06'.
     const recoveryKey = formatRecoveryKey(Buffer.alloc(32, 0x52));
     rekeyAll(keyringPath(directory), identity.vaultId, {
       recoveryKey: formatRecoveryKey(Buffer.from(cases.recovery_key, 'hex')),
-    }, { passphrase: 'TEST ONLY rotate the vault', recoveryKey });
+    }, { passphrase: 'TEST ONLY rotate the vault', recoveryKey, erased: {} });
     const rotated = unlockByRecovery(keyringPath(directory), identity.vaultId, recoveryKey);
     const entry = rotated.keyring.keys.find(item => item.key_id === destroyedId);
     assert.equal(entry.kind, kind);
