@@ -261,6 +261,27 @@ jobs:
         run: npm run gate:offline --workspace foundry-cli
       - name: CLI memory gate (95% headroom rule)
         run: npm run gate:memory --workspace foundry-cli
+
+  # CI-1: the CLI 1 GiB end-to-end gate runs in its own job so the `cli` job stays under its time limit.
+  cli-e2e:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version-file: package.json
+          package-manager-cache: false
+      - name: Install workspace
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Build CLI and dependencies
+        run: npm run build --workspace foundry-cli
       - name: CLI 1 GiB end-to-end gate (command line only)
         run: npm run gate:e2e --workspace foundry-cli
 
