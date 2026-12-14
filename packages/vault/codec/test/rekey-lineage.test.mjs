@@ -525,3 +525,67 @@ test('A-53 / A-48 lineage: after two rekeys erasureKeyIds returns all 3 IDs and 
     { collections: new Set(['me/b']) }), { code: 'ERASED' });
   assert.throws(() => collectionKeyId(latest, 'me', 'me/b', { collections: new Set(['me/b']) }), { code: 'ERASED' });
 });
+
+test('R36-2 (r2 blocker 1): recordedKeyId never destroys another active collection in the same profile', t => {
+  const ring = buildRing(t);
+  const credential = { recoveryKey: ring.recovery };
+  const made = ensureCollectionKeys(ring.path, ring.vaultId, credential, 'me', ['me/victim', 'me/other']);
+  const P = made.profileKeyId;
+  const otherId = made.keyIds.get('me/other');
+  const target = { profile: 'me', collection: 'me/victim' };
+
+  // Remove me/victim so only me/other is active; passing otherId as recordedKeyId must still refuse unknown-target.
+  const before = decode(ring.path, ring.vaultId, ring.recovery);
+  const withoutVictim = before.keyring.keys
+    .filter(entry => entry.key_id !== made.keyIds.get('me/victim'))
+    .map(entry => ({
+      key_id: entry.key_id, kind: entry.kind, parent: entry.parent, state: entry.state, created_at: entry.created_at,
+      key: before.keys.get(entry.key_id),
+      label: entry.kind === 'profile' ? before.labels.get(entry.key_id) : before.collectionLabels.get(entry.key_id),
+    }));
+  writeFileSync(ring.path, withFakeKdf(t, () => encodeKeyring({
+    vaultId: ring.vaultId, version: 2, masterKey: before.masterKey, entries: withoutVictim,
+  }, PASSPHRASE, ring.recovery)));
+
+  const u = decode(ring.path, ring.vaultId, ring.recovery);
+  assert.throws(() => erasureKeyIds(u, target, otherId), { code: 'ERASE_NOT_ALLOWED', reason: 'unknown-target' });
+  const bytes = readFileSync(ring.path);
+  assert.throws(() => destroyErasureKeys(ring.path, ring.vaultId, credential, target, otherId), { reason: 'unknown-target' });
+  assert.deepEqual(readFileSync(ring.path), bytes, 'keyring unchanged');
+  assert.equal(entryOf(decode(ring.path, ring.vaultId, ring.recovery), otherId).state, 'active');
+
+  // With a historical me/victim key, only that historical key is destroyed; me/other stays active.
+  const historical = 'fd'.repeat(16);
+  writeFileSync(ring.path, withFakeKdf(t, () => encodeKeyring({
+    vaultId: ring.vaultId, version: 3, masterKey: before.masterKey,
+    entries: [...withoutVictim, {
+      key_id: historical, kind: 'collection', parent: P, state: 'active', created_at: CREATED,
+      key: Buffer.alloc(32, 6), label: 'me/victim',
+    }],
+  }, PASSPHRASE, ring.recovery)));
+  assert.deepEqual(erasureKeyIds(decode(ring.path, ring.vaultId, ring.recovery), target, otherId), [historical]);
+  const erased = destroyErasureKeys(ring.path, ring.vaultId, credential, target, otherId);
+  assert.deepEqual([erased.keyIds, erased.destroyed], [[historical], 1]);
+  const after = decode(ring.path, ring.vaultId, ring.recovery);
+  assert.equal(entryOf(after, historical).state, 'destroyed');
+  assert.equal(entryOf(after, otherId).state, 'active');
+  assert.deepEqual(after.keys.get(otherId), before.keys.get(otherId));
+});
+
+test('R36-2 (r2 blocker 2): recordedKeyId never destroys active keys in another profile', t => {
+  const ring = buildRing(t);
+  const credential = { recoveryKey: ring.recovery };
+  const made = ensureCollectionKeys(ring.path, ring.vaultId, credential, 'me', ['me/other']);
+  const meProfileId = made.profileKeyId;
+  const otherId = made.keyIds.get('me/other');
+  const bytes = readFileSync(ring.path);
+  const u = decode(ring.path, ring.vaultId, ring.recovery);
+
+  assert.throws(() => erasureKeyIds(u, { profile: 'gone' }, meProfileId), { reason: 'unknown-target' });
+  assert.throws(() => destroyErasureKeys(ring.path, ring.vaultId, credential, { profile: 'gone' }, meProfileId),
+    { reason: 'unknown-target' });
+  assert.throws(() => erasureKeyIds(u, { profile: 'gone', collection: 'gone/x' }, otherId), { reason: 'unknown-target' });
+  assert.throws(() => destroyErasureKeys(ring.path, ring.vaultId, credential, { profile: 'gone', collection: 'gone/x' }, otherId),
+    { reason: 'unknown-target' });
+  assert.deepEqual(readFileSync(ring.path), bytes, 'no active key in me was touched');
+});
