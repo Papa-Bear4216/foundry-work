@@ -813,6 +813,8 @@ test('erased profile keys (ERASED): destroying a profile key and its system coll
         created_at: entry.created_at,
         key: Buffer.from(unlockedBefore.keys.get(entry.key_id)),
         ...(entry.kind === 'profile' ? { label: unlockedBefore.labels.get(entry.key_id) } : {}),
+        // A-53 (format 2): a collection entry carries its label too.
+        ...(entry.kind === 'collection' ? { label: unlockedBefore.collectionLabels.get(entry.key_id) } : {}),
       };
     });
 

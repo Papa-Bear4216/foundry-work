@@ -224,7 +224,8 @@ test('P-2b gate 3: the importer HMAC equals the index (projectBlob) HMAC and the
   assert.deepEqual(Object.keys(redaction.body).sort(), ['target_ref', 'tombstone'], 'the pinned case (i) body');
   assert.equal(redaction.body.target_ref, seq);
   const unlocked = decodeKeyring(readFileSync(join(vaultDir, 'keyring', 'keyring.json')), credential, id);
-  const tomb = tombstoneKey(unlocked.masterKey, id);
+  // A-53: the tombstone key takes the unlocked keyring (it derives from the signing seed).
+  const tomb = tombstoneKey(unlocked);
   const source = openVaultReplay(vaultDir, credential);
   try {
     let location;

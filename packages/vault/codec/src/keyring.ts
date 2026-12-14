@@ -1,11 +1,11 @@
 import { Buffer, isUtf8 } from 'node:buffer';
 import { createHmac, randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
 import {
-  base64, canonical, check, derive, hex, integer, object, open, parseCanonical, seal, timestamp,
+  base64, canonical, check, derive, hex, integer, object, open, parseCanonical, seal, timestamp, VaultFormatError,
 } from './bytes.ts';
 import type { Json } from './bytes.ts';
 
-const FORMAT = 'foundry-keyring/1';
+const FORMAT = 'foundry-keyring/2';
 const MAX_MEMORY = 256 * 1024 * 1024;
 
 interface Kdf {
@@ -130,10 +130,12 @@ function validateKeyring(value: unknown): asserts value is Keyring {
 
     const fields = 'key_id kind parent state wrapped ';
     if (state === 'active') {
-      object(entry, fields + (kind === 'profile' ? 'created_at label_enc' : 'created_at'));
+      // A-53: format 2. An active profile AND an active collection carry an encrypted name label.
+      const labelled = kind === 'profile' || kind === 'collection';
+      object(entry, fields + (labelled ? 'created_at label_enc' : 'created_at'));
       timestamp(entry.created_at);
       base64(entry.wrapped, 60);
-      if (kind === 'profile') check(base64(entry.label_enc).length >= 29);
+      if (labelled) check(base64(entry.label_enc).length >= 29);
     } else {
       check(state === 'destroyed');
       object(entry, fields + 'destroyed_at');
@@ -167,13 +169,24 @@ export function vaultKey(key: Buffer, vaultId: string, label: string): Buffer {
 }
 
 /**
- * A-49 (P-2b): the vault-wide tombstone key, `vaultKey(MK, vaultId, 'tombstone')` = HKDF-SHA256(MK, salt = the 16 raw
- * vault ID bytes, info `foundry/tombstone/v1`). A redaction stores HMAC-SHA256(this key, original bytes); the index and
- * the importer match against it. The caller zeroes the returned buffer.
+ * A-49 (P-2b), A-53 (P-2c1a, owner decision 2026-12-05 option B): the vault-wide tombstone key,
+ * `vaultKey(signing seed, vaultId, 'tombstone')` = HKDF-SHA256(signing seed, salt = the 16 raw vault ID bytes, info
+ * `foundry/tombstone/v1`). It is derived from the keyring's one active signing entry, not from the master key:
+ * `rekeyAll` retains the signing seed unchanged and no erase path destroys the signing entry, so this key never
+ * rotates and a tombstone made before a rekey still matches after it. A redaction stores HMAC-SHA256(this key,
+ * original bytes); the index and the importer match against it. Takes an unlocked keyring (`decodeKeyring` /
+ * `unlockKeyring` result); no active signing entry, more than one, or no unwrapped seed: KEY. The caller zeroes the
+ * returned buffer and still owns the unlocked keys.
  */
-export function tombstoneKey(masterKey: Buffer, vaultId: string): Buffer {
+export function tombstoneKey(unlocked: { keyring: Keyring; keys: ReadonlyMap<string, Buffer> }): Buffer {
+  const { keyring, keys } = unlocked;
+  const vaultId = keyring.vault_id;
   hex(vaultId, 16);
-  return vaultKey(masterKey, vaultId, 'tombstone');
+  const signing = keyring.keys.filter(entry => entry.kind === 'signing' && entry.state === 'active');
+  check(signing.length === 1, 'KEY');
+  const seed = keys.get(signing[0]!.key_id);
+  check(seed !== undefined && seed.length === 32, 'KEY');
+  return vaultKey(seed, vaultId, 'tombstone');
 }
 
 export function collectionIdKey(collectionKey: Buffer, vaultId: string): Buffer {
@@ -198,6 +211,27 @@ function wrap(key: Buffer, nonce: Buffer, data: Buffer, plaintext: Buffer): stri
 function unwrap(key: Buffer, data: Buffer, wrapped: string): Buffer {
   const bytes = base64(wrapped);
   return open(key, bytes.subarray(0, 12), data, bytes.subarray(12));
+}
+
+/**
+ * Encrypt an entry's name label (`label_enc`). A profile uses `vaultKey(MK, vaultId, 'profile-label')` and AAD kind
+ * `profile-label`; A-53: a collection uses `vaultKey(MK, vaultId, 'collection-label')` (HKDF info
+ * `foundry/collection-label/v1`) and AAD `(vaultId, key_id, 'collection-label', parent)`. The caller validates `label`.
+ */
+function sealLabel(
+  masterKey: Buffer, vaultId: string, keyId: string, kind: 'profile' | 'collection', parent: string, label: string,
+  entropy: typeof randomBytes,
+): string {
+  const info = kind === 'profile' ? 'profile-label' : 'collection-label';
+  const key = vaultKey(masterKey, vaultId, info);
+  let plaintext: Buffer | undefined;
+  try {
+    plaintext = Buffer.from(label);
+    return wrap(key, entropy(12), aad(vaultId, keyId, info, parent), plaintext);
+  } finally {
+    key.fill(0);
+    plaintext?.fill(0);
+  }
 }
 
 function mac(body: Omit<Keyring, 'mac'>, master: Buffer): Buffer {
@@ -306,7 +340,7 @@ export function destroyKeyringEntries(ring: Keyring, masterKey: Buffer, keyIds: 
   return encodeBody({ ...body, version: nextKeyringVersion(body.version), keys }, masterKey);
 }
 
-/** A new active profile or collection entry for appendKeyringEntries (A-41). */
+/** A new active profile or collection entry for appendKeyringEntries (A-41). A-53: both kinds need a label. */
 export interface KeyringAddition {
   key_id: string;
   kind: 'profile' | 'collection';
@@ -319,7 +353,8 @@ export interface KeyringAddition {
  * A-41: encode an authenticated keyring with new active entries appended, the next version and a MAC under the same
  * master key. Existing entries, both master wraps and the KDF block are reused unchanged, so they serialize to the same
  * bytes. A profile is wrapped under the master key with an encrypted label; a collection is wrapped under its parent's
- * raw profile key, taken from `parentKeys` or from a profile added in the same call. The caller owns every key buffer.
+ * raw profile key, taken from `parentKeys` or from a profile added in the same call, and (A-53) carries its encrypted
+ * collection name as `label_enc`. A missing or invalid label fails KEY. The caller owns every key buffer.
  */
 export function appendKeyringEntries(
   ring: Keyring, masterKey: Buffer, parentKeys: ReadonlyMap<string, Buffer>, additions: readonly KeyringAddition[],
@@ -339,20 +374,8 @@ export function appendKeyringEntries(
     check(wrappingKey && key.length === 32, 'KEY');
     const entry: Entry = { key_id, kind, parent, state: 'active', created_at: createdAt,
       wrapped: wrap(wrappingKey, randomBytes(12), aad(vaultId, key_id, kind, parent), key) };
-    if (kind === 'profile') {
-      check(typeof label === 'string' && label.length > 0 && label.isWellFormed(), 'KEY');
-      const labelKey = vaultKey(masterKey, vaultId, 'profile-label');
-      let plaintext: Buffer | undefined;
-      try {
-        plaintext = Buffer.from(label);
-        entry.label_enc = wrap(labelKey, randomBytes(12), aad(vaultId, key_id, 'profile-label', parent), plaintext);
-      } finally {
-        labelKey.fill(0);
-        plaintext?.fill(0);
-      }
-    } else {
-      check(label === undefined, 'KEY');
-    }
+    check(typeof label === 'string' && label.length > 0 && label.isWellFormed(), 'KEY');
+    entry.label_enc = sealLabel(masterKey, vaultId, key_id, kind, parent, label, randomBytes);
     return entry;
   });
   const keys = [...body.keys, ...added].sort((a, b) => a.key_id < b.key_id ? -1 : 1);
@@ -428,15 +451,11 @@ export function encodeKeyring(
       const serialized: Entry = { ...identity, state: entry.state, created_at: entry.created_at, wrapped };
       if (kind === 'profile') {
         check(entry.label && entry.label.isWellFormed());
-        const key = vaultKey(masterKey, vaultId, 'profile-label');
-        let label: Buffer | undefined;
-        try {
-          label = Buffer.from(entry.label);
-          serialized.label_enc = wrap(key, entropy(12), aad(vaultId, key_id, 'profile-label', parent), label);
-        } finally {
-          key.fill(0);
-          label?.fill(0);
-        }
+        serialized.label_enc = sealLabel(masterKey, vaultId, key_id, kind, parent, entry.label, entropy);
+      } else if (kind === 'collection') {
+        // A-53: every active collection entry carries its name. Missing or invalid: KEY.
+        check(typeof entry.label === 'string' && entry.label.length > 0 && entry.label.isWellFormed(), 'KEY');
+        serialized.label_enc = sealLabel(masterKey, vaultId, key_id, kind, parent, entry.label, entropy);
       } else {
         check(entry.label === undefined);
       }
@@ -473,6 +492,25 @@ export function snapshotCredential(
   check(allowSession || !hasSession, 'KEY');
   check(Number(hasPassphrase) + Number(hasRecovery) + Number(hasSession) === 1, 'KEY');
   return hasPassphrase ? { passphrase } : hasRecovery ? { recoveryKey } : { session };
+}
+
+/**
+ * A-53 (R36-4): true when `recovery` unwraps this keyring's `master.by_recovery` (no KDF: the recovery wrap key is
+ * HKDF). Only the unwrap's AUTH failure means false; any other error propagates. The unwrapped master key and the
+ * wrap key are zeroed. The caller has read the keyring with `readKeyring`.
+ */
+export function recoveryKeyOpens(keyring: Keyring, recovery: Buffer): boolean {
+  const vaultId = keyring.vault_id;
+  const wrappingKey = vaultKey(recovery, vaultId, 'recovery-wrap');
+  try {
+    unwrap(wrappingKey, aad(vaultId, 'master', 'master', 'recovery'), keyring.master.by_recovery).fill(0);
+    return true;
+  } catch (error) {
+    if (error instanceof VaultFormatError && error.code === 'AUTH') return false;
+    throw error;
+  } finally {
+    wrappingKey.fill(0);
+  }
 }
 
 function unlockMaster(keyring: Keyring, input: Unlock): Buffer {
@@ -535,6 +573,8 @@ export function unlockKeyring(keyring: Keyring, credential: Unlock) {
   const masterKey = unlockMaster(keyring, credential);
   const unwrapped = new Map<string, Buffer>();
   const labels = new Map<string, string>();
+  // A-53: collection names live in their own map, so a profile lookup by label can never match a collection.
+  const collectionLabels = new Map<string, string>();
   const erased = new Map<string, string>();
   try {
     for (const entry of [...keys.filter(key => key.kind !== 'collection'), ...keys.filter(key => key.kind === 'collection')]) {
@@ -546,13 +586,14 @@ export function unlockKeyring(keyring: Keyring, credential: Unlock) {
       const wrappingKey = parent === 'master' ? masterKey : unwrapped.get(parent);
       check(wrappingKey, 'KEY');
       unwrapped.set(key_id, unwrap(wrappingKey, aad(vaultId, key_id, kind, parent), entry.wrapped));
-      if (kind === 'profile') {
-        const key = vaultKey(masterKey, vaultId, 'profile-label');
+      if (kind === 'profile' || kind === 'collection') {
+        const info = kind === 'profile' ? 'profile-label' : 'collection-label';
+        const key = vaultKey(masterKey, vaultId, info);
         let label: Buffer | undefined;
         try {
-          label = unwrap(key, aad(vaultId, key_id, 'profile-label', parent), entry.label_enc!);
+          label = unwrap(key, aad(vaultId, key_id, info, parent), entry.label_enc!);
           check(isUtf8(label));
-          labels.set(key_id, label.toString());
+          (kind === 'profile' ? labels : collectionLabels).set(key_id, label.toString());
         } finally {
           key.fill(0);
           label?.fill(0);
@@ -565,7 +606,7 @@ export function unlockKeyring(keyring: Keyring, credential: Unlock) {
     throw error;
   }
   return {
-    keyring, masterKey, keys: unwrapped, labels, erased,
+    keyring, masterKey, keys: unwrapped, labels, collectionLabels, erased,
     collectionEncryptionKey(keyId: string): Buffer {
       const entry = keys.find(entry => entry.key_id === keyId && entry.kind === 'collection');
       check(entry, 'KEY');

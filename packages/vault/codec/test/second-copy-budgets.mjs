@@ -23,7 +23,9 @@ try {
   const vector = fixture(vault);
   // Production scrypt settings (as session-budgets.mjs), so the keyed seal measures a real passphrase unlock.
   const entries = vector.keyring.keys.map(entry => entry.state === 'destroyed' ? entry : {
-    ...entry, key: vector.keys.get(entry.key_id), label: vector.labels.get(entry.key_id),
+    // A-53 (format 2): a collection entry carries its label too.
+    ...entry, key: vector.keys.get(entry.key_id),
+    label: vector.labels.get(entry.key_id) ?? vector.collectionLabels.get(entry.key_id),
   });
   writeFileSync(keyringPath(vault), encodeKeyring(
     { vaultId: identity.vaultId, version: 1, masterKey: vector.masterKey, entries }, cases.passphrase, Buffer.from(cases.recovery_key, 'hex'),

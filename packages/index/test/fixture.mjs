@@ -18,8 +18,10 @@ export function syntheticVault(directory, create = true) {
     mkdirSync(join(directory, 'keyring'), { recursive: true });
     const signing = active('55'.repeat(16), 'signing', 'master', 5);
     const entries = [active(ids.profile, 'profile', 'master', 1, { label: 'TEST ONLY profile' }),
-      active(ids.live, 'collection', ids.profile, 2), active(ids.erase, 'collection', ids.profile, 3),
-      active(ids.system, 'collection', ids.profile, 4), signing];
+      // A-53 (format 2): every active collection entry carries its name as a label.
+      active(ids.live, 'collection', ids.profile, 2, { label: 'test-live' }),
+      active(ids.erase, 'collection', ids.profile, 3, { label: 'test-erase' }),
+      active(ids.system, 'collection', ids.profile, 4, { label: 'system' }), signing];
     writeFileSync(keyring, encodeKeyring({ vaultId, version: 1, masterKey: key(6), entries }, passphrase, credential.recoveryKey));
     initializeVault(directory, { vaultId, createdAt: date, signingPublicKey: signingPublicKey(signing.key) });
   }
@@ -45,14 +47,16 @@ export function syntheticVault(directory, create = true) {
         : entry.state === 'destroyed'
           ? { key_id: entry.key_id, kind: entry.kind, parent: entry.parent, state: entry.state, destroyed_at: entry.destroyed_at }
           : { key_id: entry.key_id, kind: entry.kind, parent: entry.parent, state: entry.state,
-            created_at: entry.created_at, key: unlocked.keys.get(entry.key_id), label: unlocked.labels.get(entry.key_id) });
+            created_at: entry.created_at, key: unlocked.keys.get(entry.key_id),
+            label: unlocked.labels.get(entry.key_id) ?? unlocked.collectionLabels.get(entry.key_id) });
       writeFileSync(keyring, encodeKeyring({
         vaultId, version: unlocked.keyring.version + 1, masterKey: unlocked.masterKey, entries,
       }, passphrase, credential.recoveryKey));
     },
     tombstoneKey() {
+      // A-53: the tombstone key derives from the signing seed (written out independently of the codec).
       const unlocked = unlock();
-      const result = Buffer.from(hkdfSync('sha256', unlocked.masterKey, Buffer.from(vaultId, 'hex'),
+      const result = Buffer.from(hkdfSync('sha256', unlocked.keys.get('55'.repeat(16)), Buffer.from(vaultId, 'hex'),
         Buffer.from('foundry/tombstone/v1'), 32));
       unlocked.masterKey.fill(0);
       for (const bytes of unlocked.keys.values()) bytes.fill(0);

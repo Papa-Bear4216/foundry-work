@@ -576,6 +576,16 @@
       "error": "KEY"
     },
     {
+      "name": "label-kind-swap",
+      "asset": "label-kind-swap.json",
+      "error": "AUTH"
+    },
+    {
+      "name": "collection-missing-label",
+      "asset": "collection-missing-label.json",
+      "error": "SCHEMA"
+    },
+    {
       "name": "noncanonical-base64",
       "asset": "noncanonical-base64.json",
       "error": "SCHEMA"

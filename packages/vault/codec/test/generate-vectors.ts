@@ -30,7 +30,9 @@ const live = { state: 'active', created_at: date } as const;
 const ringInput = {
   vaultId, version: Number.MAX_SAFE_INTEGER - 1, masterKey: master, entries: [
     { key_id: ids.profile, kind: 'profile', parent: 'master', key: profile, label: 'fixture \u{1f512}', ...live },
-    { key_id: ids.collection, kind: 'collection', parent: ids.profile, key: collection, ...live },
+    // A-53 (format 2): an active collection entry carries its collection name as an encrypted label.
+    { key_id: ids.collection, kind: 'collection', parent: ids.profile, key: collection, label: 'fixture \u{1f512}/mail',
+      ...live },
     { key_id: ids.index, kind: 'index', parent: 'master', key: indexKey, ...live },
     { key_id: ids.signing, kind: 'signing', parent: 'master', key: signing, ...live },
     { key_id: ids.erased, kind: 'collection', parent: ids.profile, state: 'destroyed', destroyed_at: date },
@@ -262,7 +264,8 @@ const keyringCases: object[] = [{ name: 'passphrase', asset: ring }, { name: 're
   { name: 'wrong-passphrase', asset: ring, wrong_passphrase: true, error: 'AUTH' },
   { name: 'keyring-vault', asset: ring, vault_id: wrongVault, error: 'KEY' }];
 for (const [name, error, edit, remac] of [
-  ['ring-version', 'VERSION', data => { data.format = 'foundry-keyring/2'; }, false],
+  // A-53: format 1 is refused (no migration; no real vault exists).
+  ['ring-version', 'VERSION', data => { data.format = 'foundry-keyring/1'; }, false],
   ['scrypt-below-floor', 'KDF', data => { data.kdf.N = 65536; }, false],
   ['scrypt-above-ceiling', 'KDF', data => { data.kdf.p = 3; }, false],
   ['kdf-parallelism-tamper', 'AUTH', data => { data.kdf.p = 2; }, false],
@@ -274,6 +277,12 @@ for (const [name, error, edit, remac] of [
     [data.keys[2].wrapped, data.keys[3].wrapped] = [data.keys[3].wrapped, data.keys[2].wrapped];
   }, true],
   ['wrong-parent-kind', 'KEY', data => { data.keys[0].parent = ids.index; }, false],
+  // A-53: a collection label sealed under the collection-label key and AAD does not open as a profile label.
+  ['label-kind-swap', 'AUTH', data => {
+    [data.keys[0].label_enc, data.keys[1].label_enc] = [data.keys[1].label_enc, data.keys[0].label_enc];
+  }, true],
+  // A-53: an active collection entry without `label_enc` fails the shape check.
+  ['collection-missing-label', 'SCHEMA', data => { delete data.keys[0].label_enc; }, true],
   ['noncanonical-base64', 'SCHEMA', data => {
     let end = data.mac.length;
     while (end > 0 && data.mac.charCodeAt(end - 1) === 61) end--;

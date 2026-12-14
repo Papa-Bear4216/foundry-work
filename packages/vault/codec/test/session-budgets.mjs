@@ -18,7 +18,9 @@ const temp = mkdtempDisposableSync(join(tmpdir(), 'foundry-session-budget-'));
 try {
   const vector = fixture(temp.path);
   const entries = vector.keyring.keys.map(entry => entry.state === 'destroyed' ? entry : {
-    ...entry, key: vector.keys.get(entry.key_id), label: vector.labels.get(entry.key_id),
+    // A-53 (format 2): a collection entry carries its label too.
+    ...entry, key: vector.keys.get(entry.key_id),
+    label: vector.labels.get(entry.key_id) ?? vector.collectionLabels.get(entry.key_id),
   });
   // Rewrite keyring to version 1 so stage + retire have version headroom while using production scrypt defaults.
   const initialKeyring = encodeKeyring(

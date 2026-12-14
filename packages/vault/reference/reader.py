@@ -8,7 +8,7 @@ from datetime import datetime
 from cryptography.exceptions import InvalidSignature, InvalidTag
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-FRAME, SAFE, RING = 1 << 20, (1 << 53) - 1, "foundry-keyring/1"
+FRAME, SAFE, RING = 1 << 20, (1 << 53) - 1, "foundry-keyring/2"
 class InvalidVault(ValueError): pass
 def check(condition, code="SCHEMA"):
     if not condition: raise InvalidVault(code)
@@ -74,10 +74,10 @@ def unlock(raw, vault_id, *, passphrase=None, recovery_key=None):
         check(matches(parent, "[0-9a-f]{32}") if kind == "collection" else parent == "master")
         fields = "key_id kind parent state wrapped "
         if state == "active":
-            shape(entry, fields + ("created_at label_enc" if kind == "profile" else "created_at"))
+            shape(entry, fields + ("created_at label_enc" if kind in ("profile", "collection") else "created_at"))
             date(entry["created_at"])
             b64(entry["wrapped"], 60)
-            check(kind != "profile" or len(b64(entry["label_enc"])) >= 29)
+            check(kind not in ("profile", "collection") or len(b64(entry["label_enc"])) >= 29)
         else:
             shape(entry, fields + "destroyed_at")
             check(state == "destroyed" and entry["wrapped"] is None)
@@ -103,8 +103,8 @@ def unlock(raw, vault_id, *, passphrase=None, recovery_key=None):
         kind, parent, wrapped = (entry[k] for k in ("kind", "parent", "wrapped"))
         if wrapped is not None:
             keys[key_id] = unwrap(mk if parent == "master" else keys[parent], b64(wrapped), key_id, kind, parent)
-            if kind == "profile":
-                label = unwrap(vk(mk, "profile-label"), b64(entry["label_enc"]), key_id, "profile-label", parent)
+            if kind in ("profile", "collection"):  # format 2: collection labels use foundry/collection-label/v1
+                label = unwrap(vk(mk, kind + "-label"), b64(entry["label_enc"]), key_id, kind + "-label", parent)
                 check(bool(utf8(label)))
     def collection_key(key_id, *, identity=False):
         entry = index.get(key_id, {})

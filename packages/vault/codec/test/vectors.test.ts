@@ -104,6 +104,9 @@ for (const vector of suite.keyring_cases) {
       assert.deepEqual(result.collectionEncryptionKey(suite.ids.collection), initialKey);
       assert.deepEqual(signingPublicKey(result.keys.get(suite.ids.signing)!), publicKey);
       assert.equal(result.labels.get(suite.ids.profile), 'fixture \u{1f512}');
+      // A-53: the collection label decodes into its own map, never into the profile labels.
+      assert.equal(result.collectionLabels.get(suite.ids.collection), 'fixture \u{1f512}/mail');
+      assert.equal(result.labels.has(suite.ids.collection), false);
       assert.equal(result.erased.get(suite.ids.erased), metadata.created_at);
       assert.equal(result.keys.has(suite.ids.erased), false);
     }
