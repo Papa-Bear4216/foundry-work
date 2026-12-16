@@ -10,12 +10,14 @@
  * worker blocked in it stops both `process.exit` and `worker.terminate()`.)
  *
  * On a timeout or SIGINT / SIGTERM:
- * - the bin (`exitOnTimeout`) prints the `TIMEOUT` / `INTERRUPTED` line and ends the process WITHOUT removing the
- *   lock: the worker may still be writing until the process is gone. The dead pid then makes the lock stale, and the
- *   next command recovers it (`lock.ts`).
- * - the programmatic path prints the line, cancels a pending stdin read or terminal prompt (its buffers wiped, its
- *   listener removed, the input terminal's previous raw-mode state put back, synchronously; the cancel never throws),
- *   awaits `worker.terminate()` and only then removes the lock.
+ * - both paths terminate the worker first (1000 ms bound), then read the rekey published flag, then print the
+ *   `TIMEOUT` / `INTERRUPTED` line.
+ * - the bin (`exitOnTimeout`) then ends the process WITHOUT removing the lock: if terminate timed out, the worker
+ *   may still be writing until the process is gone. The dead pid then makes the lock stale, and the next command
+ *   recovers it (`lock.ts`).
+ * - the programmatic path cancels a pending stdin read or terminal prompt (its buffers wiped, its listener removed,
+ *   the input terminal's previous raw-mode state put back, synchronously; the cancel never throws) and only then
+ *   removes the lock.
  * File-system errors of the home folder and the lock print a fixed message with the error code, never the path, also
  * under `--debug` (`files.ts`). `H/vault` or `H/index` as a symbolic link or junction is refused (`LINKED_FOLDER`).
  * `init` refuses any `.init-*` folder in H and never deletes a folder it did not just create (`commands.ts`).
@@ -261,12 +263,36 @@ interface WorkerHandle {
   worker?: Worker;
   /** Secret-free supervisor flag: the worker published the rekeyed keyring (R37-2). */
   rekeyPublished?: boolean;
+  /** One-bit SharedArrayBuffer flag; Atomics.store in the worker, Atomics.load here (R37-2). */
+  rekeyPublishedFlag?: Int32Array;
   /** True once this supervisor already printed post-publish guidance (avoid a second line on exit). */
   rekeyGuidancePrinted?: boolean;
+  /** Supervisor is stopping the worker; skip INTERNAL lines from terminate (R37-2). */
+  stopping?: boolean;
+  /** Same function SIGINT uses; TEST-ONLY stalled message calls it. */
+  onSignal?: (...args: unknown[]) => void;
 }
 
 function postPublishGuidance(handle: WorkerHandle): readonly string[] {
-  return handle.rekeyPublished === true ? [REKEY_POST_PUBLISH_GUIDANCE] : [];
+  const flagged = handle.rekeyPublishedFlag !== undefined && Atomics.load(handle.rekeyPublishedFlag, 0) === 1;
+  return flagged || handle.rekeyPublished === true ? [REKEY_POST_PUBLISH_GUIDANCE] : [];
+}
+
+function stopWorker(handle: WorkerHandle): Promise<unknown> {
+  handle.stopping = true;
+  return new Promise(resolveStop => {
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      resolveStop(undefined);
+    };
+    const timer = setTimeout(finish, 1000);
+    const stopped = handle.worker?.terminate();
+    if (stopped === undefined) finish();
+    else void stopped.then(finish, finish);
+  });
 }
 
 /** AR2-F2: `homeLockHeld` is whether this (the supervisor) thread holds the home lock for this run. */
@@ -277,21 +303,20 @@ function runInWorker(
   for (const bytes of [request.secrets.passphrase, request.secrets.recoveryKey, request.secrets.newPassphrase]) {
     if (bytes && bytes.byteLength > 0) transferList.push(bytes.buffer as ArrayBuffer);
   }
+  handle.rekeyPublishedFlag = new Int32Array(new SharedArrayBuffer(4));
   return new Promise(resolvePromise => {
     let code: number | undefined;
     const worker = new Worker(new URL('./worker.js', import.meta.url), {
-      workerData: { request, hooks, homeLockHeld }, transferList, stdin: false,
+      workerData: { request, hooks, homeLockHeld, rekeyPublishedFlag: handle.rekeyPublishedFlag },
+      transferList, stdin: false,
       // Bound V8 old-gen growth inside the worker on large-RAM hosts (e.g. 1 GiB import/rebuild on glibc).
       resourceLimits: { maxOldGenerationSizeMb: 80 },
     });
     handle.worker = worker;
     worker.on('message', message => {
-      const m = message as { type: 'out' | 'err' | 'done' | 'published'; text?: string; code?: number };
-      if (m.type === 'published') {
-        handle.rekeyPublished = true;
-        // TEST ONLY: kill the real worker during the post-publish rebuild (R37-2).
-        if (hooks.rekeyStallRebuild) void worker.terminate();
-      }
+      const m = message as { type: 'out' | 'err' | 'done' | 'published' | 'stalled'; text?: string; code?: number };
+      if (m.type === 'published') handle.rekeyPublished = true;
+      else if (m.type === 'stalled' && hooks.rekeyStallRebuild) handle.onSignal?.('SIGINT');
       else if (m.type === 'out') io.out(m.text ?? '');
       else if (m.type === 'err') io.err(m.text ?? '');
       else {
@@ -301,6 +326,10 @@ function runInWorker(
       }
     });
     worker.on('error', error => {
+      if (handle.stopping === true) {
+        code = 2;
+        return;
+      }
       // Crash text never carries the message (it could quote input); --debug adds the error's name only.
       if (request.debug) io.err(`foundry: debug: the worker thread failed (${error.name})\n`);
       io.err(errorLine(
@@ -311,7 +340,9 @@ function runInWorker(
       code = 2;
     });
     worker.on('exit', () => {
-      if (code === undefined && handle.rekeyPublished === true && handle.rekeyGuidancePrinted !== true) {
+      const published = (handle.rekeyPublishedFlag !== undefined && Atomics.load(handle.rekeyPublishedFlag, 0) === 1)
+        || handle.rekeyPublished === true;
+      if (code === undefined && handle.stopping !== true && published && handle.rekeyGuidancePrinted !== true) {
         io.err(errorLine(
           { code: 'INTERNAL', message: 'an unexpected internal error occurred', exit: 2 },
           postPublishGuidance(handle),
@@ -406,6 +437,7 @@ export async function runCli(argv: readonly string[], options: RunOptions = {}):
   const onSignal = (...args: unknown[]) => {
     stop({ code: 'INTERRUPTED', message: `the command was stopped by ${String(args[0] ?? 'a signal')}` });
   };
+  handle.onSignal = onSignal;
 
   const trackPrompt = (pending: Cancellable) => {
     pendingPrompt = pending;
@@ -509,21 +541,20 @@ export async function runCli(argv: readonly string[], options: RunOptions = {}):
     } catch {
       // Never reached by the prompts of this module.
     }
+    await stopWorker(handle);
     io.err(errorLine({ code: result.code, message: result.message, exit: 2 }, postPublishGuidance(handle)));
     handle.rekeyGuidancePrinted = true;
-    // The bin: end the process now and leave the lock. The worker may still be writing until the process is gone;
-    // the dead pid then makes the lock stale and the next command recovers it. R34-3: a status worker is stopped first
-    // (bounded wait) and its temporary folder removed.
+    // The bin: end the process now and leave the lock. If terminate timed out, the worker may still be writing until
+    // the process is gone; the dead pid then makes the lock stale and the next command recovers it. R34-3: a status
+    // scratch folder is removed after the worker is stopped.
     if (options.exitOnTimeout) {
-      if (scratch !== undefined) {
-        await Promise.race([handle.worker?.terminate(), new Promise<void>(done => { setTimeout(() => done(), 1000); })]);
-        await removeScratch();
-      }
+      if (scratch !== undefined) await removeScratch();
       process.exit(2);
     }
-    // Programmatic: stop everything first, then the lock is released in `finally`.
+    // Programmatic: the worker is already stopped; cancel a pending stdin read, then the lock is released in `finally`.
     pendingRead?.cancel();
-    await handle.worker?.terminate();
+    // One timer turn so a TIMEOUT-line stderr listener can still see the lock before `finally` releases it.
+    await new Promise<void>(done => { setTimeout(() => done(), 1); });
     return 2;
   } finally {
     finished = true;

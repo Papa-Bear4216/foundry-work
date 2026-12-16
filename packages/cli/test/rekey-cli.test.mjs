@@ -335,6 +335,9 @@ test('kill before-publish leaves the old keyring; kill after-publish prints guid
     hooks: { rekeyStallRebuild: true },
   });
   assert.equal(after.code, 2, after.stderr);
+  assert.match(after.stderr, /\[INTERRUPTED\]/u);
+  assert.equal(after.stderr.includes('[INTERNAL]'), false);
+  assert.equal(/terminated/iu.test(after.stderr), false);
   assert.match(after.stderr, /the keys are already rotated/u);
   assert.equal(after.stderr.includes(NEW_PASSPHRASE), false);
   assert.equal(after.stderr.includes(PASSPHRASE), false);
@@ -464,4 +467,26 @@ test('--json shape; copies not counted; --debug never quotes the new recovery ke
   );
   assert.equal(debugFail.code, 2, debugFail.stderr);
   assert.equal(debugFail.stderr.includes(recoveryKey), false);
+
+  const { dir: dir5, home: home5 } = await importedVault(t);
+  let keptPrinted;
+  const afterPublish = await runInline(
+    dir5,
+    ['vault', 'rekey', '--all', '--vault', home5, '--passphrase-stdin', '--debug'],
+    {
+      stdin: `${PASSPHRASE}\n${NEW_PASSPHRASE}\n`,
+      hooks: {
+        rekeyCheckpoint: (point, printed) => {
+          if (point !== 'after-publish') return;
+          keptPrinted = printed;
+          throw new Error('TEST ONLY ' + printed);
+        },
+      },
+    },
+  );
+  assert.equal(afterPublish.code, 2, afterPublish.stderr);
+  assert.match(afterPublish.stderr, /TEST ONLY/u);
+  assert.match(afterPublish.stderr, /the keys are already rotated/u);
+  assert.ok(keptPrinted);
+  assert.equal(afterPublish.stderr.includes(keptPrinted), false);
 });

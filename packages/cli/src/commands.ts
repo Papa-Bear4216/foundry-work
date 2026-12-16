@@ -93,6 +93,10 @@ export interface CommandIo {
   err(text: string): void;
   /** Secret-free one-bit notice that `vault rekey --all` published the new keyring (supervisor flag, R37-2). */
   rekeyPublished?: () => void;
+  /** Shared one-bit flag; `noteRekeyPublished` stores 1 before the published message (R37-2). */
+  rekeyPublishedFlag?: Int32Array;
+  /** TEST ONLY: posted from the stall before rebuild so the supervisor can take the SIGINT path. */
+  rekeyStalled?: () => void;
 }
 
 /** Test hooks reachable only through the programmatic API (never argv or environment). */
@@ -163,10 +167,12 @@ export interface TestHooks {
   /**
    * P-2c1b, inline only: a crash point of `vault rekey --all`. `before-publish` runs inside `rekeyAll` before the
    * rename (the old keyring stays); `after-publish` runs after the durable publish and before the index rebuild.
+   * The second argument is TEST ONLY (the printed recovery key) and only the inline runner gets function hooks.
    */
-  rekeyCheckpoint?: (point: 'before-publish' | 'after-publish') => void;
+  rekeyCheckpoint?: (point: 'before-publish' | 'after-publish', printed?: string) => void;
   /**
-   * P-2c1b, transferable: stall at the start of the post-publish rebuild so the supervisor can kill the real worker.
+   * P-2c1b, transferable: post a TEST-ONLY stalled message then stall at the start of the post-publish rebuild so
+   * the supervisor can take the SIGINT stop path.
    */
   rekeyStallRebuild?: boolean;
   /**
@@ -553,6 +559,7 @@ export const REKEY_POST_PUBLISH_GUIDANCE = 'the keys are already rotated; unlock
 
 function noteRekeyPublished(ctx: Context): void {
   ctx.rekeyPublished = true;
+  if (ctx.io.rekeyPublishedFlag !== undefined) Atomics.store(ctx.io.rekeyPublishedFlag, 0, 1);
   ctx.io.rekeyPublished?.();
 }
 
@@ -618,14 +625,17 @@ async function rekeyCommand(ctx: Context): Promise<void> {
           throw error;
         }
         noteRekeyPublished(ctx);
-        ctx.hooks.rekeyCheckpoint?.('after-publish');
+        ctx.hooks.rekeyCheckpoint?.('after-publish', printed);
       } finally {
         recovery.fill(0);
       }
     } finally {
-      writer?.release();
-      unlocked.masterKey.fill(0);
-      for (const key of unlocked.keys.values()) key.fill(0);
+      try {
+        writer?.release();
+      } finally {
+        unlocked.masterKey.fill(0);
+        for (const key of unlocked.keys.values()) key.fill(0);
+      }
     }
   } finally {
     session.dispose();
@@ -639,7 +649,10 @@ async function rekeyCommand(ctx: Context): Promise<void> {
     raw.fill(0);
   }
   try {
-    if (ctx.hooks.rekeyStallRebuild) stall({ stallSync: true });
+    if (ctx.hooks.rekeyStallRebuild) {
+      ctx.io.rekeyStalled?.();
+      stall({ stallSync: true });
+    }
     const options = await indexOptions(ctx, next);
     rebuildIndex(options);
     const listed = erasureCopiesOf(secondCopy, ctx, next, id);
