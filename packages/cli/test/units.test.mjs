@@ -74,6 +74,7 @@ test('commands, default timeouts, --timeout bounds and filters', () => {
   assert.deepEqual(DEFAULT_TIMEOUTS, {
     'init': 120,
     'vault reset-passphrase': 120,
+    'vault rekey': 21600,
     'search': 120,
     'profile add': 120,
     'profile list': 120,
@@ -112,6 +113,7 @@ test('commands, default timeouts, --timeout bounds and filters', () => {
     [['vault', 'verify'], 'vault verify'],
     [['index', 'rebuild'], 'index rebuild'],
     [['vault', 'reset-passphrase'], 'vault reset-passphrase'],
+    [['vault', 'rekey', '--all'], 'vault rekey'],
     [['profile', 'add', 'me'], 'profile add'],
     [['profile', 'list'], 'profile list'],
     [['consent', 'record', 'partner', '--basis', 'exported-by-them'], 'consent record'],
