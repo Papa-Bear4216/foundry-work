@@ -7,6 +7,7 @@
  * passphrase and 0 with a recovery key. Packages are loaded on demand, so `vault verify` never loads the SQLite addon.
  */
 import { Buffer } from 'node:buffer';
+import { createHash, randomBytes } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join, resolve as resolvePath } from 'node:path';
 import process from 'node:process';
@@ -15,7 +16,7 @@ import { runInNewContext } from 'node:vm';
 import type { IndexStoreOptions, TombstoneSet } from 'foundry-index';
 import type { ConsentRecord, ErasureIndex, ProfileId, UserSensitivityRule } from 'foundry-profiles';
 import type { ImportResult } from 'importers';
-import type { ErasedTargets, UnlockSession } from 'vault';
+import type { ErasedTargets, UnlockSession, UnlockedKeyring } from 'vault';
 // Types only (erased): the P-3 modules themselves load through `await import('vault/second-copy')` in their handlers.
 import type { CommandRunner, CopyCheckpoint, FileSystemProbe } from 'vault/second-copy';
 import { checkPathOperands, SECOND_COPY_COMMANDS } from './args.ts';
@@ -158,6 +159,11 @@ export interface TestHooks {
    */
   redactCheckpoint?: (point: 'after-event' | 'index-before-publish') => void;
   /**
+   * P-2c1b, inline only: a crash point of `vault rekey --all`. `before-publish` runs inside `rekeyAll` before the
+   * rename (the old keyring stays); `after-publish` runs after the durable publish and before the index rebuild.
+   */
+  rekeyCheckpoint?: (point: 'before-publish' | 'after-publish') => void;
+  /**
    * R26-2, inline only: the copy-register read/replay of `profile erase` / `collection erase` / `erase status` fails.
    * `true` throws a `VaultFormatError` (the existing fault); an Error object is thrown as-is (R27-2: a hook that
    * carries an fs `code` such as EACCES exercises the "copies not counted" path, one without a code exercises INTERNAL).
@@ -212,6 +218,10 @@ class Context {
   importTombstones: TombstoneSet | undefined = undefined;
   /** `vault reset-passphrase` failed in a way that may follow the atomic keyring replacement. */
   resetMayBeDone = false;
+  /** `vault rekey --all` published the new keyring; later failures must not imply the old keys still work. */
+  rekeyPublished = false;
+  /** The new recovery key shown after a rekey; redacted from `--debug` and never printed on an error line. */
+  rekeyPrinted: string | undefined;
   /** `init` failed before the rename and left its staging folder (this name, inside H). */
   initLeftover: string | undefined;
 
@@ -281,6 +291,57 @@ function requireNewPassphrase(ctx: Context): string {
   const value = text(ctx.request.secrets.newPassphrase, 'new passphrase');
   if (value.length === 0) throw new CliError('EMPTY_PASSPHRASE', 'the new passphrase must not be empty');
   return value;
+}
+
+/**
+ * Architecture 5.3 printed recovery key (the codec's `formatRecoveryKey` is not a public export). Oracle: public
+ * `decodeRecoveryKey` round-trips the result.
+ */
+function formatRecoveryKeyText(key: Buffer): string {
+  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+  const version = '1';
+  const base32 = (bytes: Buffer): string => {
+    let text = '';
+    let held = 0;
+    let bits = 0;
+    for (const byte of bytes) {
+      held = (held << 8) | byte;
+      bits += 8;
+      while (bits >= 5) {
+        bits -= 5;
+        text += alphabet[(held >> bits) & 31];
+      }
+      held &= (1 << bits) - 1;
+    }
+    if (bits > 0) text += alphabet[held << (5 - bits)];
+    return text;
+  };
+  const payload = base32(key);
+  const checksum = base32(createHash('sha256').update(Buffer.from(version + payload)).digest()).slice(0, 4);
+  const groups = (payload + checksum).match(/.{4}/gu)!;
+  return version + '-' + groups.join('-');
+}
+
+/**
+ * R-C6: current collection key first, then every other active lineage ID `erasureKeyIds` reports (historical rekeys).
+ * One function; import and the pipeline share it.
+ */
+function lineageKeyIdsOf(
+  vault: typeof import('vault'),
+  unlocked: UnlockedKeyring,
+  profile: ProfileId,
+  collection: string,
+  erased: ErasedTargets,
+): string[] {
+  const current = vault.collectionKeyId(unlocked, profile, collection, erased);
+  let rest: string[] = [];
+  try {
+    rest = vault.erasureKeyIds(unlocked, { profile, collection }).filter(id => unlocked.keys.has(id));
+  } catch (error) {
+    if (!(error instanceof vault.EraseNotAllowedError)) throw error;
+  }
+  if (current === undefined) return rest;
+  return [current, ...rest.filter(id => id !== current)];
 }
 
 /** Names in H that start with this make `init` refuse (its staging folders, a leftover, or a look-alike). */
@@ -459,6 +520,99 @@ async function resetPassphraseCommand(ctx: Context): Promise<void> {
   }
   ctx.out('The passphrase is changed. The master key and the recovery key were NOT rotated: '
     + 'your recovery key stays valid.\n');
+}
+
+const REKEY_RECOVERY_BLOCK = 'RECOVERY KEY. Write this down now and keep it somewhere safe. It is shown only this once:\n\n';
+
+async function rekeyCommand(ctx: Context): Promise<void> {
+  const passphrase = requireNewPassphrase(ctx);
+  const id = await vaultId(ctx);
+  const vault = await import('vault');
+  const profiles = await import('foundry-profiles');
+  const { rebuildIndex } = await import('foundry-index');
+  const secondCopy = await import('vault/second-copy');
+  const session = await openSession(ctx, id);
+  let printed!: string;
+  try {
+    await refuseOlderKeyring(ctx, session);
+    await recoverVaultWriter(ctx, session, id);
+    const recovery = randomBytes(32);
+    printed = formatRecoveryKeyText(recovery);
+    ctx.rekeyPrinted = printed;
+    try {
+      const profileState = profiles.loadVaultProfileState(ctx.paths.vault, { session });
+      const erased = profiles.erasedTargetsOf(profileState);
+      stall(ctx.hooks);
+      try {
+        vault.rekeyAll(ctx.paths.keyring, id, { session }, {
+          passphrase,
+          recoveryKey: recovery,
+          erased,
+          beforePublish: ctx.hooks.rekeyCheckpoint === undefined ? undefined : () => {
+            ctx.hooks.rekeyCheckpoint!('before-publish');
+          },
+        });
+      } catch (error) {
+        const code = (error as { code?: string }).code;
+        if (code === 'ERASED') {
+          throw new CliError('ERASED', 'an erasure is recorded but not finished; finish it before you rekey');
+        }
+        throw error;
+      }
+      ctx.rekeyPublished = true;
+      ctx.hooks.rekeyCheckpoint?.('after-publish');
+    } finally {
+      recovery.fill(0);
+    }
+  } finally {
+    session.dispose();
+  }
+
+  const raw = vault.decodeRecoveryKey(printed);
+  let next: UnlockSession;
+  try {
+    next = vault.unlockVault(ctx.paths.keyring, id, { recoveryKey: raw });
+  } finally {
+    raw.fill(0);
+  }
+  try {
+    const options = await indexOptions(ctx, next);
+    rebuildIndex(options);
+    const listed = erasureCopiesOf(secondCopy, ctx, next, id);
+    const copies = listed === undefined ? undefined : countRekeyCopies(ctx, listed);
+    if (ctx.request.json) {
+      ctx.out({
+        ok: true,
+        recoveryKey: printed,
+        indexRebuilt: true,
+        copies: copies === undefined ? null : { confirmed: copies.confirmed, total: copies.total },
+      });
+      return;
+    }
+    ctx.out('The master key, profile keys, collection keys and index key are rotated.\n\n'
+      + REKEY_RECOVERY_BLOCK
+      + `    ${printed}\n\n`
+      + 'You need the recovery key to set a new passphrase if you forget the current one.\n'
+      + 'The index is rebuilt.\n'
+      + rekeyCopyLine(copies));
+  } finally {
+    next.dispose();
+  }
+}
+
+function countRekeyCopies(
+  ctx: Context, copies: readonly { label: string; keyringSha256: string | null }[],
+): { confirmed: number; total: number } {
+  const digest = createHash('sha256').update(readKeyring(ctx)).digest('hex');
+  const confirmed = copies.filter(copy => copy.keyringSha256 === digest).length;
+  return { confirmed, total: copies.length };
+}
+
+function rekeyCopyLine(copies: { confirmed: number; total: number } | undefined): string {
+  if (copies === undefined) return 'second copies: not counted\n';
+  if (copies.total === 0) return '';
+  return `${copies.confirmed} of ${copies.total} second copies hold the new keys. The others keep the old keys `
+    + 'until their next `foundry vault seal`.\n';
 }
 
 /** Split collection names into slices of at most `size` (design 4a.3: at most 4,096 names per call). */
@@ -713,6 +867,7 @@ async function importRun(
         ),
       // A-48: an erased profile or collection is ERASED here, also while its key is still active (step-1 window).
       resolveCollectionKeyId: name => vault.collectionKeyId(unlocked, profile, name, erased),
+      lineageKeyIds: name => lineageKeyIdsOf(vault, unlocked, profile, name, erased),
       // P-1 fix round 1 (items 6 and B0): the raw bytes AND the search text the index stores are classified.
       resolveSensitivity: (source, itemPath, item) => {
         const input = {
@@ -2047,6 +2202,7 @@ const BODIES: Readonly<Record<CommandName, (ctx: Context) => Promise<void>>> = {
   'vault verify': verify,
   'index rebuild': rebuild,
   'vault reset-passphrase': resetPassphraseCommand,
+  'vault rekey': rekeyCommand,
   'profile add': profileAddCommand,
   'profile list': profileListCommand,
   'consent record': consentRecordCommand,
@@ -2101,6 +2257,10 @@ function failureGuidance(ctx: Context): string[] {
     if (stage !== 'before') guidance.push('repeating the import is safe');
   }
   if (ctx.resetMayBeDone) guidance.push('the passphrase may already be changed; try the new passphrase before you repeat the reset');
+  if (ctx.rekeyPublished) {
+    guidance.push('the keys are already rotated; unlock with the NEW passphrase; run `foundry index rebuild`; '
+      + 'run `vault rekey --all` again to get a new recovery key if it was not shown');
+  }
   if (ctx.initLeftover !== undefined) {
     guidance.push(`the unfinished staging folder "${ctx.initLeftover}" stays in the Foundry folder; `
       + 'delete it before you run `foundry init` again');
@@ -2133,7 +2293,8 @@ export async function executeCommand(request: CommandRequest, io: CommandIo, hoo
     });
     if (request.debug) {
       const operands = p3 ? operandTexts(request) : [];
-      io.err(debugText(error, [...secretTexts(request.secrets), ...operands]));
+      io.err(debugText(error, [...secretTexts(request.secrets), ...operands,
+        ...(ctx.rekeyPrinted !== undefined ? [ctx.rekeyPrinted] : [])]));
     }
     io.err(errorLine(mapped, failureGuidance(ctx)));
     return mapped.exit;

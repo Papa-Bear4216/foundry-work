@@ -140,6 +140,24 @@ async function readSecrets(run: Run, fd: number, terminal: PromptIo, secrets: Co
         secrets.newPassphrase = run.passphraseStdin ? await readOneSecret(fd, track) : await promptNew(terminal, trackPrompt);
       }
       return undefined;
+    case 'vault rekey':
+      // Current credential, then the new passphrase (reset-passphrase order, with a passphrase current as well).
+      if (run.recoveryKeyStdin && run.passphraseStdin) {
+        [secrets.recoveryKey, secrets.newPassphrase] = await readTwoSecrets(fd, track);
+        return 'recovery';
+      }
+      if (run.recoveryKeyStdin) {
+        secrets.recoveryKey = await readOneSecret(fd, track);
+        secrets.newPassphrase = await promptNew(terminal, trackPrompt);
+        return 'recovery';
+      }
+      if (run.passphraseStdin) {
+        [secrets.passphrase, secrets.newPassphrase] = await readTwoSecrets(fd, track);
+        return 'passphrase';
+      }
+      secrets.passphrase = await promptHidden('Passphrase: ', terminal, trackPrompt);
+      secrets.newPassphrase = await promptNew(terminal, trackPrompt);
+      return 'passphrase';
     default:
       if (run.recoveryKeyStdin) {
         secrets.recoveryKey = await readOneSecret(fd, track);
@@ -429,7 +447,7 @@ export async function runCli(argv: readonly string[], options: RunOptions = {}):
     const credential = await readSecrets(run, stdinFd, terminal, secrets, read => { pendingRead = read; }, trackPrompt);
     pendingRead = undefined;
     pendingPrompt = undefined;
-    request.credential = isKeyed(run.command) ? credential : undefined;
+    request.credential = isKeyed(run.command) || run.command === 'vault rekey' ? credential : undefined;
     if (finished) return 2;
     return options.inline ? executeCommand(request, io, options.testHooks) : runInWorker(request, options.testHooks ?? {}, io, handle, lock !== undefined);
   };
