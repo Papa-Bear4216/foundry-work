@@ -10,8 +10,10 @@
  * worker blocked in it stops both `process.exit` and `worker.terminate()`.)
  *
  * On a timeout or SIGINT / SIGTERM:
- * - both paths terminate the worker first (1000 ms bound), then read the rekey published flag, then print the
- *   `TIMEOUT` / `INTERRUPTED` line.
+ * - both paths terminate the worker first (the bin gives up after 1000 ms; the programmatic path waits for the worker
+ *   to end, R38-1), then read the rekey published flag, then print the `TIMEOUT` / `INTERRUPTED` line. Worker lines
+ *   that arrive while stopping are held back. If the body's `done` arrived before the worker ended, the body won the
+ *   race: its held-back lines are printed, its code is returned and no stop line is added (R39-1).
  * - the bin (`exitOnTimeout`) then ends the process WITHOUT removing the lock: if terminate timed out, the worker
  *   may still be writing until the process is gone. The dead pid then makes the lock stale, and the next command
  *   recovers it (`lock.ts`).
@@ -269,6 +271,10 @@ interface WorkerHandle {
   rekeyGuidancePrinted?: boolean;
   /** Supervisor is stopping the worker; skip INTERNAL lines from terminate (R37-2). */
   stopping?: boolean;
+  /** R39-1: the body's exit code, from its `done` message (the body finished, even if a stop then raced it). */
+  bodyCode?: number;
+  /** R39-1: worker `err` lines that arrived while stopping; printed only if the body finished, discarded otherwise. */
+  stopErr?: string[];
   /** Same function SIGINT uses; TEST-ONLY stalled message calls it. */
   onSignal?: (...args: unknown[]) => void;
 }
@@ -324,11 +330,15 @@ function runInWorker(
       if (m.type === 'published') handle.rekeyPublished = true;
       else if (m.type === 'stalled' && hooks.rekeyStallRebuild) handle.onSignal?.('SIGINT');
       else if (m.type === 'out') io.out(m.text ?? '');
-      // R38-2: while the supervisor stops the worker, it prints the only failure line (TIMEOUT / INTERRUPTED).
-      else if (m.type === 'err') { if (handle.stopping !== true) io.err(m.text ?? ''); }
-      else {
+      // R38-2, R39-1: while the supervisor stops the worker, hold the worker's lines back. The stop path prints them
+      // only if the body finished (its own failure line, with its own guidance, is then the only one).
+      else if (m.type === 'err') {
+        if (handle.stopping === true) (handle.stopErr ??= []).push(m.text ?? '');
+        else io.err(m.text ?? '');
+      } else {
         // The body is finished: end the thread now, even if some handle would keep it alive.
         code = m.code;
+        handle.bodyCode = m.code;
         void worker.terminate();
       }
     });
@@ -551,6 +561,12 @@ export async function runCli(argv: readonly string[], options: RunOptions = {}):
     // Programmatic: cancel a pending stdin read before the unbounded wait for the worker (the pre-R37 order).
     if (!options.exitOnTimeout) pendingRead?.cancel();
     await stopWorker(handle, options.exitOnTimeout === true);
+    if (handle.bodyCode !== undefined) {
+      // R39-1: the body finished before the worker ended (its `done` arrives before `exit`), so the stop lost the race:
+      // the body's own lines are the output and its code the result; no TIMEOUT / INTERRUPTED line is added.
+      for (const text of handle.stopErr ?? []) io.err(text);
+      return handle.bodyCode;
+    }
     io.err(errorLine({ code: result.code, message: result.message, exit: 2 }, postPublishGuidance(handle)));
     handle.rekeyGuidancePrinted = true;
     // The bin: end the process now and leave the lock. If terminate timed out, the worker may still be writing until

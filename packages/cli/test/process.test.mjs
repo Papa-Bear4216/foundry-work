@@ -231,30 +231,62 @@ test('programmatic timeout: a worker that terminate cannot interrupt keeps the l
     }
   };
   const fd = stdinFile(dir, PASSPHRASE);
-  const BLOCK_MS = 4000;
+  // R39-4: headroom so the deadline (3 s) falls inside the block on a slow runner (startup + scrypt before the hook).
+  const BLOCK_MS = 6000;
   let resolved = false;
   const probes = [];
   let poll;
   let stderr = '';
   try {
     const started = Date.now();
-    const first = runCli(['search', 'q', '--vault', home, '--passphrase-stdin', '--timeout', '2'], {
+    const first = runCli(['search', 'q', '--vault', home, '--passphrase-stdin', '--timeout', '3'], {
       stdinFd: fd, env: cleanEnv(), testHooks: { stallBlockingMs: BLOCK_MS }, stdout: () => {},
       stderr: text => { stderr += text; },
     }).then(code => { resolved = true; clearInterval(poll); return code; });
     // From just after the deadline until runCli returns, the lock must stay held: the worker is still blocked.
-    await new Promise(resolveWait => setTimeout(resolveWait, 2200));
+    await new Promise(resolveWait => setTimeout(resolveWait, 3200));
     poll = setInterval(() => { if (!resolved) probes.push(probe()); }, 20);
     assert.equal(await first, 2);
     const elapsed = Date.now() - started;
     assert.ok(elapsed >= BLOCK_MS, `runCli returned after ${elapsed} ms, before the ${BLOCK_MS} ms block had ended`);
     assert.ok(probes.length > 0, 'the lock was probed after the deadline');
     assert.deepEqual([...new Set(probes)], ['BUSY'], 'the lock was held until the worker had ended');
-    assert.equal(stderr, 'foundry: the command passed its time limit of 2 second(s) [TIMEOUT]\n', 'one failure line');
+    assert.equal(stderr, 'foundry: the command passed its time limit of 3 second(s) [TIMEOUT]\n', 'one failure line');
     assert.equal(existsSync(lockPath), false, 'then the lock is released');
     assert.equal(probe(), 'acquired');
   } finally {
     clearInterval(poll);
+    closeSync(fd);
+  }
+});
+
+test('a stop that races a finished body adds no second failure line; the body result wins (R39-1)', async t => {
+  const dir = scratch(t);
+  const { home } = await initVault(dir);
+  const argv = ['search', 'q', '--vault', home, '--passphrase-stdin', '--timeout', '60'];
+  // Control: the wrong passphrase fails in the worker with one line.
+  const control = await runWorker(dir, argv.slice(0, -2), { stdin: 'TEST ONLY wrong' });
+  assert.equal(control.code, 2);
+  assert.equal(control.stderr.split('\n').filter(Boolean).length, 1, control.stderr);
+  // The same failure, with SIGINT arriving as the worker's failure line is printed (before the worker has ended).
+  const fd = stdinFile(dir, 'TEST ONLY wrong');
+  let stderr = '';
+  let signalled = 0;
+  try {
+    const code = await runCli(argv, {
+      stdinFd: fd, env: cleanEnv(), handleSignals: true, stdout: () => {},
+      stderr: text => {
+        stderr += text;
+        if (signalled === 0) {
+          signalled += 1;
+          process.emit('SIGINT', 'SIGINT');
+        }
+      },
+    });
+    assert.equal(signalled, 1, 'SIGINT was raised during the run');
+    assert.equal(code, control.code);
+    assert.equal(stderr, control.stderr, 'only the body failure line, no INTERRUPTED line');
+  } finally {
     closeSync(fd);
   }
 });
