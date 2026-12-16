@@ -35,7 +35,7 @@ import { isatty } from 'node:tty';
 import { Worker } from 'node:worker_threads';
 import { HELP, isKeyed, parseCommandLine } from './args.ts';
 import type { ParsedCommand } from './args.ts';
-import { executeCommand, homePaths, INIT_MARKER, initMarkerContent, INIT_PREFIX } from './commands.ts';
+import { executeCommand, homePaths, INIT_MARKER, initMarkerContent, INIT_PREFIX, REKEY_POST_PUBLISH_GUIDANCE } from './commands.ts';
 import type { CommandIo, CommandRequest, CommandSecrets, TestHooks } from './commands.ts';
 import { CliError, debugText, errorLine, mapError, usage } from './errors.ts';
 import { withFixedFileErrors } from './files.ts';
@@ -259,6 +259,14 @@ function checkHome(run: Run, home: string): void {
 
 interface WorkerHandle {
   worker?: Worker;
+  /** Secret-free supervisor flag: the worker published the rekeyed keyring (R37-2). */
+  rekeyPublished?: boolean;
+  /** True once this supervisor already printed post-publish guidance (avoid a second line on exit). */
+  rekeyGuidancePrinted?: boolean;
+}
+
+function postPublishGuidance(handle: WorkerHandle): readonly string[] {
+  return handle.rekeyPublished === true ? [REKEY_POST_PUBLISH_GUIDANCE] : [];
 }
 
 /** AR2-F2: `homeLockHeld` is whether this (the supervisor) thread holds the home lock for this run. */
@@ -278,8 +286,13 @@ function runInWorker(
     });
     handle.worker = worker;
     worker.on('message', message => {
-      const m = message as { type: 'out' | 'err' | 'done'; text?: string; code?: number };
-      if (m.type === 'out') io.out(m.text ?? '');
+      const m = message as { type: 'out' | 'err' | 'done' | 'published'; text?: string; code?: number };
+      if (m.type === 'published') {
+        handle.rekeyPublished = true;
+        // TEST ONLY: kill the real worker during the post-publish rebuild (R37-2).
+        if (hooks.rekeyStallRebuild) void worker.terminate();
+      }
+      else if (m.type === 'out') io.out(m.text ?? '');
       else if (m.type === 'err') io.err(m.text ?? '');
       else {
         // The body is finished: end the thread now, even if some handle would keep it alive.
@@ -290,10 +303,23 @@ function runInWorker(
     worker.on('error', error => {
       // Crash text never carries the message (it could quote input); --debug adds the error's name only.
       if (request.debug) io.err(`foundry: debug: the worker thread failed (${error.name})\n`);
-      io.err(errorLine({ code: 'INTERNAL', message: 'an unexpected internal error occurred', exit: 2 }));
+      io.err(errorLine(
+        { code: 'INTERNAL', message: 'an unexpected internal error occurred', exit: 2 },
+        postPublishGuidance(handle),
+      ));
+      handle.rekeyGuidancePrinted = true;
       code = 2;
     });
-    worker.on('exit', () => resolvePromise(code ?? 2));
+    worker.on('exit', () => {
+      if (code === undefined && handle.rekeyPublished === true && handle.rekeyGuidancePrinted !== true) {
+        io.err(errorLine(
+          { code: 'INTERNAL', message: 'an unexpected internal error occurred', exit: 2 },
+          postPublishGuidance(handle),
+        ));
+        handle.rekeyGuidancePrinted = true;
+      }
+      resolvePromise(code ?? 2);
+    });
   });
 }
 
@@ -483,7 +509,8 @@ export async function runCli(argv: readonly string[], options: RunOptions = {}):
     } catch {
       // Never reached by the prompts of this module.
     }
-    io.err(errorLine({ code: result.code, message: result.message, exit: 2 }));
+    io.err(errorLine({ code: result.code, message: result.message, exit: 2 }, postPublishGuidance(handle)));
+    handle.rekeyGuidancePrinted = true;
     // The bin: end the process now and leave the lock. The worker may still be writing until the process is gone;
     // the dead pid then makes the lock stale and the next command recovers it. R34-3: a status worker is stopped first
     // (bounded wait) and its temporary folder removed.

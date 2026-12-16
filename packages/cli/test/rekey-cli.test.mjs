@@ -3,9 +3,9 @@ import assert from 'node:assert/strict';
 import { copyFileSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { decodeKeyring, decodeRecoveryKey, decodeVaultMetadata } from 'vault';
+import { decodeKeyring, decodeRecoveryKey, decodeVaultMetadata, erasureKeyIds, openVaultReplay } from 'vault';
 import { parseCommandLine } from '../dist/args.js';
-import { initVault, PASSPHRASE, runInline, scratch, takeoutFolder } from './helpers.mjs';
+import { initVault, PASSPHRASE, runInline, runWorker, scratch, takeoutFolder } from './helpers.mjs';
 
 const NEW_PASSPHRASE = 'TEST ONLY rekey passphrase';
 const THIRD_PASSPHRASE = 'TEST ONLY rekey passphrase three';
@@ -46,6 +46,11 @@ test('vault rekey without --all, or with an extra argument, is a usage error', (
       return true;
     });
   }
+  assert.throws(() => parseCommandLine(['vault', 'rekey', '--bogus'], {}), error => {
+    assert.equal(error.code, 'USAGE');
+    assert.match(error.message, /only --all is available/u);
+    return true;
+  });
   const parsed = parseCommandLine(['vault', 'rekey', '--all'], {});
   assert.equal(parsed.command, 'vault rekey');
   assert.equal(parsed.timeoutSeconds, 21600);
@@ -72,7 +77,7 @@ test('happy path: passphrase rekey prints the recovery key once, old credentials
   assert.equal(rekey.stdout.split(printed).length - 1, 1);
   assert.match(rekey.stdout, /The master key, profile keys, collection keys and index key are rotated/u);
   assert.match(rekey.stdout, /The index is rebuilt/u);
-  assert.equal(rekey.stdout.includes('second copies hold the new keys'), false, 'no second copies: skip the wait-line');
+  assert.match(rekey.stdout, /0 of 0 second copies hold the new keys/u);
   decodeRecoveryKey(printed);
 
   const after = decodeKeyring(
@@ -158,6 +163,17 @@ test('after two rekeys, erasing collection A hides its items and leaves B intact
   const calendar = names.find(name => String(name).includes('calendar'));
   assert.ok(contacts && calendar, `expected contacts and calendar collections, got ${names.join(', ')}`);
 
+  const id = decodeVaultMetadata(readFileSync(join(home, 'vault', 'VAULT.json'))).vault_id;
+  const beforeErase = decodeKeyring(readFileSync(keyringPath(home)), { passphrase: THIRD_PASSPHRASE }, id);
+  let lineage;
+  try {
+    lineage = erasureKeyIds(beforeErase, { profile: 'me', collection: contacts });
+    assert.ok(lineage.length >= 3, `expected current plus historical ids, got ${lineage.length}`);
+  } finally {
+    beforeErase.masterKey.fill(0);
+    for (const key of beforeErase.keys.values()) key.fill(0);
+  }
+
   const erased = await runInline(
     dir,
     ['collection', 'erase', contacts, '--confirm', contacts, '--vault', home, '--passphrase-stdin', '--json'],
@@ -188,6 +204,33 @@ test('after two rekeys, erasing collection A hides its items and leaves B intact
   });
   assert.equal(fromB.code, 0, fromB.stderr);
   assert.ok(JSON.parse(fromB.stdout).results.length > 0, 'collection B stays searchable');
+
+  const afterErase = decodeKeyring(readFileSync(keyringPath(home)), { passphrase: THIRD_PASSPHRASE }, id);
+  try {
+    for (const keyId of lineage) {
+      const entry = afterErase.keyring.keys.find(row => row.key_id === keyId);
+      assert.equal(entry?.state, 'destroyed', `historical id ${keyId} is destroyed`);
+    }
+  } finally {
+    afterErase.masterKey.fill(0);
+    for (const key of afterErase.keys.values()) key.fill(0);
+  }
+
+  const replay = openVaultReplay(join(home, 'vault'), { passphrase: THIRD_PASSPHRASE });
+  try {
+    const skipped = new Set();
+    const liveCollections = new Set();
+    for (const entry of replay.replay()) {
+      if (entry.type === 'skipped' && lineage.includes(entry.keyId)) skipped.add(entry.keyId);
+      if (entry.type === 'event' && entry.event.kind === 'item.imported') liveCollections.add(entry.event.collection);
+    }
+    assert.ok(skipped.size >= 1, 'replay skips records under collection A keys');
+    assert.ok([...skipped].every(keyId => lineage.includes(keyId)));
+    assert.equal(liveCollections.has(contacts), false, 'erased collection A has no live item.imported events');
+    assert.ok([...liveCollections].some(name => String(name).includes('calendar')), 'collection B still replays');
+  } finally {
+    replay.close();
+  }
 });
 
 test('recovery-key rekey: one KDF (new passphrase wrap); search works after', async t => {
@@ -224,6 +267,7 @@ test('tombstones survive a rekey: redacted item stays hidden and is refused on r
   );
   assert.equal(redacted.code, 0, redacted.stderr);
 
+  let seqNew;
   for (let i = 0; i < 2; i++) {
     const current = i === 0 ? PASSPHRASE : NEW_PASSPHRASE;
     const next = i === 0 ? NEW_PASSPHRASE : THIRD_PASSPHRASE;
@@ -236,12 +280,33 @@ test('tombstones survive a rekey: redacted item stays hidden and is refused on r
     });
     assert.equal(hidden.code, 0, hidden.stderr);
     assert.equal(JSON.parse(hidden.stdout).results.length, 0);
+    if (i === 0) {
+      const listedNew = await runInline(dir, ['search', 'session', '--vault', home, '--passphrase-stdin', '--json'], {
+        stdin: next,
+      });
+      assert.equal(listedNew.code, 0, listedNew.stderr);
+      seqNew = JSON.parse(listedNew.stdout).results[0].eventSeq;
+      const redactedNew = await runInline(
+        dir,
+        ['redact', String(seqNew), '--confirm', String(seqNew), '--vault', home, '--passphrase-stdin'],
+        { stdin: next },
+      );
+      assert.equal(redactedNew.code, 0, redactedNew.stderr);
+    }
     const rebuilt = await runInline(dir, ['index', 'rebuild', '--vault', home, '--passphrase-stdin'], { stdin: next });
     assert.equal(rebuilt.code, 0, rebuilt.stderr);
     const still = await runInline(dir, ['search', 'Given1', '--vault', home, '--passphrase-stdin', '--json'], {
       stdin: next,
     });
     assert.equal(JSON.parse(still.stdout).results.length, 0);
+    const sessionHidden = await runInline(dir, ['search', 'session', '--vault', home, '--passphrase-stdin', '--json'], {
+      stdin: next,
+    });
+    assert.equal(
+      JSON.parse(sessionHidden.stdout).results.some(hit => hit.eventSeq === seqNew),
+      false,
+      'item redacted with the new credential stays hidden',
+    );
     const imported = await runInline(dir, ['import', folder, '--vault', home, '--passphrase-stdin', '--json'], {
       stdin: next,
     });
@@ -265,30 +330,63 @@ test('kill before-publish leaves the old keyring; kill after-publish prints guid
   });
   assert.equal(stillOld.code, 0, stillOld.stderr);
 
-  const after = await runInline(dir, ['vault', 'rekey', '--all', '--vault', home, '--passphrase-stdin', '--debug'], {
+  const after = await runWorker(dir, ['vault', 'rekey', '--all', '--vault', home, '--passphrase-stdin'], {
     stdin: `${PASSPHRASE}\n${NEW_PASSPHRASE}\n`,
-    hooks: { rekeyCheckpoint: point => { if (point === 'after-publish') throw new Error('TEST ONLY after publish'); } },
+    hooks: { rekeyStallRebuild: true },
   });
   assert.equal(after.code, 2, after.stderr);
   assert.match(after.stderr, /the keys are already rotated/u);
-  assert.match(after.stderr, /\[INTERNAL\]/u);
   assert.equal(after.stderr.includes(NEW_PASSPHRASE), false);
   assert.equal(after.stderr.includes(PASSPHRASE), false);
-  const newWorks = await runInline(dir, ['search', 'Given1', '--vault', home, '--passphrase-stdin', '--json'], {
+
+  const rebuilt = await runInline(dir, ['index', 'rebuild', '--vault', home, '--passphrase-stdin'], {
     stdin: NEW_PASSPHRASE,
   });
-  assert.equal(newWorks.code, 0, newWorks.stderr);
-  assert.ok(JSON.parse(newWorks.stdout).results.length > 0, 'search rebuilds after publish');
+  assert.equal(rebuilt.code, 0, rebuilt.stderr);
+  const found = await runInline(dir, ['search', 'Given1', '--vault', home, '--passphrase-stdin', '--json'], {
+    stdin: NEW_PASSPHRASE,
+  });
+  assert.equal(found.code, 0, found.stderr);
+  assert.ok(JSON.parse(found.stdout).results.length > 0);
+  const id = decodeVaultMetadata(readFileSync(join(home, 'vault', 'VAULT.json'))).vault_id;
+  const ring = decodeKeyring(readFileSync(keyringPath(home)), { passphrase: NEW_PASSPHRASE }, id);
+  try {
+    const live = ring.keyring.keys.filter(entry => entry.kind === 'index' && entry.state === 'active');
+    assert.equal(live.length, 1, 'single live index key after rebuild');
+  } finally {
+    ring.masterKey.fill(0);
+    for (const key of ring.keys.values()) key.fill(0);
+  }
 });
 
 test('refusals before any write: empty new passphrase, older keyring, format 1', async t => {
-  const { dir, home } = await importedVault(t);
+  const { dir, home, recoveryKey } = await importedVault(t);
+  const original = readFileSync(keyringPath(home));
   const empty = await runInline(dir, ['vault', 'rekey', '--all', '--vault', home, '--passphrase-stdin'], {
     stdin: `${PASSPHRASE}\n\n`,
   });
   assert.equal(empty.code, 2);
   assert.equal(empty.stderr, 'foundry: the new passphrase must not be empty [EMPTY_PASSPHRASE]\n');
   assert.equal(empty.kdf, 0);
+  assert.ok(original.equals(readFileSync(keyringPath(home))), 'empty passphrase leaves the keyring unchanged');
+
+  const reused = await runInline(dir, ['vault', 'rekey', '--all', '--vault', home, '--passphrase-stdin'], {
+    stdin: `${PASSPHRASE}\n${PASSPHRASE}\n`,
+  });
+  assert.equal(reused.code, 2, reused.stderr);
+  assert.equal(reused.stderr, 'foundry: the new passphrase must not be the current credential [PASSPHRASE_REUSED]\n');
+  assert.equal(reused.kdf, 0);
+  assert.ok(original.equals(readFileSync(keyringPath(home))), 'reused passphrase leaves the keyring unchanged');
+
+  const reusedRecovery = await runInline(
+    dir,
+    ['vault', 'rekey', '--all', '--vault', home, '--recovery-key-stdin', '--passphrase-stdin'],
+    { stdin: `${recoveryKey}\n${recoveryKey}\n` },
+  );
+  assert.equal(reusedRecovery.code, 2, reusedRecovery.stderr);
+  assert.equal(reusedRecovery.stderr, 'foundry: the new passphrase must not be the current credential [PASSPHRASE_REUSED]\n');
+  assert.equal(reusedRecovery.kdf, 0);
+  assert.ok(original.equals(readFileSync(keyringPath(home))), 'reused recovery text leaves the keyring unchanged');
 
   const backup = join(dir, 'keyring.bak');
   copyFileSync(keyringPath(home), backup);
@@ -302,23 +400,32 @@ test('refusals before any write: empty new passphrase, older keyring, format 1',
   });
   assert.equal(older.code, 2, older.stderr);
   assert.equal(older.stderr, `foundry: ${KEYRING_OLDER} [KEYRING_OLDER]\n`);
+  assert.ok(backupBytesEqual(), 'older-keyring refusal leaves the restored keyring unchanged');
+  function backupBytesEqual() {
+    return readFileSync(backup).equals(readFileSync(keyringPath(home)));
+  }
 
   const other = scratch(t);
   const { home: home2 } = await initVault(other);
-  const ringText = readFileSync(keyringPath(home2), 'utf8');
+  const beforeVersion = readFileSync(keyringPath(home2));
+  const ringText = beforeVersion.toString('utf8');
   writeFileSync(keyringPath(home2), ringText.replace('foundry-keyring/2', 'foundry-keyring/1'));
+  const format1 = readFileSync(keyringPath(home2));
   const version = await runInline(dir, ['vault', 'rekey', '--all', '--vault', home2, '--passphrase-stdin'], {
     stdin: `${PASSPHRASE}\n${NEW_PASSPHRASE}\n`,
   });
   assert.equal(version.code, 2, version.stderr);
   assert.match(version.stderr, /\[VERSION\]/u);
+  assert.ok(format1.equals(readFileSync(keyringPath(home2))), 'format-1 refusal leaves the keyring unchanged');
 });
 
 test('--json shape; copies not counted; --debug never quotes the new recovery key', async t => {
   const { dir, home } = await importedVault(t);
-  const json = await runInline(dir, ['vault', 'rekey', '--all', '--vault', home, '--passphrase-stdin', '--json'], {
-    stdin: `${PASSPHRASE}\n${NEW_PASSPHRASE}\n`,
-  });
+  const json = await runInline(
+    dir,
+    ['vault', 'rekey', '--all', '--vault', home, '--passphrase-stdin', '--json', '--debug'],
+    { stdin: `${PASSPHRASE}\n${NEW_PASSPHRASE}\n` },
+  );
   assert.equal(json.code, 0, json.stderr);
   const body = JSON.parse(json.stdout);
   assert.equal(body.ok, true);
@@ -326,6 +433,7 @@ test('--json shape; copies not counted; --debug never quotes the new recovery ke
   decodeRecoveryKey(body.recoveryKey);
   assert.equal(body.copies.confirmed, 0);
   assert.equal(body.copies.total, 0);
+  assert.equal(json.stderr.includes(body.recoveryKey), false);
 
   const { dir: dir2, home: home2 } = await importedVault(t);
   const counted = await runInline(dir2, ['vault', 'rekey', '--all', '--vault', home2, '--passphrase-stdin'], {
@@ -336,4 +444,24 @@ test('--json shape; copies not counted; --debug never quotes the new recovery ke
   assert.match(counted.stdout, /second copies: not counted/u);
   const printed = printedRecovery(counted.stdout);
   assert.equal(counted.stderr.includes(printed), false);
+
+  const { dir: dir3, home: home3 } = await importedVault(t);
+  const unreadable = await runInline(
+    dir3,
+    ['vault', 'rekey', '--all', '--vault', home3, '--passphrase-stdin', '--json'],
+    { stdin: `${PASSPHRASE}\n${NEW_PASSPHRASE}\n`, hooks: { eraseRegisterFault: true } },
+  );
+  assert.equal(unreadable.code, 0, unreadable.stderr);
+  const unreadableBody = JSON.parse(unreadable.stdout);
+  assert.equal(unreadableBody.copies.confirmed, null);
+  assert.equal(unreadableBody.copies.total, null);
+
+  const { dir: dir4, home: home4, recoveryKey } = await importedVault(t);
+  const debugFail = await runInline(
+    dir4,
+    ['vault', 'rekey', '--all', '--vault', home4, '--recovery-key-stdin', '--passphrase-stdin', '--debug'],
+    { stdin: `${recoveryKey}\n${recoveryKey}\n` },
+  );
+  assert.equal(debugFail.code, 2, debugFail.stderr);
+  assert.equal(debugFail.stderr.includes(recoveryKey), false);
 });

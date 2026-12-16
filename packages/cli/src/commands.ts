@@ -91,6 +91,8 @@ export interface CommandRequest {
 export interface CommandIo {
   out(text: string): void;
   err(text: string): void;
+  /** Secret-free one-bit notice that `vault rekey --all` published the new keyring (supervisor flag, R37-2). */
+  rekeyPublished?: () => void;
 }
 
 /** Test hooks reachable only through the programmatic API (never argv or environment). */
@@ -163,6 +165,10 @@ export interface TestHooks {
    * rename (the old keyring stays); `after-publish` runs after the durable publish and before the index rebuild.
    */
   rekeyCheckpoint?: (point: 'before-publish' | 'after-publish') => void;
+  /**
+   * P-2c1b, transferable: stall at the start of the post-publish rebuild so the supervisor can kill the real worker.
+   */
+  rekeyStallRebuild?: boolean;
   /**
    * R26-2, inline only: the copy-register read/replay of `profile erase` / `collection erase` / `erase status` fails.
    * `true` throws a `VaultFormatError` (the existing fault); an Error object is thrown as-is (R27-2: a hook that
@@ -293,6 +299,18 @@ function requireNewPassphrase(ctx: Context): string {
   return value;
 }
 
+/** R37-1: refuse a new passphrase that is byte-equal to the current stdin credential (0 KDF, before any write). */
+function refuseReusedNewPassphrase(ctx: Context): void {
+  const current = ctx.request.credential === 'recovery'
+    ? asBuffer(ctx.request.secrets.recoveryKey)
+    : asBuffer(ctx.request.secrets.passphrase);
+  const next = asBuffer(ctx.request.secrets.newPassphrase);
+  if (current === undefined || next === undefined) return;
+  if (current.equals(next)) {
+    throw new CliError('PASSPHRASE_REUSED', 'the new passphrase must not be the current credential');
+  }
+}
+
 /**
  * Architecture 5.3 printed recovery key (the codec's `formatRecoveryKey` is not a public export). Oracle: public
  * `decodeRecoveryKey` round-trips the result.
@@ -317,9 +335,14 @@ function formatRecoveryKeyText(key: Buffer): string {
     return text;
   };
   const payload = base32(key);
-  const checksum = base32(createHash('sha256').update(Buffer.from(version + payload)).digest()).slice(0, 4);
-  const groups = (payload + checksum).match(/.{4}/gu)!;
-  return version + '-' + groups.join('-');
+  const digest = createHash('sha256').update(version + payload).digest();
+  try {
+    const checksum = base32(digest).slice(0, 4);
+    const groups = (payload + checksum).match(/.{4}/gu)!;
+    return version + '-' + groups.join('-');
+  } finally {
+    digest.fill(0);
+  }
 }
 
 /**
@@ -524,8 +547,39 @@ async function resetPassphraseCommand(ctx: Context): Promise<void> {
 
 const REKEY_RECOVERY_BLOCK = 'RECOVERY KEY. Write this down now and keep it somewhere safe. It is shown only this once:\n\n';
 
+/** Post-publish failure guidance (worker catch and supervisor timeout / SIGINT / abnormal exit). */
+export const REKEY_POST_PUBLISH_GUIDANCE = 'the keys are already rotated; unlock with the NEW passphrase; run `foundry index rebuild`; '
+  + 'run `vault rekey --all` again to get a new recovery key if it was not shown';
+
+function noteRekeyPublished(ctx: Context): void {
+  ctx.rekeyPublished = true;
+  ctx.io.rekeyPublished?.();
+}
+
+/** R37-4: step-6 unlock from the printed recovery key (0 KDF). True when the new keyring is already installed. */
+function recoveryUnlocksKeyring(
+  vault: typeof import('vault'), printed: string, keyringPath: string, id: string,
+): boolean {
+  let raw: Buffer;
+  try {
+    raw = vault.decodeRecoveryKey(printed);
+  } catch {
+    return false;
+  }
+  try {
+    const probe = vault.unlockVault(keyringPath, id, { recoveryKey: raw });
+    probe.dispose();
+    return true;
+  } catch {
+    return false;
+  } finally {
+    raw.fill(0);
+  }
+}
+
 async function rekeyCommand(ctx: Context): Promise<void> {
   const passphrase = requireNewPassphrase(ctx);
+  refuseReusedNewPassphrase(ctx);
   const id = await vaultId(ctx);
   const vault = await import('vault');
   const profiles = await import('foundry-profiles');
@@ -535,34 +589,43 @@ async function rekeyCommand(ctx: Context): Promise<void> {
   let printed!: string;
   try {
     await refuseOlderKeyring(ctx, session);
-    await recoverVaultWriter(ctx, session, id);
-    const recovery = randomBytes(32);
-    printed = formatRecoveryKeyText(recovery);
-    ctx.rekeyPrinted = printed;
+    const unlocked = vault.decodeKeyring(readKeyring(ctx), { session }, id);
+    let writer: ReturnType<typeof vault.VaultWriter.open> | undefined;
     try {
-      const profileState = profiles.loadVaultProfileState(ctx.paths.vault, { session });
-      const erased = profiles.erasedTargetsOf(profileState);
-      stall(ctx.hooks);
+      writer = vault.VaultWriter.open(ctx.paths.vault, unlocked);
+      const recovery = randomBytes(32);
       try {
-        vault.rekeyAll(ctx.paths.keyring, id, { session }, {
-          passphrase,
-          recoveryKey: recovery,
-          erased,
-          beforePublish: ctx.hooks.rekeyCheckpoint === undefined ? undefined : () => {
-            ctx.hooks.rekeyCheckpoint!('before-publish');
-          },
-        });
-      } catch (error) {
-        const code = (error as { code?: string }).code;
-        if (code === 'ERASED') {
-          throw new CliError('ERASED', 'an erasure is recorded but not finished; finish it before you rekey');
+        printed = formatRecoveryKeyText(recovery);
+        ctx.rekeyPrinted = printed;
+        const profileState = profiles.loadVaultProfileState(ctx.paths.vault, { session });
+        const erased = profiles.erasedTargetsOf(profileState);
+        stall(ctx.hooks);
+        try {
+          vault.rekeyAll(ctx.paths.keyring, id, { session }, {
+            passphrase,
+            recoveryKey: recovery,
+            erased,
+            beforePublish: ctx.hooks.rekeyCheckpoint === undefined ? undefined : () => {
+              ctx.hooks.rekeyCheckpoint!('before-publish');
+            },
+          });
+        } catch (error) {
+          const code = (error as { code?: string }).code;
+          if (code === 'ERASED') {
+            throw new CliError('ERASED', 'an erasure is recorded but not finished; finish it before you rekey');
+          }
+          if (recoveryUnlocksKeyring(vault, printed, ctx.paths.keyring, id)) noteRekeyPublished(ctx);
+          throw error;
         }
-        throw error;
+        noteRekeyPublished(ctx);
+        ctx.hooks.rekeyCheckpoint?.('after-publish');
+      } finally {
+        recovery.fill(0);
       }
-      ctx.rekeyPublished = true;
-      ctx.hooks.rekeyCheckpoint?.('after-publish');
     } finally {
-      recovery.fill(0);
+      writer?.release();
+      unlocked.masterKey.fill(0);
+      for (const key of unlocked.keys.values()) key.fill(0);
     }
   } finally {
     session.dispose();
@@ -576,6 +639,7 @@ async function rekeyCommand(ctx: Context): Promise<void> {
     raw.fill(0);
   }
   try {
+    if (ctx.hooks.rekeyStallRebuild) stall({ stallSync: true });
     const options = await indexOptions(ctx, next);
     rebuildIndex(options);
     const listed = erasureCopiesOf(secondCopy, ctx, next, id);
@@ -585,7 +649,9 @@ async function rekeyCommand(ctx: Context): Promise<void> {
         ok: true,
         recoveryKey: printed,
         indexRebuilt: true,
-        copies: copies === undefined ? null : { confirmed: copies.confirmed, total: copies.total },
+        copies: copies === undefined
+          ? { confirmed: null, total: null }
+          : { confirmed: copies.confirmed, total: copies.total },
       });
       return;
     }
@@ -610,7 +676,6 @@ function countRekeyCopies(
 
 function rekeyCopyLine(copies: { confirmed: number; total: number } | undefined): string {
   if (copies === undefined) return 'second copies: not counted\n';
-  if (copies.total === 0) return '';
   return `${copies.confirmed} of ${copies.total} second copies hold the new keys. The others keep the old keys `
     + 'until their next `foundry vault seal`.\n';
 }
@@ -2257,10 +2322,7 @@ function failureGuidance(ctx: Context): string[] {
     if (stage !== 'before') guidance.push('repeating the import is safe');
   }
   if (ctx.resetMayBeDone) guidance.push('the passphrase may already be changed; try the new passphrase before you repeat the reset');
-  if (ctx.rekeyPublished) {
-    guidance.push('the keys are already rotated; unlock with the NEW passphrase; run `foundry index rebuild`; '
-      + 'run `vault rekey --all` again to get a new recovery key if it was not shown');
-  }
+  if (ctx.rekeyPublished) guidance.push(REKEY_POST_PUBLISH_GUIDANCE);
   if (ctx.initLeftover !== undefined) {
     guidance.push(`the unfinished staging folder "${ctx.initLeftover}" stays in the Foundry folder; `
       + 'delete it before you run `foundry init` again');

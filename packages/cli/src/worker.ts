@@ -13,5 +13,6 @@ if (hooks.reportHeldLocks) port.postMessage({ type: 'err', text: `TEST ONLY held
 const code = await executeCommand(request, {
   out: text => port.postMessage({ type: 'out', text }),
   err: text => port.postMessage({ type: 'err', text }),
+  rekeyPublished: () => port.postMessage({ type: 'published' }),
 }, hooks);
 port.postMessage({ type: 'done', code });

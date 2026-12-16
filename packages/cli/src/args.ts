@@ -378,6 +378,7 @@ export function parseCommandLine(argv: readonly string[], env: Readonly<Record<s
   try {
     parsed = parseArgs({ args, options, strict: true, allowPositionals: true });
   } catch {
+    if (command === 'vault rekey') throw usage('only --all is available');
     throw usage(`unknown option or missing value; see \`foundry ${command} --help\``);
   }
   const { values, positionals } = parsed;
@@ -536,6 +537,7 @@ terminal prompt, or from stdin with --passphrase-stdin / --recovery-key-stdin.
     + '  Only --all is available. Rotates the master key, profile keys, collection keys and the index key,\n'
     + '  rebuilds the index, and prints a new recovery key once, like init.\n'
     + '  With both stdin flags, line 1 is the current recovery key and line 2 the new passphrase.\n'
+    + '  Choose a passphrase you have not used.\n'
     + '  With --passphrase-stdin only, line 1 is the current passphrase and line 2 the new passphrase.\n',
   'profile add': 'Usage: foundry profile add <me|partner|child|other> [--display-name <name>] [--json]\n'
     + '       [--passphrase-stdin | --recovery-key-stdin]\n',
