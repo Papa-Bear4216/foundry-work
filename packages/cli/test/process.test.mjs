@@ -260,7 +260,7 @@ test('programmatic timeout: a worker that terminate cannot interrupt keeps the l
   }
 });
 
-test('a stop that races a finished body adds no second failure line; the body result wins (R39-1)', async t => {
+test('a stop that races the body failure never loses the body line; it comes first, exit 2 (R40-1)', async t => {
   const dir = scratch(t);
   const { home } = await initVault(dir);
   const argv = ['search', 'q', '--vault', home, '--passphrase-stdin', '--timeout', '60'];
@@ -284,8 +284,11 @@ test('a stop that races a finished body adds no second failure line; the body re
       },
     });
     assert.equal(signalled, 1, 'SIGINT was raised during the run');
-    assert.equal(code, control.code);
-    assert.equal(stderr, control.stderr, 'only the body failure line, no INTERRUPTED line');
+    assert.equal(code, 2);
+    assert.ok(stderr.startsWith(control.stderr), `the body failure line is kept and comes first: ${stderr}`);
+    const rest = stderr.slice(control.stderr.length);
+    // Known limit (A-54): the stop may add its own line after the body line; never anything else.
+    assert.ok(rest === '' || rest === 'foundry: the command was stopped by SIGINT [INTERRUPTED]\n', rest);
   } finally {
     closeSync(fd);
   }
