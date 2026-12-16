@@ -218,6 +218,47 @@ test('programmatic timeout: the lock is held until the worker has stopped; a sec
   }
 });
 
+test('programmatic timeout: a worker that terminate cannot interrupt keeps the lock until it has ended (R38-1)', async t => {
+  const dir = scratch(t);
+  const { home } = await initVault(dir);
+  const lockPath = join(home, 'foundry.lock');
+  const probe = () => {
+    try {
+      acquireLock(lockPath, 'search', () => {}).release();
+      return 'acquired';
+    } catch (error) {
+      return error.code;
+    }
+  };
+  const fd = stdinFile(dir, PASSPHRASE);
+  const BLOCK_MS = 4000;
+  let resolved = false;
+  const probes = [];
+  let poll;
+  let stderr = '';
+  try {
+    const started = Date.now();
+    const first = runCli(['search', 'q', '--vault', home, '--passphrase-stdin', '--timeout', '2'], {
+      stdinFd: fd, env: cleanEnv(), testHooks: { stallBlockingMs: BLOCK_MS }, stdout: () => {},
+      stderr: text => { stderr += text; },
+    }).then(code => { resolved = true; clearInterval(poll); return code; });
+    // From just after the deadline until runCli returns, the lock must stay held: the worker is still blocked.
+    await new Promise(resolveWait => setTimeout(resolveWait, 2200));
+    poll = setInterval(() => { if (!resolved) probes.push(probe()); }, 20);
+    assert.equal(await first, 2);
+    const elapsed = Date.now() - started;
+    assert.ok(elapsed >= BLOCK_MS, `runCli returned after ${elapsed} ms, before the ${BLOCK_MS} ms block had ended`);
+    assert.ok(probes.length > 0, 'the lock was probed after the deadline');
+    assert.deepEqual([...new Set(probes)], ['BUSY'], 'the lock was held until the worker had ended');
+    assert.equal(stderr, 'foundry: the command passed its time limit of 2 second(s) [TIMEOUT]\n', 'one failure line');
+    assert.equal(existsSync(lockPath), false, 'then the lock is released');
+    assert.equal(probe(), 'acquired');
+  } finally {
+    clearInterval(poll);
+    closeSync(fd);
+  }
+});
+
 test('the command ends when its body is done, even if the worker thread still holds a handle (no TIMEOUT)', async t => {
   const dir = scratch(t);
   const { home } = await initVault(dir);

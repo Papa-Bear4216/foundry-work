@@ -278,8 +278,14 @@ function postPublishGuidance(handle: WorkerHandle): readonly string[] {
   return flagged || handle.rekeyPublished === true ? [REKEY_POST_PUBLISH_GUIDANCE] : [];
 }
 
-function stopWorker(handle: WorkerHandle): Promise<unknown> {
+/**
+ * Stop the worker before the published flag is read. R38-1: only the bin (`bounded`) gives up after 1000 ms, because
+ * it then ends the process and leaves the lock stale. The programmatic path waits for the worker to end (a worker in
+ * a synchronous system call can outlast any bound), so `foundry.lock` is never released while the worker still runs.
+ */
+function stopWorker(handle: WorkerHandle, bounded: boolean): Promise<unknown> {
   handle.stopping = true;
+  if (!bounded) return handle.worker?.terminate().catch(() => undefined) ?? Promise.resolve();
   return new Promise(resolveStop => {
     let done = false;
     const finish = () => {
@@ -318,7 +324,8 @@ function runInWorker(
       if (m.type === 'published') handle.rekeyPublished = true;
       else if (m.type === 'stalled' && hooks.rekeyStallRebuild) handle.onSignal?.('SIGINT');
       else if (m.type === 'out') io.out(m.text ?? '');
-      else if (m.type === 'err') io.err(m.text ?? '');
+      // R38-2: while the supervisor stops the worker, it prints the only failure line (TIMEOUT / INTERRUPTED).
+      else if (m.type === 'err') { if (handle.stopping !== true) io.err(m.text ?? ''); }
       else {
         // The body is finished: end the thread now, even if some handle would keep it alive.
         code = m.code;
@@ -541,7 +548,9 @@ export async function runCli(argv: readonly string[], options: RunOptions = {}):
     } catch {
       // Never reached by the prompts of this module.
     }
-    await stopWorker(handle);
+    // Programmatic: cancel a pending stdin read before the unbounded wait for the worker (the pre-R37 order).
+    if (!options.exitOnTimeout) pendingRead?.cancel();
+    await stopWorker(handle, options.exitOnTimeout === true);
     io.err(errorLine({ code: result.code, message: result.message, exit: 2 }, postPublishGuidance(handle)));
     handle.rekeyGuidancePrinted = true;
     // The bin: end the process now and leave the lock. If terminate timed out, the worker may still be writing until
@@ -551,8 +560,7 @@ export async function runCli(argv: readonly string[], options: RunOptions = {}):
       if (scratch !== undefined) await removeScratch();
       process.exit(2);
     }
-    // Programmatic: the worker is already stopped; cancel a pending stdin read, then the lock is released in `finally`.
-    pendingRead?.cancel();
+    // Programmatic: the worker has ended and the stdin read is cancelled; the lock is released in `finally`.
     // One timer turn so a TIMEOUT-line stderr listener can still see the lock before `finally` releases it.
     await new Promise<void>(done => { setTimeout(() => done(), 1); });
     return 2;

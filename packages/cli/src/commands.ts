@@ -7,6 +7,7 @@
  * passphrase and 0 with a recovery key. Packages are loaded on demand, so `vault verify` never loads the SQLite addon.
  */
 import { Buffer } from 'node:buffer';
+import { spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join, resolve as resolvePath } from 'node:path';
@@ -103,6 +104,11 @@ export interface CommandIo {
 export interface TestHooks {
   /** Enter a deliberately stuck synchronous section right before the command's main library call. */
   stallSync?: boolean;
+  /**
+   * R38-1, transferable: at the same point, block in a synchronous child-process wait for this many milliseconds.
+   * Unlike `stallSync`, `worker.terminate()` cannot interrupt it (a stand-in for a slow synchronous system call).
+   */
+  stallBlockingMs?: number;
   /** Leave a timer running in the body's thread (proves the command does not wait for it). */
   leakHandle?: boolean;
   /** Throw a plain Error whose message quotes every secret (proves crash text never carries a secret). */
@@ -208,6 +214,10 @@ function text(bytes: Uint8Array | undefined, what: string): string {
 }
 
 function stall(hooks: TestHooks): void {
+  if (hooks.stallBlockingMs !== undefined) {
+    const ms = Math.max(0, Math.trunc(hooks.stallBlockingMs));
+    spawnSync(process.execPath, ['-e', `setTimeout(() => {}, ${ms})`], { stdio: 'ignore', windowsHide: true });
+  }
   if (hooks.stallSync) for (;;) { /* deliberately stuck synchronous section (test hook) */ }
 }
 
