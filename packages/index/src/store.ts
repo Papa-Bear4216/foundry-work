@@ -468,6 +468,7 @@ function rebuildLocked(ctx: Context, input: Capture, hiddenChanged = false): Pro
   // R32-1: no "vault older than the index" error here: a rebuild starts a new generation from this vault (a staged one
   // resumes only with the same stamp), so a restored shorter history is simply rebuilt.
   let id = state.staged;
+  let discarded: string | null = null;
   const stagedKey = input.ring.keyring.keys.find(key => key.key_id === id);
   if (id && (state.staged_snapshot !== input.stamp || state.staged_version !== version ||
       (stagedKey ? stagedKey.state !== 'active' : existsSync(indexPath(ctx, id))))) {
@@ -482,10 +483,19 @@ function rebuildLocked(ctx: Context, input: Capture, hiddenChanged = false): Pro
     ctx.catalog.prepare('DELETE FROM generation_checkpoint WHERE generation=?').run(id);
     ctx.catalog.exec('UPDATE catalog SET staged=NULL, staged_snapshot=NULL, staged_version=NULL WHERE singleton=1');
     ctx.options.staleCheckpoint?.('pointer-cleared');
+    discarded = id;
     id = null;
   }
   if (!id) {
-    id = randomBytes(16).toString('hex');
+    // P-2c1b: after rekeyAll the catalog still names the old generation whose index key is destroyed, and
+    // the keyring holds exactly one new active index key. Reuse that id so stageIndexKey unwraps it instead
+    // of appending a second active key (generationCovers would stay false). `input.ring` is the capture from
+    // before this call retired a stale staged key, so that id must not be reused (staging a destroyed id is KEY).
+    const indexKeys = input.ring.keyring.keys.filter(key => key.kind === 'index');
+    const catalogLive = indexKeys.some(key => key.key_id === state.active && key.state === 'active');
+    const spare = indexKeys.filter(key => key.state === 'active'
+      && key.key_id !== state.retiring && key.key_id !== discarded);
+    id = !catalogLive && spare.length === 1 ? spare[0]!.key_id : randomBytes(16).toString('hex');
     ctx.catalog.prepare('UPDATE catalog SET staged=?, staged_snapshot=?, staged_version=? WHERE singleton=1')
       .run(id, input.stamp, version);
   }
