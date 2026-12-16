@@ -107,6 +107,12 @@ export interface ImportArchiveOptions {
    * caller must check consent for a non-`me` profile first (A-43 caller duty).
    */
   profile?: string;
+  /**
+   * R-C6: every collection-key ID of this collection's lineage (current first, then historical). For each item the
+   * pipeline computes the blob ID and item key under each ID and skips the item when any of those keys already exists.
+   * New items are still written under the current key only. Absent: the current key only (today's behaviour).
+   */
+  lineageKeyIds?: (collection: string) => readonly string[];
   /** Override logical collection assignment per item (defaults to A-36 `<source>/<year>` or `<source>/undated`). */
   resolveCollection?: (info: ResolveCollectionInput) => string;
   /**
@@ -554,8 +560,23 @@ async function runImportArchive(options: ImportArchiveOptions): Promise<ImportRe
         const blobId = computeBlobId(idKey, plaintext);
         const itemKey = computeItemKey(profile, collection, importer.id, rawItem.path, blobId);
 
+        // R-C6: skip when the item key exists under ANY lineage key (current first). Write still uses `itemKey`
+        // (the current collection key) only.
+        const lineage = options.lineageKeyIds?.(collection);
+        const alreadyStored = existingItemKeys.has(itemKey) || pendingKeys.has(itemKey)
+          || (lineage !== undefined && lineage.some(id => {
+            if (id === keyId) return false;
+            const historical = options.unlocked.keys.get(id);
+            if (!historical) return false;
+            const historicalIdKey = getIdKey(id);
+            const historicalItemKey = computeItemKey(
+              profile, collection, importer.id, rawItem.path, computeBlobId(historicalIdKey, plaintext),
+            );
+            return existingItemKeys.has(historicalItemKey) || pendingKeys.has(historicalItemKey);
+          }));
+
         // Deduplicate against BOTH persisted vault state AND in-flight batch keys.
-        if (existingItemKeys.has(itemKey) || pendingKeys.has(itemKey)) {
+        if (alreadyStored) {
           plaintext.fill(0);
           counts.itemsSkipped++;
           totalItemsSkipped++;
