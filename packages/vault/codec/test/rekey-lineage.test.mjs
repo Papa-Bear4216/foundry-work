@@ -639,6 +639,29 @@ test('A-55 erase after two rotations destroys generations 0..2; historical linea
     { code: 'ERASED' });
 });
 
+test('A-55 fix r2 (R2-2): a direct erase after two collection rotations destroys generations 0..2', t => {
+  const ring = buildRing(t);
+  const credential = { recoveryKey: ring.recovery };
+  const made = ensureCollectionKeys(ring.path, ring.vaultId, credential, 'me', ['me/a', 'me/b']);
+  const g0 = made.keyIds.get('me/b');
+  const g1 = rotate(ring.path, ring.vaultId, credential, 'me/b');
+  const g2 = rotate(ring.path, ring.vaultId, credential, 'me/b');
+  const target = { profile: 'me', collection: 'me/b' };
+  const before = decode(ring.path, ring.vaultId, ring.recovery);
+  assert.equal(erasureEventKeyId(before, target), g2, 'the event names the current generation');
+  const erased = destroyErasureKeys(ring.path, ring.vaultId, credential, target, g2);
+  assert.deepEqual(erased.keyIds, [g0, g1, g2].sort(), 'every generation is listed');
+  assert.equal(erased.destroyed, 1, 'only g2 was still active');
+  assert.equal(erased.version, before.keyring.version + 1, 'one publish');
+  const after = decode(ring.path, ring.vaultId, ring.recovery);
+  for (const id of [g0, g1, g2]) {
+    assert.equal(entryOf(after, id).state, 'destroyed');
+    assert.equal(after.keys.has(id), false, 'no key of any generation is left in the unlocked key map');
+  }
+  assert.equal(after.keys.has(made.keyIds.get('me/a')), true, 'me/a untouched');
+  assert.throws(() => collectionKeyId(after, 'me', 'me/b'), { code: 'ERASED' });
+});
+
 test('A-55 erase while a collection rekey is in progress destroys both generations', t => {
   const ring = buildRing(t);
   const credential = { recoveryKey: ring.recovery };

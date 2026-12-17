@@ -123,9 +123,11 @@ export function probeCollectionGenerations(
 }
 
 /**
- * A-53: the A-41 IDs of (profile key ID, collection name) pairs under one master key, in input order. `rekeyAll` uses
- * it to find each collection's current entry under the old MK and its new ID under the new MK. The name is the entry's
- * collection label (the rule marker's label is its reserved marker name). Zeroes NK; does not touch `masterKey`.
+ * A-53: the A-41 IDs (A-55: generation 0) of (profile key ID, collection name) pairs under one master key, in input
+ * order. `rekeyAll` uses it for each current collection's new ID under the NEW MK, where every collection restarts at
+ * generation 0; the current entry under the OLD MK is found by probing its generations (`probeCollectionGenerations`),
+ * and a collection rekey in progress refuses the master rekey. The name is the entry's collection label (the rule
+ * marker's label is its reserved marker name). Zeroes NK; does not touch `masterKey`.
  */
 export function deriveCollectionKeyIds(
   masterKey: Buffer, vaultId: string, pairs: readonly (readonly [profileKeyId: string, name: string])[],

@@ -367,10 +367,13 @@ keyring MAC. The rewrite can use the current passphrase to unlock MK and needs n
   with their name labels, wrapped under the new hierarchy so it can read existing
   records by their original IDs. The library derives which collection keys are current:
   for each (profile, collection name label) pair, the current entry is the active entry
-  whose ID is the collection key ID rule's ID for that name under the old MK; all other
-  active entries with that pair are historical. Each current collection, the rule marker
-  included, gets a new key under the ID the rule gives for its name under the new MK, so
-  collection bindings keep working after the rekey. The index must be rebuilt under the
+  whose ID is the ID of the name's current generation under the old MK, found by probing
+  the generations under the old MK (A-55); all other active entries with that pair are
+  historical. Each current collection, the rule marker included, gets a new key under the
+  generation 0 ID the rule gives for its name under the new MK, so collection bindings
+  keep working after the rekey and every collection restarts at generation 0. A rekey is
+  refused (`KEY`) while a collection rekey is in progress (an active generation below the
+  current one): that state would be lost, because probing restarts at generation 0. The index must be rebuilt under the
   new index key. Sealed segments stay byte-identical. It preserves the vault signing key
   and printed anchor, and so the tombstone key (5.7). See A-53 in DECISIONS.md. If
   the signing key may be compromised, create a new vault and import the old vault's
