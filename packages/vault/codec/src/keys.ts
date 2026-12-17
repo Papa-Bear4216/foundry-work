@@ -2,7 +2,7 @@ import { Buffer } from 'node:buffer';
 import { randomBytes } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { check } from './bytes.ts';
-import { deriveCollectionKeyIds } from './collection-keys.ts';
+import { deriveCollectionKeyIds, probeCollectionGenerations } from './collection-keys.ts';
 import type { ErasedTargets } from './collection-keys.ts';
 import {
   changeKeyringPassphrase, createUnlockSession, decodeKeyring, encodeKeyring, nextKeyringVersion, readKeyring,
@@ -142,6 +142,11 @@ function newRecoveryKey(value: unknown): Buffer {
  * R36-3: an active profile, an active collection or its parent profile named in the required `erased` targets means an
  * erasure is recorded but not finished: ERASED before any write. R36-4: a new recovery key that unwraps the current
  * `master.by_recovery` is the current one: KEY before any write.
+ * A-55: "the A-41 ID under the OLD master key" is the CURRENT generation's ID of the name (probed under the old NK);
+ * its new entry is generation 0 under the NEW master key, so every collection restarts at generation 0. A current
+ * generation that is destroyed means the name is erased: nothing new. A collection rekey in progress (an active
+ * generation below an active current one) refuses with KEY before any write: finish it first, because after this
+ * rekey the old generation would be an active historical key that no collection rekey can find again.
  * The result holds the new collection IDs (old current ID -> new current ID) and the new index key ID.
  */
 export function rekeyAll(path: string, vaultId: string, credential: Credential, options: RekeyOptions) {
@@ -195,18 +200,24 @@ export function rekeyAll(path: string, vaultId: string, credential: Credential, 
           check(parentLabel === undefined || !erased.profiles?.has(parentLabel), 'ERASED');
         }
 
-        // Derived partition: an active collection is current when its ID is the A-41 ID of its label under the old MK.
+        // Derived partition: an active collection is current when its ID is the CURRENT generation's A-41 ID of its
+        // label under the old MK (A-55).
         const activeCollections = ring.keys.filter(entry => entry.kind === 'collection' && entry.state === 'active');
         const pairs = activeCollections.map(entry => {
           const label = unlocked.collectionLabels.get(entry.key_id);
           check(label !== undefined, 'KEY');
           return [entry.parent, label] as const;
         });
-        const oldIds = deriveCollectionKeyIds(unlocked.masterKey, vaultId, pairs);
+        const oldGenerations = probeCollectionGenerations(unlocked.masterKey, vaultId, ring.keys,
+          unlocked.collectionLabels, pairs);
         const newIds = deriveCollectionKeyIds(masterKey, vaultId, pairs);
+        const activeIds = new Set(activeCollections.map(entry => entry.key_id));
         const nextIdFor = new Map<string, string>();
         activeCollections.forEach((entry, index) => {
-          if (entry.key_id !== oldIds[index]) return;
+          const present = oldGenerations[index]!;
+          if (entry.key_id !== present.at(-1)) return;
+          // A-55: a collection rekey in progress must finish first.
+          check(!present.slice(0, -1).some(id => activeIds.has(id)), 'KEY');
           const nextId = newIds[index]!;
           check(!ids.has(nextId), 'KEY');
           ids.add(nextId);
