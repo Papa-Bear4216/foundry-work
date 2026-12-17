@@ -669,22 +669,68 @@ test('A-55 refusals: unknown, reserved, marker, system and erased targets fail b
   assert.throws(() => collectionGenerations(unlock(ring), 'me', 'me/gone'), { code: 'ERASED' });
 });
 
-test('A-55 fail closed: an active entry with another label at a generation >= 1 ID is never resolved (KEY)', t => {
+test('A-55 fix r1: a profile label or collection name with LF is refused KEY before any file read, in every entry point',
+  t => {
+    const ring = rotationRing(t);
+    ensureCollectionKeys(ring.path, ring.vaultId, ring.credential, 'me', ['me/x']);
+    const unlocked = unlock(ring);
+    const missing = join(ring.path, '..', 'MISSING-KEYRING.json');
+    // `me/x\n1` would have the generation 1 input of `me/x`; `me\n` is a label with LF.
+    for (const [profileLabel, name] of [['me', 'me/x\n1'], ['me', 'me/\n'], ['me\n', 'me\n/x'], ['me\nx', 'me/x']]) {
+      const label = JSON.stringify([profileLabel, name]);
+      for (const path of [ring.path, missing]) {
+        // The missing keyring path proves the refusal comes before any file read (a read would fail ENOENT).
+        assertFailsUnchanged(ring.path, () => ensureCollectionKeys(path, ring.vaultId, ring.credential, profileLabel,
+          [name]), 'KEY', `ensure ${label}`);
+        assertFailsUnchanged(ring.path, () => beginCollectionRekey(path, ring.vaultId, ring.credential, profileLabel,
+          name), 'KEY', `begin ${label}`);
+        assertFailsUnchanged(ring.path, () => finishCollectionRekey(path, ring.vaultId, ring.credential, profileLabel,
+          name), 'KEY', `finish ${label}`);
+        assertFailsUnchanged(ring.path, () => destroyErasureKeys(path, ring.vaultId, ring.credential,
+          { profile: profileLabel, collection: name }), 'KEY', `destroyErasureKeys ${label}`);
+      }
+      assert.throws(() => collectionKeyId(unlocked, profileLabel, name), { code: 'KEY' }, label);
+      assert.throws(() => collectionGenerations(unlocked, profileLabel, name), { code: 'KEY' }, label);
+      assert.throws(() => erasureKeyIds(unlocked, { profile: profileLabel, collection: name }), { code: 'KEY' }, label);
+    }
+    assertFailsUnchanged(ring.path, () => destroyErasureKeys(ring.path, ring.vaultId, ring.credential, { profile: 'a\nb' }),
+      'KEY', 'a profile erasure target with LF');
+    assert.equal(collectionKeyId(unlocked, 'me', 'me/x'), expectedId(unlocked.masterKey, ring.vaultId, ring.P, 'me/x'),
+      'the name without LF still resolves');
+  });
+
+test('A-55 fix r1 (R1-4a): an existing collection whose name is not an erasable target is refused KEY, nothing written',
+  t => {
+    const ring = rotationRing(t);
+    // TEST ONLY: a name without the `me/` prefix, created through the codec, which does not require the prefix.
+    const made = ensureCollectionKeys(ring.path, ring.vaultId, ring.credential, 'me', ['TEST ONLY/no-prefix']);
+    assert.equal(made.created, 1);
+    assertFailsUnchanged(ring.path, () => beginCollectionRekey(ring.path, ring.vaultId, ring.credential, 'me',
+      'TEST ONLY/no-prefix'), 'KEY', 'begin');
+    assertFailsUnchanged(ring.path, () => finishCollectionRekey(ring.path, ring.vaultId, ring.credential, 'me',
+      'TEST ONLY/no-prefix'), 'KEY', 'finish');
+    assert.equal(collectionKeyId(unlock(ring), 'me', 'TEST ONLY/no-prefix'), made.keyIds.get('TEST ONLY/no-prefix'));
+  });
+
+test('A-55 fix r1 (R1-4b): an ACTIVE non-adjacent lower generation is in the source set and finish destroys it', t => {
   const masterKey = crypto.randomBytes(32);
   const vaultId = newId();
   const P = newId();
-  const g0 = expectedId(masterKey, vaultId, P, 'me/x');
-  // TEST ONLY: the codec accepts "\n" in a name, so `me/x\n1` derives the ID of generation 1 of `me/x`.
-  const g1 = expectedGenerationId(masterKey, vaultId, P, 'me/x', 1);
-  assert.equal(g1, expectedId(masterKey, vaultId, P, 'me/x\n1'), 'the two inputs are the same bytes');
+  const name = 'me/gap';
+  const [g0, g1, g2] = [0, 1, 2].map(g => expectedGenerationId(masterKey, vaultId, P, name, g));
+  // TEST ONLY: g0 active, g1 destroyed, g2 active and current.
   const ring = buildRing(t, [signing(), profile(P, 'me'), collection(expectedId(masterKey, vaultId, P, MARKER), P, MARKER),
-    collection(g0, P, 'me/x'), collection(g1, P, 'me/x\n1')], { vaultId, masterKey });
+    collection(g0, P, name), destroyed(g1, 'collection', P), collection(g2, P, name)], { vaultId, masterKey });
   const unlocked = unlock(ring);
-  assert.throws(() => collectionKeyId(unlocked, 'me', 'me/x'), { code: 'KEY' });
-  assert.throws(() => collectionGenerations(unlocked, 'me', 'me/x'), { code: 'KEY' });
-  assertFailsUnchanged(ring.path, () => ensureCollectionKeys(ring.path, ring.vaultId, ring.credential, 'me', ['me/x']),
-    'KEY', 'ensure');
-  assertFailsUnchanged(ring.path, () => beginCollectionRekey(ring.path, ring.vaultId, ring.credential, 'me', 'me/x'),
-    'KEY', 'begin');
-  assert.equal(collectionKeyId(unlocked, 'me', 'me/x\n1'), g1, 'the other name still resolves at its generation 0');
+  assert.deepEqual(collectionGenerations(unlocked, 'me', name), { current: 2, currentKeyId: g2, activeBelow: [g0] });
+  assert.equal(collectionKeyId(unlocked, 'me', name), g2);
+  const bytes = readFileSync(ring.path);
+  const begun = beginCollectionRekey(ring.path, ring.vaultId, ring.credential, 'me', name);
+  assert.deepEqual(begun, { oldKeyIds: [g0], newKeyId: g2, resumed: true }, 'in progress: resume with g0 in the set');
+  assert.deepEqual(readFileSync(ring.path), bytes, 'resume writes nothing');
+  const finished = finishCollectionRekey(ring.path, ring.vaultId, ring.credential, 'me', name);
+  assert.deepEqual([finished.keyIds, finished.destroyed], [[g0], 1]);
+  const after = unlock(ring);
+  assert.deepEqual([g0, g1, g2].map(id => entryOf(after, id).state), ['destroyed', 'destroyed', 'active']);
+  assert.deepEqual(collectionGenerations(after, 'me', name), { current: 2, currentKeyId: g2, activeBelow: [] });
 });

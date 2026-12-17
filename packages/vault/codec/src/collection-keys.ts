@@ -36,8 +36,15 @@ export interface EnsureCollectionKeysResult {
   created: number;
 }
 
+/**
+ * Every profile label and collection name the codec takes goes through here. A-55 (fix r1): LF (U+000A) is refused, so
+ * a name in the A-41/A-55 ID input never contains LF: the generation 0 input then holds exactly one LF and every
+ * generation >= 1 input exactly two, and no two (name, generation) pairs share an input. Callers refuse control
+ * characters already (profiles `validateCollectionName`).
+ */
 function validText(value: unknown): asserts value is string {
   check(typeof value === 'string' && value.isWellFormed(), 'KEY');
+  check(!value.includes('\n'), 'KEY');
   const size = value.length > MAX_TEXT_BYTES ? MAX_TEXT_BYTES + 1 : Buffer.from(value, 'utf8').length;
   check(size >= 1 && size <= MAX_TEXT_BYTES, 'KEY');
 }
@@ -76,14 +83,12 @@ interface Generations {
 
 /**
  * A-55: probe the generations of `name` under `profileKeyId` with the NK given. A present entry at g >= 1 must be a
- * collection entry of that profile and, when active, carry the authenticated label `name` (KEY otherwise): a name that
- * contains "\n" + digits could otherwise produce the same input as another name's generation (fail closed, R36-1: an
- * active entry is never resolved by its derived ID alone). Generation 0 keeps its A-41 checks in the callers. Reserved
- * names (the rule marker) are probed at generation 0 only.
+ * collection entry of that profile (KEY otherwise), as the callers check for generation 0. Names never contain LF
+ * (`validText`), so a generation's input cannot equal another name's. Reserved names (the rule marker) are probed at
+ * generation 0 only.
  */
 function probeGenerations(
-  nk: Buffer, byId: ReadonlyMap<string, Entries[number]>, collectionLabels: ReadonlyMap<string, string>,
-  profileKeyId: string, name: string,
+  nk: Buffer, byId: ReadonlyMap<string, Entries[number]>, profileKeyId: string, name: string,
 ): Generations {
   const present: string[] = [];
   for (let generation = 0; generation <= byId.size; generation++) {
@@ -92,7 +97,6 @@ function probeGenerations(
     if (entry === undefined) return { present, next: id };
     if (generation > 0) {
       check(entry.kind === 'collection' && entry.parent === profileKeyId, 'KEY');
-      check(entry.state !== 'active' || collectionLabels.get(id) === name, 'KEY');
     }
     present.push(id);
     if (name.startsWith(RESERVED_PREFIX)) return { present, next: '' };
@@ -106,13 +110,13 @@ function probeGenerations(
  * (current last; empty when generation 0 is absent), probed against `entries`. Zeroes NK; does not touch `masterKey`.
  */
 export function probeCollectionGenerations(
-  masterKey: Buffer, vaultId: string, entries: Entries, collectionLabels: ReadonlyMap<string, string>,
+  masterKey: Buffer, vaultId: string, entries: Entries,
   pairs: readonly (readonly [profileKeyId: string, name: string])[],
 ): string[][] {
   const byId = new Map(entries.map(entry => [entry.key_id, entry]));
   const nk = vaultKey(masterKey, vaultId, ID_LABEL);
   try {
-    return pairs.map(([profileKeyId, name]) => probeGenerations(nk, byId, collectionLabels, profileKeyId, name).present);
+    return pairs.map(([profileKeyId, name]) => probeGenerations(nk, byId, profileKeyId, name).present);
   } finally {
     nk.fill(0);
   }
@@ -189,7 +193,7 @@ interface Resolved {
  * A-55: a destroyed generation below an active current one is a rotated collection, not an erased one. Zeroes NK.
  */
 function resolveNames(
-  entries: Entries, collectionLabels: ReadonlyMap<string, string>, masterKey: Buffer, vaultId: string,
+  entries: Entries, masterKey: Buffer, vaultId: string,
   profileKeyId: string, names: readonly string[],
 ): Resolved {
   const byId = new Map(entries.map(entry => [entry.key_id, entry]));
@@ -200,7 +204,7 @@ function resolveNames(
   try {
     markerId = deriveId(nk, profileKeyId, RULE_MARKER);
     for (const name of names) {
-      const probed = probeGenerations(nk, byId, collectionLabels, profileKeyId, name);
+      const probed = probeGenerations(nk, byId, profileKeyId, name);
       generations.set(name, probed);
       ids.set(name, probed.present.at(-1) ?? probed.next);
     }
@@ -266,7 +270,7 @@ export function ensureCollectionKeys(
       do profileKeyId = randomBytes(16).toString('hex'); while (ids.has(profileKeyId));
       additions.push({ key_id: profileKeyId, kind: 'profile', parent: 'master', key: fresh(), label: profileLabel });
     }
-    const { ids, markerId, hasCollections, absent } = resolveNames(entries, unlocked.collectionLabels, unlocked.masterKey,
+    const { ids, markerId, hasCollections, absent } = resolveNames(entries, unlocked.masterKey,
       vaultId, profileKeyId, requested);
     if (absent.length === 0) {
       syncDirectory(dirname(keyringPath));
@@ -305,7 +309,7 @@ export function collectionKeyId(
   const { keyring, labels, masterKey } = unlocked;
   const profileKeyId = findProfile(keyring.keys, labels, profileLabel, erased);
   if (profileKeyId === undefined) return undefined;
-  const { ids, absent } = resolveNames(keyring.keys, unlocked.collectionLabels, masterKey, keyring.vault_id, profileKeyId,
+  const { ids, absent } = resolveNames(keyring.keys, masterKey, keyring.vault_id, profileKeyId,
     [name]);
   return absent.length === 0 ? ids.get(name) : undefined;
 }
@@ -333,7 +337,7 @@ export function collectionGenerations(
   const { keyring, labels, masterKey } = unlocked;
   const profileKeyId = findProfile(keyring.keys, labels, profileLabel, erased);
   if (profileKeyId === undefined) return undefined;
-  const { generations } = resolveNames(keyring.keys, unlocked.collectionLabels, masterKey, keyring.vault_id,
+  const { generations } = resolveNames(keyring.keys, masterKey, keyring.vault_id,
     profileKeyId, [name]);
   return summarize(keyring.keys, generations.get(name)!.present);
 }
@@ -471,7 +475,7 @@ function generationIds(unlocked: UnlockedKeyring, profileKeyId: string, name: st
   const byId = new Map(keyring.keys.map(entry => [entry.key_id, entry]));
   const nk = vaultKey(masterKey, keyring.vault_id, ID_LABEL);
   try {
-    return probeGenerations(nk, byId, unlocked.collectionLabels, profileKeyId, name);
+    return probeGenerations(nk, byId, profileKeyId, name);
   } finally {
     nk.fill(0);
   }
@@ -615,7 +619,7 @@ function withGenerations<T>(
   try {
     const profileKeyId = findProfile(ring.keys, unlocked.labels, profileLabel, erased);
     check(profileKeyId !== undefined, 'KEY');
-    const { generations: probed } = resolveNames(ring.keys, unlocked.collectionLabels, unlocked.masterKey, vaultId,
+    const { generations: probed } = resolveNames(ring.keys, unlocked.masterKey, vaultId,
       profileKeyId, [name]);
     const { present, next } = probed.get(name)!;
     const generations = summarize(ring.keys, present);

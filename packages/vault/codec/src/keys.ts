@@ -145,8 +145,9 @@ function newRecoveryKey(value: unknown): Buffer {
  * A-55: "the A-41 ID under the OLD master key" is the CURRENT generation's ID of the name (probed under the old NK);
  * its new entry is generation 0 under the NEW master key, so every collection restarts at generation 0. A current
  * generation that is destroyed means the name is erased: nothing new. A collection rekey in progress (an active
- * generation below an active current one) refuses with KEY before any write: finish it first, because after this
- * rekey the old generation would be an active historical key that no collection rekey can find again.
+ * generation below an active current one) refuses with KEY before any write: finish it first, because the in-progress
+ * state would be lost. Probing restarts at generation 0 under the new master key, so after this rekey no generation
+ * lies below the new current one and a later begin would start a new collection rekey instead of resuming this one.
  * The result holds the new collection IDs (old current ID -> new current ID) and the new index key ID.
  */
 export function rekeyAll(path: string, vaultId: string, credential: Credential, options: RekeyOptions) {
@@ -208,8 +209,7 @@ export function rekeyAll(path: string, vaultId: string, credential: Credential, 
           check(label !== undefined, 'KEY');
           return [entry.parent, label] as const;
         });
-        const oldGenerations = probeCollectionGenerations(unlocked.masterKey, vaultId, ring.keys,
-          unlocked.collectionLabels, pairs);
+        const oldGenerations = probeCollectionGenerations(unlocked.masterKey, vaultId, ring.keys, pairs);
         const newIds = deriveCollectionKeyIds(masterKey, vaultId, pairs);
         const activeIds = new Set(activeCollections.map(entry => entry.key_id));
         const nextIdFor = new Map<string, string>();
