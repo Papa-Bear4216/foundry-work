@@ -459,7 +459,11 @@ must be kept in step across copies.
   byte 0x0A and the exact UTF-8 bytes of `N`, with no case folding, normalization or
   trimming. `NK` is HKDF-SHA256 with MK as input key material, the 16 raw vault ID
   bytes as salt and ASCII info `foundry/collection-key-id/v1`. The collection key itself
-  stays random. Names that start with `foundry:` are reserved. The rule finds
+  stays random.
+  That ID is generation 0 of the name. A collection rekey (A-55) adds generation `g`
+  (1, 2, ...) by appending one byte 0x0A and the ASCII decimal digits of `g`; the current
+  generation is found by probing the derived IDs under the current MK, so nothing new is
+  stored. Names that start with `foundry:` are reserved. The rule finds
   collections under the current MK. A `rekeyAll` gives every current collection, and the
   marker, its rule ID under the new MK in the same publish (A-53), so bindings made before
   the rekey are still found after it. A
