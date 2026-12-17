@@ -602,41 +602,53 @@ const expectedGenerationId = (masterKey, vaultId, profileKeyId, name, generation
 function rotate(path, vaultId, credential, name) {
   const begun = beginCollectionRekey(path, vaultId, credential, 'me', name);
   assert.equal(begun.resumed, false);
-  assert.equal(finishCollectionRekey(path, vaultId, credential, 'me', name).destroyed, 1);
+  assert.equal(finishCollectionRekey(path, vaultId, credential, 'me', name).destroyed, begun.oldKeyIds.length);
   return begun.newKeyId;
 }
 
-test('A-55 erase after two rotations destroys generations 0..2 and the historical lineage of an earlier rekey', t => {
+test('A-55 erase after two rotations destroys generations 0..2; historical lineage of a later rekey as today', t => {
   const ring = buildRing(t);
-  const first = ensureCollectionKeys(ring.path, ring.vaultId, { recoveryKey: ring.recovery }, 'me', ['me/a', 'me/b']);
+  const credential = { recoveryKey: ring.recovery };
+  const first = ensureCollectionKeys(ring.path, ring.vaultId, credential, 'me', ['me/a', 'me/b']);
   const P = first.profileKeyId;
-  // An earlier `rekey --all`: the first me/b entry becomes historical (active, labelled), the new one is generation 0.
-  const rekeyed = rekey(t, ring, ring.recovery);
-  const credential = { recoveryKey: rekeyed.recovery };
-  const historical = first.keyIds.get('me/b');
-  const g0 = rekeyed.collectionIds.get(historical);
+  const g0 = first.keyIds.get('me/b');
   const g1 = rotate(ring.path, ring.vaultId, credential, 'me/b');
   const g2 = rotate(ring.path, ring.vaultId, credential, 'me/b');
-  const unlocked = decode(ring.path, ring.vaultId, rekeyed.recovery);
+  const unlocked = decode(ring.path, ring.vaultId, ring.recovery);
   assert.deepEqual([g0, g1, g2], [0, 1, 2].map(g => expectedGenerationId(unlocked.masterKey, ring.vaultId, P, 'me/b', g)));
   assert.deepEqual(collectionGenerations(unlocked, 'me', 'me/b'), { current: 2, currentKeyId: g2, activeBelow: [] });
-  assert.deepEqual([g0, g1, g2, historical].map(id => entryOf(unlocked, id).state),
-    ['destroyed', 'destroyed', 'active', 'active'], 'a rotation never touches a historical entry of an older MK');
+  assert.deepEqual([g0, g1, g2].map(id => entryOf(unlocked, id).state), ['destroyed', 'destroyed', 'active']);
   const target = { profile: 'me', collection: 'me/b' };
-  const lineage = [historical, g0, g1, g2].sort();
-  assert.deepEqual(erasureKeyIds(unlocked, target), lineage, 'every generation plus the historical lineage');
+  const lineage = [g0, g1, g2].sort();
+  assert.deepEqual(erasureKeyIds(unlocked, target), lineage, 'every generation');
   assert.equal(erasureEventKeyId(unlocked, target), g2, 'the event names the current generation');
 
-  const erased = destroyErasureKeys(ring.path, ring.vaultId, credential, target, g2);
-  assert.deepEqual([erased.keyIds, erased.destroyed], [lineage, 2], 'the two active keys in one publish');
+  // A later `rekey --all` keeps g2 as an active historical key; the erase destroys it and the new generation 0.
+  const rekeyed = rekey(t, ring, ring.recovery);
+  const fresh = rekeyed.collectionIds.get(g2);
   const after = decode(ring.path, ring.vaultId, rekeyed.recovery);
-  for (const id of lineage) assert.equal(entryOf(after, id).state, 'destroyed');
-  assert.equal(entryOf(after, rekeyed.collectionIds.get(first.keyIds.get('me/a'))).state, 'active', 'me/a untouched');
-  // A finished erasure still lists every generation (derived under the current NK). The destroyed historical entry of
-  // the older MK has no label and no derived ID, so it is no longer listed: unchanged from A-53.
-  assert.deepEqual(erasureKeyIds(after, target, g2), [g0, g1, g2].sort(), 'a finished erasure still lists every generation');
-  assert.throws(() => ensureCollectionKeys(ring.path, ring.vaultId, credential, 'me', ['me/b']), { code: 'ERASED' });
-  assert.throws(() => beginCollectionRekey(ring.path, ring.vaultId, credential, 'me', 'me/b'), { code: 'ERASED' });
+  assert.deepEqual(erasureKeyIds(after, target), [g2, fresh].sort(), 'historical lineage as today (A-53)');
+  const erased = destroyErasureKeys(ring.path, ring.vaultId, { recoveryKey: rekeyed.recovery }, target, fresh);
+  assert.deepEqual([erased.keyIds, erased.destroyed], [[g2, fresh].sort(), 2], 'one publish');
+  const latest = decode(ring.path, ring.vaultId, rekeyed.recovery);
+  for (const id of [g0, g1, g2, fresh]) assert.equal(entryOf(latest, id).state, 'destroyed');
+  assert.equal(entryOf(latest, rekeyed.collectionIds.get(first.keyIds.get('me/a'))).state, 'active', 'me/a untouched');
+  assert.throws(() => ensureCollectionKeys(ring.path, ring.vaultId, { recoveryKey: rekeyed.recovery }, 'me', ['me/b']),
+    { code: 'ERASED' });
+  assert.throws(() => beginCollectionRekey(ring.path, ring.vaultId, { recoveryKey: rekeyed.recovery }, 'me', 'me/b'),
+    { code: 'ERASED' });
+});
+
+test('A-55 erase while a collection rekey is in progress destroys both generations', t => {
+  const ring = buildRing(t);
+  const credential = { recoveryKey: ring.recovery };
+  const { keyIds } = ensureCollectionKeys(ring.path, ring.vaultId, credential, 'me', ['me/b']);
+  const { newKeyId: g1 } = beginCollectionRekey(ring.path, ring.vaultId, credential, 'me', 'me/b');
+  const target = { profile: 'me', collection: 'me/b' };
+  assert.equal(erasureEventKeyId(decode(ring.path, ring.vaultId, ring.recovery), target), g1);
+  const erased = destroyErasureKeys(ring.path, ring.vaultId, credential, target, g1);
+  assert.deepEqual([erased.keyIds, erased.destroyed], [[keyIds.get('me/b'), g1].sort(), 2]);
+  assert.throws(() => finishCollectionRekey(ring.path, ring.vaultId, credential, 'me', 'me/b'), { code: 'ERASED' });
 });
 
 test('A-55 rekeyAll after a rotation: the name maps to one new generation 0; old entries stay historical', t => {
@@ -662,10 +674,64 @@ test('A-55 rekeyAll after a rotation: the name maps to one new generation 0; old
   const ensured = ensureCollectionKeys(ring.path, ring.vaultId, credential, 'me', ['me/a', 'me/b']);
   assert.equal(ensured.created, 0);
   assert.equal(ensured.keyIds.get('me/b'), fresh);
-  // A new collection rekey starts again from generation 0 under the new MK.
+  // A new collection rekey starts again from generation 0 under the new MK; its source set includes generation 1.
   const next = beginCollectionRekey(ring.path, ring.vaultId, credential, 'me', 'me/b');
-  assert.deepEqual(next, { oldKeyIds: [fresh], resumed: false,
+  assert.deepEqual(next, { oldKeyIds: [g1, fresh].sort(), resumed: false,
     newKeyId: expectedGenerationId(after.masterKey, ring.vaultId, P, 'me/b', 1) });
+});
+
+test('A-55 amendment: after rekeyAll, begin returns the whole active lineage and finish destroys it; others untouched',
+  t => {
+    const ring = buildRing(t);
+    const made = ensureCollectionKeys(ring.path, ring.vaultId, { recoveryKey: ring.recovery }, 'me', ['me/a', 'me/b']);
+    const P = made.profileKeyId;
+    const historicalB = made.keyIds.get('me/b');
+    const rekeyed = rekey(t, ring, ring.recovery);
+    const credential = { recoveryKey: rekeyed.recovery };
+    const g0 = rekeyed.collectionIds.get(historicalB);
+    const before = decode(ring.path, ring.vaultId, rekeyed.recovery);
+    const othersBefore = before.keyring.keys.filter(entry => before.collectionLabels.get(entry.key_id) !== 'me/b');
+
+    const begun = beginCollectionRekey(ring.path, ring.vaultId, credential, 'me', 'me/b');
+    const g1 = expectedGenerationId(before.masterKey, ring.vaultId, P, 'me/b', 1);
+    assert.deepEqual(begun, { oldKeyIds: [historicalB, g0].sort(), newKeyId: g1, resumed: false },
+      'the source set: generation 0 and the historical key of the earlier rekey --all');
+    const resumed = beginCollectionRekey(ring.path, ring.vaultId, credential, 'me', 'me/b');
+    assert.deepEqual(resumed, { ...begun, resumed: true }, 'resume returns the same source set');
+
+    const version = JSON.parse(readFileSync(ring.path, 'utf8')).version;
+    const finished = finishCollectionRekey(ring.path, ring.vaultId, credential, 'me', 'me/b');
+    assert.deepEqual(finished, { keyIds: begun.oldKeyIds, destroyed: 2, version: version + 1 }, 'one publish');
+    const after = decode(ring.path, ring.vaultId, rekeyed.recovery);
+    for (const id of [historicalB, g0]) assert.equal(entryOf(after, id).state, 'destroyed');
+    assert.deepEqual(activeCollections(after).filter(entry => after.collectionLabels.get(entry.key_id) === 'me/b')
+      .map(entry => entry.key_id), [g1], 'exactly one active key: the current generation');
+    assert.equal(collectionKeyId(after, 'me', 'me/b'), g1, 'not erased');
+    assert.deepEqual(collectionGenerations(after, 'me', 'me/b'), { current: 1, currentKeyId: g1, activeBelow: [] });
+    assert.equal(ensureCollectionKeys(ring.path, ring.vaultId, credential, 'me', ['me/b']).created, 0);
+
+    // Every other collection (me/a current and historical, the marker current and historical) is untouched.
+    for (const entry of othersBefore.filter(candidate => candidate.kind === 'collection')) {
+      assert.deepEqual(entryOf(after, entry.key_id), entry, `${before.collectionLabels.get(entry.key_id)} untouched`);
+    }
+    assert.ok(othersBefore.some(entry => entry.key_id === made.keyIds.get('me/a') && entry.state === 'active'),
+      'the fixture holds an active historical key of me/a');
+
+    const bytes = readFileSync(ring.path);
+    assert.deepEqual(finishCollectionRekey(ring.path, ring.vaultId, credential, 'me', 'me/b'),
+      { keyIds: [], destroyed: 0, version: version + 1 });
+    assert.deepEqual(readFileSync(ring.path), bytes, 'a repeated finish writes nothing');
+  });
+
+test('A-55 amendment: finish without begin never destroys a historical key (not in progress: no write)', t => {
+  const ring = buildRing(t);
+  const made = ensureCollectionKeys(ring.path, ring.vaultId, { recoveryKey: ring.recovery }, 'me', ['me/b']);
+  const rekeyed = rekey(t, ring, ring.recovery);
+  const bytes = readFileSync(ring.path);
+  const result = finishCollectionRekey(ring.path, ring.vaultId, { recoveryKey: rekeyed.recovery }, 'me', 'me/b');
+  assert.deepEqual([result.keyIds, result.destroyed], [[], 0]);
+  assert.deepEqual(readFileSync(ring.path), bytes);
+  assert.equal(entryOf(decode(ring.path, ring.vaultId, rekeyed.recovery), made.keyIds.get('me/b')).state, 'active');
 });
 
 test('A-55 rekeyAll refuses (KEY, nothing written) while a collection rekey is in progress; after finish it runs', t => {

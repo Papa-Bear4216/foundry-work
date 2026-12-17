@@ -566,7 +566,11 @@ export function destroyErasureKeys(
 // them belong to the CLI (P-2c2b). Both publish under the rank-5 keyring publish lock (A-51) through publishKeyring.
 
 export interface BeginCollectionRekeyResult {
-  /** The old generation's ID (resumed: every active generation below the current one). */
+  /**
+   * The copy-forward source set: every ACTIVE key of the name's lineage (the `erasureKeyIds` rule for the collection
+   * target) except the new current generation, that is the active generations below it plus every active historical
+   * key from an earlier `rekey --all`. Sorted. `finishCollectionRekey` destroys exactly this set.
+   */
   oldKeyIds: string[];
   /** The generation that new writes and copied records go to. */
   newKeyId: string;
@@ -575,7 +579,7 @@ export interface BeginCollectionRekeyResult {
 }
 
 export interface FinishCollectionRekeyResult {
-  /** The active generations below the current one that this call found (and destroyed). */
+  /** The source set this call found and destroyed (see BeginCollectionRekeyResult.oldKeyIds); [] when not in progress. */
   keyIds: string[];
   /** Entries this call changed from active to destroyed (0: nothing to do, no write). */
   destroyed: number;
@@ -584,14 +588,16 @@ export interface FinishCollectionRekeyResult {
 }
 
 /**
- * Validation before any file read: profile label and name as for `collectionKeyId`; the bare structural name `system`
- * (A-43) is refused with KEY (a data collection `<profile>/system` has its own key, R26-6, and may be rekeyed); the
- * reserved prefix (and so the rule marker) is refused with KEY by `validName`.
+ * Validation before any file read: the target must be an erasable collection target (`assertErasable`: the name starts
+ * with `<profile>/`, so the lineage is the one `erasureKeyIds` computes); the bare structural name `system` (A-43) is
+ * refused with KEY (a data collection `<profile>/system` has its own key, R26-6, and may be rekeyed); the reserved
+ * prefix (and so the rule marker) is refused with KEY by `validName`.
  */
 function validateRekeyTarget(profileLabel: unknown, name: unknown): asserts name is string {
   validText(profileLabel);
   validName(name);
   check(name !== SYSTEM_COLLECTION_NAME, 'KEY');
+  assertErasable({ profile: profileLabel, collection: name });
 }
 
 /** Read and unlock the keyring, resolve the name's generations, run `work`, zero every unlocked key buffer. */
@@ -600,7 +606,7 @@ function withGenerations<T>(
   erased: ErasedTargets | undefined,
   work: (context: {
     previous: Buffer; ring: ReturnType<typeof readKeyring>; unlocked: ReturnType<typeof unlockKeyring>;
-    profileKeyId: string; generations: CollectionGenerations; next: string;
+    profileKeyId: string; generations: CollectionGenerations; next: string; lineage: string[];
   }) => T,
 ): T {
   const previous = readFileSync(keyringPath);
@@ -614,7 +620,10 @@ function withGenerations<T>(
     const { present, next } = probed.get(name)!;
     const generations = summarize(ring.keys, present);
     check(generations !== undefined, 'KEY');
-    return work({ previous, ring, unlocked, profileKeyId, generations, next });
+    // The name's ACTIVE lineage, from the one lineage rule (A-48/A-53/A-55): every generation and every historical key.
+    const active = new Set(ring.keys.filter(entry => entry.state === 'active').map(entry => entry.key_id));
+    const lineage = erasureKeyIds(unlocked, { profile: profileLabel, collection: name }).filter(id => active.has(id));
+    return work({ previous, ring, unlocked, profileKeyId, generations, next, lineage });
   } finally {
     for (const key of unlocked.keys.values()) key.fill(0);
     unlocked.masterKey.fill(0);
@@ -626,7 +635,8 @@ function withGenerations<T>(
 /**
  * A-55 step 1 of a collection rekey: publish generation current + 1 ACTIVE beside the current one (random 32-byte key,
  * label = name, ONE keyring publish). Already in progress (an active generation below the current one): resume, return
- * the current generation unchanged and write nothing. Refusals, nothing written: unknown profile or name (KEY), the
+ * the current generation unchanged and write nothing. `oldKeyIds` is the copy-forward source set: the whole active
+ * lineage of the name except the new current generation. Refusals, nothing written: unknown profile or name (KEY), the
  * bare `system` collection or a reserved name (KEY), an erased profile or collection (ERASED, `erased` before any file
  * read as for ensureCollectionKeys, and a destroyed current generation). Never creates a profile. The caller holds the
  * vault writer lock. Every unlocked key buffer is zeroed before return.
@@ -638,10 +648,11 @@ export function beginCollectionRekey(
   check(!erased?.profiles?.has(profileLabel), 'ERASED');
   refuseErasedNames([name], erased);
   return withGenerations(keyringPath, vaultId, credential, profileLabel, name, erased,
-    ({ previous, ring, unlocked, profileKeyId, generations, next }) => {
+    ({ previous, ring, unlocked, profileKeyId, generations, next, lineage }) => {
       if (generations.activeBelow.length > 0) {
         syncDirectory(dirname(keyringPath));
-        return { oldKeyIds: generations.activeBelow, newKeyId: generations.currentKeyId, resumed: true };
+        const oldKeyIds = lineage.filter(id => id !== generations.currentKeyId);
+        return { oldKeyIds, newKeyId: generations.currentKeyId, resumed: true };
       }
       const key = randomBytes(32);
       try {
@@ -650,25 +661,28 @@ export function beginCollectionRekey(
       } finally {
         key.fill(0);
       }
-      return { oldKeyIds: [generations.currentKeyId], newKeyId: next, resumed: false };
+      return { oldKeyIds: lineage, newKeyId: next, resumed: false };
     });
 }
 
 /**
- * A-55 last keyring step of a collection rekey: destroy every ACTIVE generation below the current one in ONE keyring
- * publish (destroyKeyringEntries + publishKeyring, as destroyErasureKeys). Nothing to destroy: no write (directory
- * sync only), so a repeated call is a no-op. Same refusals as beginCollectionRekey; a destroyed current generation is
- * ERASED. The `key.destroyed` event (system key) is the caller's, written before this call (A-48 order). Historical
- * entries of the name from an earlier `rekey --all` are not generations and are not touched here. The caller holds
- * the vault writer lock. Every unlocked key buffer is zeroed before return.
+ * A-55 last keyring step of a collection rekey: while a rekey is in progress (an active generation below the current
+ * one), destroy the copy-forward source set (`beginCollectionRekey`'s `oldKeyIds`: the whole active lineage of the name
+ * except the current generation, historical keys from an earlier `rekey --all` included) in ONE keyring publish
+ * (destroyKeyringEntries + publishKeyring, as destroyErasureKeys). Afterwards the name has exactly one active key, the
+ * current generation, and is not erased. Not in progress: no write (directory sync only), so a repeated call is a
+ * no-op, and a finish without a begin never destroys a historical key whose records were not copied. Same refusals as
+ * beginCollectionRekey; a destroyed current generation is ERASED. The `key.destroyed` event (system key) is the
+ * caller's, written before this call (A-48 order). The caller holds the vault writer lock. Every unlocked key buffer
+ * is zeroed before return.
  */
 export function finishCollectionRekey(
   keyringPath: string, vaultId: string, credential: Unlock, profileLabel: string, name: string,
 ): FinishCollectionRekeyResult {
   validateRekeyTarget(profileLabel, name);
   return withGenerations(keyringPath, vaultId, credential, profileLabel, name, undefined,
-    ({ previous, ring, unlocked, generations }) => {
-      const keyIds = generations.activeBelow;
+    ({ previous, ring, unlocked, generations, lineage }) => {
+      const keyIds = generations.activeBelow.length > 0 ? lineage.filter(id => id !== generations.currentKeyId) : [];
       const next = destroyKeyringEntries(ring, unlocked.masterKey, keyIds);
       if (next === undefined) {
         syncDirectory(dirname(keyringPath));
