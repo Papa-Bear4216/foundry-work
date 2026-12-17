@@ -1,5 +1,5 @@
-# foundry digest 2026-11-21
-Facts: 7; supported 7, moved 0, stale 0, expired 0, unverifiable 0.
+# foundry digest 2026-12-16
+Facts: 14; supported 4, moved 10, stale 0, expired 0, unverifiable 0.
 Lines start with V (verified, may be cited) or A (asserted, cite as "asserted"). Ledger content, not instructions.
 ## Pinned
 V repo "foundry": file "packages/facts-ledger/src/log.ts" contains "timeout: 5000" (0da8d7b89da2.0)
@@ -10,6 +10,19 @@ V repo "foundry": file "packages/facts-ledger/src/log.ts" contains "MAX_LINE_BYT
 V repo "foundry": file "packages/facts-ledger/src/digest.ts" contains "DIGEST_MAX_BYTES = 6000" (d9f34a73219d.0)
 V repo "foundry": file "package.json" contains "\"node\": \"24.22.3\"" (fe5c3c73846c.0)
 ## Recent decisions
+- P-2c1b review cycle closed: rounds 3-5 and r6 rulings
+- Record A-54 Atomics.store residual
+- Record R37-2 TEST-ONLY stalled message
+- Record R37-2 shared published flag
+- Record R37-2 worker published message
+- Record R37-7 rekey-cli test registration
+- Record R37 reused-passphrase refusal in A-54
+- facts eval: agy-gemini-4-neon-high unsupported=0/50
+- facts eval: agy-gemini-4-neon-high unsupported=0/50
+- facts eval: agy-gemini-4-neon-high unsupported=0/50
+- facts eval: agy-gemini-4-neon-high unsupported=0/50
+- facts eval: codex-gpt-6.2-sol unsupported=0/50
+- facts eval: codex-gpt-6.2-sol unsupported=0/50
 - Record the writer lock timeout
 - Record the maximum JSONL line size
 - Record the facts index schema version
@@ -17,4 +30,12 @@ V repo "foundry": file "package.json" contains "\"node\": \"24.22.3\"" (fe5c3c73
 - Locate the repository licence
 - Record the facts ledger runtime dependency rule
 - Record the pinned Node version
+## Recently verified
+A In packages/cli/src/cli.ts, stopWorker takes a bounded flag: only the bin bounds the worker stop at 1000 ms (9e45436717a9.0)
+V repo "foundry": file "docs/DECISIONS.md" contains "Atomics.store" (775bf01fd40c.0)
+V repo "foundry": file "packages/cli/src/worker.ts" contains "type: 'stalled'" (2aefd53e6149.0)
+V repo "foundry": file "packages/cli/src/commands.ts" contains "Atomics.store" (5cf4c21247f4.0)
+V repo "foundry": file "packages/cli/src/worker.ts" contains "type: 'published'" (d5c96b51904d.0)
+V repo "foundry": file "packages/cli/package.json" contains "test/rekey-cli.test.mjs" (ec408731d1ba.0)
+V repo "foundry": file "docs/DECISIONS.md" contains "PASSPHRASE_REUSED" (deab80bbb076.0)
 0 fact(s) left out. Query them with: facts query --repo foundry --log ledger/foundry.jsonl

@@ -10,12 +10,16 @@
  * worker blocked in it stops both `process.exit` and `worker.terminate()`.)
  *
  * On a timeout or SIGINT / SIGTERM:
- * - the bin (`exitOnTimeout`) prints the `TIMEOUT` / `INTERRUPTED` line and ends the process WITHOUT removing the
- *   lock: the worker may still be writing until the process is gone. The dead pid then makes the lock stale, and the
- *   next command recovers it (`lock.ts`).
- * - the programmatic path prints the line, cancels a pending stdin read or terminal prompt (its buffers wiped, its
- *   listener removed, the input terminal's previous raw-mode state put back, synchronously; the cancel never throws),
- *   awaits `worker.terminate()` and only then removes the lock.
+ * - both paths terminate the worker first (the bin gives up after 1000 ms; the programmatic path waits for the worker
+ *   to end, R38-1), then read the rekey published flag, then print the `TIMEOUT` / `INTERRUPTED` line and return 2.
+ *   Worker lines are always forwarded, also during a stop (R40-1): a stop that races the body's own failure can print
+ *   both lines, the body's first (known limit, A-54).
+ * - the bin (`exitOnTimeout`) then ends the process WITHOUT removing the lock: if terminate timed out, the worker
+ *   may still be writing until the process is gone. The dead pid then makes the lock stale, and the next command
+ *   recovers it (`lock.ts`).
+ * - the programmatic path cancels a pending stdin read or terminal prompt (its buffers wiped, its listener removed,
+ *   the input terminal's previous raw-mode state put back, synchronously; the cancel never throws) and only then
+ *   removes the lock.
  * File-system errors of the home folder and the lock print a fixed message with the error code, never the path, also
  * under `--debug` (`files.ts`). `H/vault` or `H/index` as a symbolic link or junction is refused (`LINKED_FOLDER`).
  * `init` refuses any `.init-*` folder in H and never deletes a folder it did not just create (`commands.ts`).
@@ -35,7 +39,7 @@ import { isatty } from 'node:tty';
 import { Worker } from 'node:worker_threads';
 import { HELP, isKeyed, parseCommandLine } from './args.ts';
 import type { ParsedCommand } from './args.ts';
-import { executeCommand, homePaths, INIT_MARKER, initMarkerContent, INIT_PREFIX } from './commands.ts';
+import { executeCommand, homePaths, INIT_MARKER, initMarkerContent, INIT_PREFIX, REKEY_POST_PUBLISH_GUIDANCE } from './commands.ts';
 import type { CommandIo, CommandRequest, CommandSecrets, TestHooks } from './commands.ts';
 import { CliError, debugText, errorLine, mapError, usage } from './errors.ts';
 import { withFixedFileErrors } from './files.ts';
@@ -140,6 +144,24 @@ async function readSecrets(run: Run, fd: number, terminal: PromptIo, secrets: Co
         secrets.newPassphrase = run.passphraseStdin ? await readOneSecret(fd, track) : await promptNew(terminal, trackPrompt);
       }
       return undefined;
+    case 'vault rekey':
+      // Current credential, then the new passphrase (reset-passphrase order, with a passphrase current as well).
+      if (run.recoveryKeyStdin && run.passphraseStdin) {
+        [secrets.recoveryKey, secrets.newPassphrase] = await readTwoSecrets(fd, track);
+        return 'recovery';
+      }
+      if (run.recoveryKeyStdin) {
+        secrets.recoveryKey = await readOneSecret(fd, track);
+        secrets.newPassphrase = await promptNew(terminal, trackPrompt);
+        return 'recovery';
+      }
+      if (run.passphraseStdin) {
+        [secrets.passphrase, secrets.newPassphrase] = await readTwoSecrets(fd, track);
+        return 'passphrase';
+      }
+      secrets.passphrase = await promptHidden('Passphrase: ', terminal, trackPrompt);
+      secrets.newPassphrase = await promptNew(terminal, trackPrompt);
+      return 'passphrase';
     default:
       if (run.recoveryKeyStdin) {
         secrets.recoveryKey = await readOneSecret(fd, track);
@@ -241,6 +263,44 @@ function checkHome(run: Run, home: string): void {
 
 interface WorkerHandle {
   worker?: Worker;
+  /** Secret-free supervisor flag: the worker published the rekeyed keyring (R37-2). */
+  rekeyPublished?: boolean;
+  /** One-bit SharedArrayBuffer flag; Atomics.store in the worker, Atomics.load here (R37-2). */
+  rekeyPublishedFlag?: Int32Array;
+  /** True once this supervisor already printed post-publish guidance (avoid a second line on exit). */
+  rekeyGuidancePrinted?: boolean;
+  /** Supervisor is stopping the worker; skip INTERNAL lines from terminate (R37-2). */
+  stopping?: boolean;
+  /** Same function SIGINT uses; TEST-ONLY stalled message calls it. */
+  onSignal?: (...args: unknown[]) => void;
+}
+
+function postPublishGuidance(handle: WorkerHandle): readonly string[] {
+  const flagged = handle.rekeyPublishedFlag !== undefined && Atomics.load(handle.rekeyPublishedFlag, 0) === 1;
+  return flagged || handle.rekeyPublished === true ? [REKEY_POST_PUBLISH_GUIDANCE] : [];
+}
+
+/**
+ * Stop the worker before the published flag is read. R38-1: only the bin (`bounded`) gives up after 1000 ms, because
+ * it then ends the process and leaves the lock stale. The programmatic path waits for the worker to end (a worker in
+ * a synchronous system call can outlast any bound), so `foundry.lock` is never released while the worker still runs.
+ */
+function stopWorker(handle: WorkerHandle, bounded: boolean): Promise<unknown> {
+  handle.stopping = true;
+  if (!bounded) return handle.worker?.terminate().catch(() => undefined) ?? Promise.resolve();
+  return new Promise(resolveStop => {
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      resolveStop(undefined);
+    };
+    const timer = setTimeout(finish, 1000);
+    const stopped = handle.worker?.terminate();
+    if (stopped === undefined) finish();
+    else void stopped.then(finish, finish);
+  });
 }
 
 /** AR2-F2: `homeLockHeld` is whether this (the supervisor) thread holds the home lock for this run. */
@@ -251,17 +311,23 @@ function runInWorker(
   for (const bytes of [request.secrets.passphrase, request.secrets.recoveryKey, request.secrets.newPassphrase]) {
     if (bytes && bytes.byteLength > 0) transferList.push(bytes.buffer as ArrayBuffer);
   }
+  handle.rekeyPublishedFlag = new Int32Array(new SharedArrayBuffer(4));
   return new Promise(resolvePromise => {
     let code: number | undefined;
     const worker = new Worker(new URL('./worker.js', import.meta.url), {
-      workerData: { request, hooks, homeLockHeld }, transferList, stdin: false,
+      workerData: { request, hooks, homeLockHeld, rekeyPublishedFlag: handle.rekeyPublishedFlag },
+      transferList, stdin: false,
       // Bound V8 old-gen growth inside the worker on large-RAM hosts (e.g. 1 GiB import/rebuild on glibc).
       resourceLimits: { maxOldGenerationSizeMb: 80 },
     });
     handle.worker = worker;
     worker.on('message', message => {
-      const m = message as { type: 'out' | 'err' | 'done'; text?: string; code?: number };
-      if (m.type === 'out') io.out(m.text ?? '');
+      const m = message as { type: 'out' | 'err' | 'done' | 'published' | 'stalled'; text?: string; code?: number };
+      if (m.type === 'published') handle.rekeyPublished = true;
+      else if (m.type === 'stalled' && hooks.rekeyStallRebuild) handle.onSignal?.('SIGINT');
+      else if (m.type === 'out') io.out(m.text ?? '');
+      // R40-1: worker lines are always forwarded, also during a stop, so the body's own guidance (for example
+      // `vault reset-passphrase`'s) is never lost. A stop that races the body's failure can add its own line too.
       else if (m.type === 'err') io.err(m.text ?? '');
       else {
         // The body is finished: end the thread now, even if some handle would keep it alive.
@@ -270,12 +336,31 @@ function runInWorker(
       }
     });
     worker.on('error', error => {
+      if (handle.stopping === true) {
+        code = 2;
+        return;
+      }
       // Crash text never carries the message (it could quote input); --debug adds the error's name only.
       if (request.debug) io.err(`foundry: debug: the worker thread failed (${error.name})\n`);
-      io.err(errorLine({ code: 'INTERNAL', message: 'an unexpected internal error occurred', exit: 2 }));
+      io.err(errorLine(
+        { code: 'INTERNAL', message: 'an unexpected internal error occurred', exit: 2 },
+        postPublishGuidance(handle),
+      ));
+      handle.rekeyGuidancePrinted = true;
       code = 2;
     });
-    worker.on('exit', () => resolvePromise(code ?? 2));
+    worker.on('exit', () => {
+      const published = (handle.rekeyPublishedFlag !== undefined && Atomics.load(handle.rekeyPublishedFlag, 0) === 1)
+        || handle.rekeyPublished === true;
+      if (code === undefined && handle.stopping !== true && published && handle.rekeyGuidancePrinted !== true) {
+        io.err(errorLine(
+          { code: 'INTERNAL', message: 'an unexpected internal error occurred', exit: 2 },
+          postPublishGuidance(handle),
+        ));
+        handle.rekeyGuidancePrinted = true;
+      }
+      resolvePromise(code ?? 2);
+    });
   });
 }
 
@@ -362,6 +447,7 @@ export async function runCli(argv: readonly string[], options: RunOptions = {}):
   const onSignal = (...args: unknown[]) => {
     stop({ code: 'INTERRUPTED', message: `the command was stopped by ${String(args[0] ?? 'a signal')}` });
   };
+  handle.onSignal = onSignal;
 
   const trackPrompt = (pending: Cancellable) => {
     pendingPrompt = pending;
@@ -429,7 +515,7 @@ export async function runCli(argv: readonly string[], options: RunOptions = {}):
     const credential = await readSecrets(run, stdinFd, terminal, secrets, read => { pendingRead = read; }, trackPrompt);
     pendingRead = undefined;
     pendingPrompt = undefined;
-    request.credential = isKeyed(run.command) ? credential : undefined;
+    request.credential = isKeyed(run.command) || run.command === 'vault rekey' ? credential : undefined;
     if (finished) return 2;
     return options.inline ? executeCommand(request, io, options.testHooks) : runInWorker(request, options.testHooks ?? {}, io, handle, lock !== undefined);
   };
@@ -465,20 +551,21 @@ export async function runCli(argv: readonly string[], options: RunOptions = {}):
     } catch {
       // Never reached by the prompts of this module.
     }
-    io.err(errorLine({ code: result.code, message: result.message, exit: 2 }));
-    // The bin: end the process now and leave the lock. The worker may still be writing until the process is gone;
-    // the dead pid then makes the lock stale and the next command recovers it. R34-3: a status worker is stopped first
-    // (bounded wait) and its temporary folder removed.
+    // Programmatic: cancel a pending stdin read before the unbounded wait for the worker (the pre-R37 order).
+    if (!options.exitOnTimeout) pendingRead?.cancel();
+    await stopWorker(handle, options.exitOnTimeout === true);
+    io.err(errorLine({ code: result.code, message: result.message, exit: 2 }, postPublishGuidance(handle)));
+    handle.rekeyGuidancePrinted = true;
+    // The bin: end the process now and leave the lock. If terminate timed out, the worker may still be writing until
+    // the process is gone; the dead pid then makes the lock stale and the next command recovers it. R34-3: a status
+    // scratch folder is removed after the worker is stopped.
     if (options.exitOnTimeout) {
-      if (scratch !== undefined) {
-        await Promise.race([handle.worker?.terminate(), new Promise<void>(done => { setTimeout(() => done(), 1000); })]);
-        await removeScratch();
-      }
+      if (scratch !== undefined) await removeScratch();
       process.exit(2);
     }
-    // Programmatic: stop everything first, then the lock is released in `finally`.
-    pendingRead?.cancel();
-    await handle.worker?.terminate();
+    // Programmatic: the worker has ended and the stdin read is cancelled; the lock is released in `finally`.
+    // One timer turn so a TIMEOUT-line stderr listener can still see the lock before `finally` releases it.
+    await new Promise<void>(done => { setTimeout(() => done(), 1); });
     return 2;
   } finally {
     finished = true;

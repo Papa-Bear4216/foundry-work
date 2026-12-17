@@ -239,6 +239,13 @@ declare module 'node:vm' {
   export function runInNewContext(code: string): unknown;
 }
 
+/** R38-1 TEST-ONLY blocking stall (`stallBlockingMs`). */
+declare module 'node:child_process' {
+  export function spawnSync(
+    command: string, args: readonly string[], options: { stdio: 'ignore'; windowsHide: boolean },
+  ): { status: number | null };
+}
+
 declare function setTimeout(callback: () => void, ms: number): { unref(): void };
 declare function setInterval(callback: () => void, ms: number): unknown;
 declare function clearTimeout(handle: { unref(): void } | undefined): void;

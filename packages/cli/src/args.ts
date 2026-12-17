@@ -16,6 +16,7 @@ export type CommandName =
   | 'vault verify'
   | 'index rebuild'
   | 'vault reset-passphrase'
+  | 'vault rekey'
   | 'profile add'
   | 'profile list'
   | 'consent record'
@@ -52,6 +53,8 @@ export const SECOND_COPY_COMMANDS: readonly CommandName[] = [
 export const DEFAULT_TIMEOUTS: Readonly<Record<CommandName, number>> = {
   'init': 120,
   'vault reset-passphrase': 120,
+  // P-2c1b: a rekey ends with a full index rebuild, so it gets the rebuild's limit.
+  'vault rekey': 21600,
   'search': 120,
   'profile add': 120,
   'profile list': 120,
@@ -111,6 +114,8 @@ const COMMANDS: Readonly<Record<CommandName, CommandSpec>> = {
   'vault verify': { words: 2, options: [...COMMON, 'json'], keyed: false },
   'index rebuild': { words: 2, options: [...COMMON, ...CREDENTIAL, 'json'], keyed: true },
   'vault reset-passphrase': { words: 2, options: [...COMMON, ...CREDENTIAL], keyed: false },
+  // Keyed:false so both stdin flags are legal (current credential then new passphrase, like reset-passphrase).
+  'vault rekey': { words: 2, options: [...COMMON, ...CREDENTIAL, 'json', 'all'], keyed: false },
   'profile add': { words: 2, positional: 'profile', options: [...COMMON, ...CREDENTIAL, 'json', 'display-name'], keyed: true },
   'profile list': { words: 2, options: [...COMMON, ...CREDENTIAL, 'json', 'reveal'], keyed: true },
   'consent record': { words: 2, positional: 'profile', options: [...COMMON, ...CREDENTIAL, 'json', 'basis', 'note'], keyed: true },
@@ -146,7 +151,7 @@ const STRING_OPTIONS = new Set(['vault', 'timeout', ...FILTERS, ...P1_STRING_OPT
 // it as its value: that token stays a positional and is counted against the declared positionals.
 const ALL_OPTIONS: Record<string, ParseArgsOptionConfig> = Object.fromEntries(
   [...new Set([...COMMON, ...CREDENTIAL, ...FILTERS, ...P1_STRING_OPTIONS, ...P3_STRING_OPTIONS, ...P3_BOOLEAN_OPTIONS,
-    ...P2A_STRING_OPTIONS, 'json', 'reveal', 'version'])]
+    ...P2A_STRING_OPTIONS, 'json', 'reveal', 'version', 'all'])]
     .map(name => [name, { type: STRING_OPTIONS.has(name) ? 'string' : 'boolean' } as ParseArgsOptionConfig]),
 );
 ALL_OPTIONS.help = { type: 'boolean', short: 'h' };
@@ -217,7 +222,9 @@ function commandOf(positionals: readonly string[]): CommandName | undefined {
     return `vault ${second}`;
   }
   if (first === 'init' || first === 'import' || first === 'search') return first;
-  if (first === 'vault' && (second === 'verify' || second === 'reset-passphrase')) return `vault ${second}`;
+  if (first === 'vault' && (second === 'verify' || second === 'reset-passphrase' || second === 'rekey')) {
+    return `vault ${second}`;
+  }
   if (first === 'index' && second === 'rebuild') return 'index rebuild';
   if (first === 'profile' && (second === 'add' || second === 'list' || second === 'erase')) return `profile ${second}`;
   if (first === 'consent' && (second === 'record' || second === 'list')) return `consent ${second}`;
@@ -371,6 +378,7 @@ export function parseCommandLine(argv: readonly string[], env: Readonly<Record<s
   try {
     parsed = parseArgs({ args, options, strict: true, allowPositionals: true });
   } catch {
+    if (command === 'vault rekey') throw usage('only --all is available');
     throw usage(`unknown option or missing value; see \`foundry ${command} --help\``);
   }
   const { values, positionals } = parsed;
@@ -384,6 +392,9 @@ export function parseCommandLine(argv: readonly string[], env: Readonly<Record<s
       ((spec.positional === 'path' || spec.positional === 'query' || spec.positional === 'target'
         || spec.positional === 'output') && operand === '');
     if (missing) throw usage(missingPositionalMessage(spec.positional));
+  }
+  if (command === 'vault rekey') {
+    if (values.all !== true || positionals.length > spec.words) throw usage('only --all is available');
   }
   if (redactSeqs === undefined && positionals.length > spec.words + (spec.positional ? 1 : 0)) throw usage('too many arguments');
   const passphraseStdin = values['passphrase-stdin'] === true;
@@ -489,6 +500,7 @@ Commands:
                                             erased profile (or its erased collections) that can be redacted.
   vault verify                             Check the vault without a key.
   vault reset-passphrase                    Set a new passphrase with the recovery key.
+  vault rekey --all                         Rotate every key and issue a new recovery key.
   index rebuild                             Build a new index from the vault.
   vault copy init <folder>                  Prepare a second-copy folder on an external drive.
   vault seal <folder>                       Seal the vault and bring the second copy up to date.
@@ -521,6 +533,12 @@ terminal prompt, or from stdin with --passphrase-stdin / --recovery-key-stdin.
   'index rebuild': 'Usage: foundry index rebuild [--json] [--passphrase-stdin | --recovery-key-stdin]\n',
   'vault reset-passphrase': 'Usage: foundry vault reset-passphrase [--recovery-key-stdin] [--passphrase-stdin]\n'
     + '  With both flags, stdin line 1 is the recovery key and line 2 the new passphrase.\n',
+  'vault rekey': 'Usage: foundry vault rekey --all [--passphrase-stdin] [--recovery-key-stdin] [--json]\n'
+    + '  Only --all is available. Rotates the master key, profile keys, collection keys and the index key,\n'
+    + '  rebuilds the index, and prints a new recovery key once, like init.\n'
+    + '  With both stdin flags, line 1 is the current recovery key and line 2 the new passphrase.\n'
+    + '  Choose a passphrase you have not used.\n'
+    + '  With --passphrase-stdin only, line 1 is the current passphrase and line 2 the new passphrase.\n',
   'profile add': 'Usage: foundry profile add <me|partner|child|other> [--display-name <name>] [--json]\n'
     + '       [--passphrase-stdin | --recovery-key-stdin]\n',
   'profile list': 'Usage: foundry profile list [--reveal] [--json] [--passphrase-stdin | --recovery-key-stdin]\n'
