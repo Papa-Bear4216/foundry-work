@@ -560,3 +560,121 @@ export function destroyErasureKeys(
     unlocked.collectionLabels.clear();
   }
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// A-55 (P-2c2a): the two keyring steps of a collection rekey. The copy-forward and the `key.destroyed` event between
+// them belong to the CLI (P-2c2b). Both publish under the rank-5 keyring publish lock (A-51) through publishKeyring.
+
+export interface BeginCollectionRekeyResult {
+  /** The old generation's ID (resumed: every active generation below the current one). */
+  oldKeyIds: string[];
+  /** The generation that new writes and copied records go to. */
+  newKeyId: string;
+  /** True when a rekey was already in progress: nothing was written. */
+  resumed: boolean;
+}
+
+export interface FinishCollectionRekeyResult {
+  /** The active generations below the current one that this call found (and destroyed). */
+  keyIds: string[];
+  /** Entries this call changed from active to destroyed (0: nothing to do, no write). */
+  destroyed: number;
+  /** The keyring version after this call: the new version when it published, else the version it read. */
+  version: number;
+}
+
+/**
+ * Validation before any file read: profile label and name as for `collectionKeyId`; the bare structural name `system`
+ * (A-43) is refused with KEY (a data collection `<profile>/system` has its own key, R26-6, and may be rekeyed); the
+ * reserved prefix (and so the rule marker) is refused with KEY by `validName`.
+ */
+function validateRekeyTarget(profileLabel: unknown, name: unknown): asserts name is string {
+  validText(profileLabel);
+  validName(name);
+  check(name !== SYSTEM_COLLECTION_NAME, 'KEY');
+}
+
+/** Read and unlock the keyring, resolve the name's generations, run `work`, zero every unlocked key buffer. */
+function withGenerations<T>(
+  keyringPath: string, vaultId: string, credential: Unlock, profileLabel: string, name: string,
+  erased: ErasedTargets | undefined,
+  work: (context: {
+    previous: Buffer; ring: ReturnType<typeof readKeyring>; unlocked: ReturnType<typeof unlockKeyring>;
+    profileKeyId: string; generations: CollectionGenerations; next: string;
+  }) => T,
+): T {
+  const previous = readFileSync(keyringPath);
+  const ring = readKeyring(previous, vaultId);
+  const unlocked = unlockKeyring(ring, credential);
+  try {
+    const profileKeyId = findProfile(ring.keys, unlocked.labels, profileLabel, erased);
+    check(profileKeyId !== undefined, 'KEY');
+    const { generations: probed } = resolveNames(ring.keys, unlocked.collectionLabels, unlocked.masterKey, vaultId,
+      profileKeyId, [name]);
+    const { present, next } = probed.get(name)!;
+    const generations = summarize(ring.keys, present);
+    check(generations !== undefined, 'KEY');
+    return work({ previous, ring, unlocked, profileKeyId, generations, next });
+  } finally {
+    for (const key of unlocked.keys.values()) key.fill(0);
+    unlocked.masterKey.fill(0);
+    unlocked.labels.clear();
+    unlocked.collectionLabels.clear();
+  }
+}
+
+/**
+ * A-55 step 1 of a collection rekey: publish generation current + 1 ACTIVE beside the current one (random 32-byte key,
+ * label = name, ONE keyring publish). Already in progress (an active generation below the current one): resume, return
+ * the current generation unchanged and write nothing. Refusals, nothing written: unknown profile or name (KEY), the
+ * bare `system` collection or a reserved name (KEY), an erased profile or collection (ERASED, `erased` before any file
+ * read as for ensureCollectionKeys, and a destroyed current generation). Never creates a profile. The caller holds the
+ * vault writer lock. Every unlocked key buffer is zeroed before return.
+ */
+export function beginCollectionRekey(
+  keyringPath: string, vaultId: string, credential: Unlock, profileLabel: string, name: string, erased?: ErasedTargets,
+): BeginCollectionRekeyResult {
+  validateRekeyTarget(profileLabel, name);
+  check(!erased?.profiles?.has(profileLabel), 'ERASED');
+  refuseErasedNames([name], erased);
+  return withGenerations(keyringPath, vaultId, credential, profileLabel, name, erased,
+    ({ previous, ring, unlocked, profileKeyId, generations, next }) => {
+      if (generations.activeBelow.length > 0) {
+        syncDirectory(dirname(keyringPath));
+        return { oldKeyIds: generations.activeBelow, newKeyId: generations.currentKeyId, resumed: true };
+      }
+      const key = randomBytes(32);
+      try {
+        publishKeyring(keyringPath, appendKeyringEntries(ring, unlocked.masterKey, unlocked.keys,
+          [{ key_id: next, kind: 'collection', parent: profileKeyId, key, label: name }]), previous);
+      } finally {
+        key.fill(0);
+      }
+      return { oldKeyIds: [generations.currentKeyId], newKeyId: next, resumed: false };
+    });
+}
+
+/**
+ * A-55 last keyring step of a collection rekey: destroy every ACTIVE generation below the current one in ONE keyring
+ * publish (destroyKeyringEntries + publishKeyring, as destroyErasureKeys). Nothing to destroy: no write (directory
+ * sync only), so a repeated call is a no-op. Same refusals as beginCollectionRekey; a destroyed current generation is
+ * ERASED. The `key.destroyed` event (system key) is the caller's, written before this call (A-48 order). Historical
+ * entries of the name from an earlier `rekey --all` are not generations and are not touched here. The caller holds
+ * the vault writer lock. Every unlocked key buffer is zeroed before return.
+ */
+export function finishCollectionRekey(
+  keyringPath: string, vaultId: string, credential: Unlock, profileLabel: string, name: string,
+): FinishCollectionRekeyResult {
+  validateRekeyTarget(profileLabel, name);
+  return withGenerations(keyringPath, vaultId, credential, profileLabel, name, undefined,
+    ({ previous, ring, unlocked, generations }) => {
+      const keyIds = generations.activeBelow;
+      const next = destroyKeyringEntries(ring, unlocked.masterKey, keyIds);
+      if (next === undefined) {
+        syncDirectory(dirname(keyringPath));
+        return { keyIds, destroyed: 0, version: ring.version };
+      }
+      publishKeyring(keyringPath, next, previous);
+      return { keyIds, destroyed: keyIds.length, version: ring.version + 1 };
+    });
+}
