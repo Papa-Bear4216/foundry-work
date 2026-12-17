@@ -6,6 +6,8 @@ import { test } from 'node:test';
 import { decodeKeyring, decodeRecoveryKey, decodeVaultMetadata, erasureKeyIds, openVaultReplay } from 'vault';
 import { parseCommandLine } from '../dist/args.js';
 import { initVault, PASSPHRASE, runInline, runWorker, scratch, takeoutFolder } from './helpers.mjs';
+// P-2c2b: the collection rekey tests run with this file (the package test script lists its files explicitly).
+import './rekey-collection.test.mjs';
 
 const NEW_PASSPHRASE = 'TEST ONLY rekey passphrase';
 const THIRD_PASSPHRASE = 'TEST ONLY rekey passphrase three';

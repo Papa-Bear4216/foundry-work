@@ -7,7 +7,7 @@ import { createHash } from 'node:crypto';
 import { readdirSync, readFileSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { test } from 'node:test';
-import { decodeKeyring, decodeVaultMetadata, erasureKeyIds, openVaultReplay } from 'vault';
+import { decodeKeyring, decodeVaultMetadata, ensureCollectionKeys, erasureKeyIds, openVaultReplay, VaultWriter } from 'vault';
 import { syntheticEmail, writeZipArchive } from 'importers/fixtures';
 import { parseCommandLine } from '../dist/args.js';
 import { initVault, PASSPHRASE, runInline, scratch } from './helpers.mjs';
@@ -146,6 +146,27 @@ async function rekeyHome(t, { partner = false } = {}) {
   return { dir, home, run, ok, hits, seqOf, archive, collection, partnerCollection, setPassphrase };
 }
 
+/** Check 5: a collection that a rekey touched is NOT erased in any user-facing status. */
+async function assertNotErased(h) {
+  const status = JSON.parse((await h.ok(['erase', 'status', h.collection, '--json'])).stdout);
+  assert.deepEqual({ hidden: status.hidden, removedFromIndex: status.removedFromIndex, keyDestroyed: status.keyDestroyed },
+    { hidden: false, removedFromIndex: false, keyDestroyed: { onCopies: 0, ofCopies: 1, stillHolding: [] } });
+  const listed = JSON.parse((await h.ok(['collection', 'list', '--json'])).stdout).collections;
+  assert.ok(listed.some(entry => entry.collection === h.collection), 'collection list still lists the collection');
+}
+
+/** The blob records (keyId, blobId) of the vault. */
+function blobRecords(home, passphrase = PASSPHRASE) {
+  const source = openVaultReplay(join(home, 'vault'), { passphrase });
+  const out = [];
+  try {
+    for (const entry of source.replay()) if (entry.type === 'blob') out.push({ keyId: entry.keyId, blobId: entry.blobId, location: entry.location });
+  } finally {
+    source.close();
+  }
+  return out;
+}
+
 const rekeyArgv = collection => ['vault', 'rekey', collection];
 const redactArgv = seqs => ['redact', ...seqs.map(String), '--confirm', seqs.join(',')];
 
@@ -201,8 +222,7 @@ test('test 1, happy path: every item found once, old key destroyed, not erased, 
   const destroyedEvents = events(h.home).events.filter(e => e.kind === 'key.destroyed');
   assert.deepEqual(destroyedEvents.map(e => e.body), [{ key_id: oldKey }]);
 
-  const status = await h.ok(['erase', 'status', h.collection, '--json']);
-  assert.equal(JSON.parse(status.stdout).hidden, false, 'erase status does not report the collection erased');
+  await assertNotErased(h);
   const again = JSON.parse((await h.ok(['import', h.archive, '--json'])).stdout);
   assert.equal(again.itemsAdded, 0, 'the same archive stores nothing');
   assert.equal(again.itemsAlreadyPresent, 3);
@@ -248,6 +268,9 @@ test('test 3, crash after the copy before the destroy: each item found once; a r
   const mid = lineage(h.home, h.collection);
   assert.equal(mid.filter(k => k.state === 'active').length, 2, 'old and new generation active');
   for (const word of Object.values(WORDS)) assert.equal((await h.hits(word)).length, 1, `${word} once in the crash window`);
+  // The full rebuild goes through the same R-D3b branch as the incremental update.
+  await h.ok(['index', 'rebuild']);
+  for (const word of Object.values(WORDS)) assert.equal((await h.hits(word)).length, 1, `${word} once after a rebuild`);
 
   const rerun = JSON.parse((await h.ok([...rekeyArgv(h.collection), '--json'])).stdout);
   assert.equal(rerun.copied, 3, 'the copies of the first run count; none is written twice');
@@ -264,8 +287,7 @@ test('test 4, crash after key.destroyed before finish: a rerun finishes; nothing
   assert.equal(crashed.code, 2, crashed.stderr);
   assert.equal(keyStates(h.home)[oldKey], 'active', 'the event exists, the key is not destroyed yet');
   for (const word of Object.values(WORDS)) assert.equal((await h.hits(word)).length, 1, `${word} once before finish`);
-  const status = JSON.parse((await h.ok(['erase', 'status', h.collection, '--json'])).stdout);
-  assert.equal(status.hidden, false, 'the rekey event does not erase the collection');
+  await assertNotErased(h);
 
   await h.ok(rekeyArgv(h.collection));
   assert.equal(keyStates(h.home)[oldKey], 'destroyed');
@@ -350,6 +372,13 @@ test('test 6, refusals before any write: unknown, system, erased; nothing in the
   const bare = await refuse('system', 'REKEY_REFUSED');
   assert.equal(bare.kdf, 0, 'refused before the credential is used');
   await refuse('me/system', 'UNKNOWN_COLLECTION');
+  for (const reserved of ['foundry:collection-key-id-rule/v1', 'me/foundry:collection-key-id-rule/v1']) {
+    const before = snapshot(vaultDir);
+    const result = await h.run(rekeyArgv(reserved));
+    assert.notEqual(result.code, 0, reserved);
+    assert.match(result.stderr, /\[(REKEY_REFUSED|INVALID_COLLECTION|UNKNOWN_COLLECTION)\]/u, `${reserved}: ${result.stderr}`);
+    assert.deepEqual(snapshot(vaultDir), before, `${reserved}: no vault file changed`);
+  }
   await h.ok(['collection', 'erase', h.collection, '--confirm', h.collection]);
   await refuse(h.collection, 'ERASED');
 });
@@ -373,4 +402,98 @@ test('test 7, rekey after vault rekey --all: every historical key of the name de
   for (const word of Object.values(WORDS)) assert.equal((await h.hits(word)).length, 1);
   const again = JSON.parse((await h.ok(['import', h.archive, '--json'])).stdout);
   assert.equal(again.itemsAdded, 0);
+});
+
+test('check 4: a stop after the destroy, before the index step: guidance, and the next search repairs the index', async t => {
+  const h = await rekeyHome(t);
+  const oldKey = lineage(h.home, h.collection)[0].id;
+  const crashed = await h.run(rekeyArgv(h.collection), { hooks: crashAt('after-finish') });
+  assert.equal(crashed.code, 2);
+  assert.match(crashed.stderr, /the collection key is already rotated; run `foundry index rebuild`; do not run the rekey again/u);
+  assert.equal(keyStates(h.home)[oldKey], 'destroyed');
+  for (const word of Object.values(WORDS)) assert.equal((await h.hits(word)).length, 1, `${word} found once without a rerun`);
+  await assertNotErased(h);
+});
+
+test('fixed rule 2: a blob shared by two kept items and an orphan blob are each written once under the new key', async t => {
+  const dir = scratch(t, 'foundry-rekey-collection-');
+  const { home } = await initVault(dir);
+  const run = argv => runInline(dir, [...argv, '--vault', home, '--passphrase-stdin'], { stdin: `${PASSPHRASE}\n` });
+  const ok = async argv => {
+    const result = await run(argv);
+    assert.equal(result.code, 0, `${argv.join(' ')}: ${result.stderr}`);
+    return result;
+  };
+  await ok(['profile', 'add', 'me']);
+  const same = message(5101, 'Same', `Text ${WORDS.a}.`);
+  await ok(['import', await mailArchive(dir, 'shared.zip', [same, same, message(5102, 'Other', `Text ${WORDS.b}.`)])]);
+  const collection = events(home).events.find(e => e.kind === 'item.imported').collection;
+  const oldKey = lineage(home, collection)[0].id;
+  const oldItems = itemsUnder(home, collection, oldKey);
+  const oldBlobs = blobRecords(home).filter(b => b.keyId === oldKey);
+  assert.equal(oldItems.length, 3);
+  assert.equal(new Set(oldItems.map(e => e.body.blob)).size, 2, 'two items share one blob');
+  assert.equal(oldBlobs.length, 2);
+
+  // An orphan: crash after begin, then write one source blob under the new key with no event (an interrupted copy).
+  const crashed = await runInline(dir, [...rekeyArgv(collection), '--vault', home, '--passphrase-stdin'],
+    { stdin: `${PASSPHRASE}\n`, hooks: crashAt('after-begin') });
+  assert.equal(crashed.code, 2);
+  const newKey = lineage(home, collection).find(k => k.state === 'active' && k.id !== oldKey).id;
+  const vaultDir = join(home, 'vault');
+  const source = openVaultReplay(vaultDir, { passphrase: PASSPHRASE });
+  let plaintext;
+  try {
+    plaintext = Buffer.concat([...source.streamBlob(oldBlobs[0].location)]);
+  } finally {
+    source.close();
+  }
+  withKeyring(home, PASSPHRASE, unlocked => {
+    const writer = VaultWriter.open(vaultDir, unlocked);
+    try {
+      writer.appendBatch([{ type: 'blob', keyId: newKey, plaintext }]);
+    } finally {
+      writer.release();
+    }
+  });
+  assert.equal(blobRecords(home).filter(b => b.keyId === newKey).length, 1, 'the orphan exists');
+
+  const result = JSON.parse((await ok([...rekeyArgv(collection), '--json'])).stdout);
+  assert.equal(result.copied, 3);
+  const newItems = itemsUnder(home, collection, newKey);
+  const newBlobs = blobRecords(home).filter(b => b.keyId === newKey);
+  assert.equal(newItems.length, 3);
+  assert.equal(newBlobs.length, 2, 'one blob record per distinct blob: the orphan is reused, the shared blob written once');
+  assert.deepEqual(new Set(newItems.map(e => e.body.blob)), new Set(newBlobs.map(b => b.blobId)));
+  assert.equal(JSON.parse((await ok(['search', WORDS.a, '--json'])).stdout).results.length, 2);
+});
+
+test('fixed rule 1: rekeyed_from in another collection is ignored; the named item stays found', async t => {
+  const h = await rekeyHome(t);
+  const seqB = await h.seqOf(WORDS.b);
+  const vaultDir = join(h.home, 'vault');
+  const other = 'me/test-only-other';
+  const otherKey = ensureCollectionKeys(join(vaultDir, 'keyring', 'keyring.json'), vaultIdOf(vaultDir),
+    { passphrase: PASSPHRASE }, 'me', [other]).keyIds.get(other);
+  const text = Buffer.from('TEST ONLY other text zarvelquin.', 'utf8');
+  withKeyring(h.home, PASSPHRASE, unlocked => {
+    const writer = VaultWriter.open(vaultDir, unlocked);
+    try {
+      const [blob] = writer.appendBatch([{ type: 'blob', keyId: otherKey, plaintext: Buffer.from(text) }]);
+      writer.appendBatch([{
+        type: 'event', keyId: otherKey,
+        event: {
+          ts: '2026-12-17T00:00:00Z', kind: 'item.imported', profile: 'me', collection: other, sensitivity: 'personal',
+          source: 'test-only', tags: [],
+          body: { blob: blob.id, path: 'test-only.txt', mime: 'text/plain', size: text.length, item_key: 'a'.repeat(64), rekeyed_from: seqB },
+        },
+      }]);
+    } finally {
+      writer.release();
+    }
+  });
+  assert.equal(await h.seqOf(WORDS.b), seqB, 'the item named by a foreign rekeyed_from is still found');
+  assert.equal((await h.hits('zarvelquin')).length, 1, 'the foreign event projects as a normal item');
+  await h.ok(['index', 'rebuild']);
+  assert.equal(await h.seqOf(WORDS.b), seqB, 'also after a full rebuild');
 });

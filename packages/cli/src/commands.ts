@@ -185,10 +185,11 @@ export interface TestHooks {
   rekeyStallRebuild?: boolean;
   /**
    * P-2c2b, inline only: a crash point of `vault rekey <collection>`. `after-begin` (the new generation published, no
-   * copy written, no writer held), `after-copy` (every copy durable, no `key.destroyed` event yet) and `after-event`
-   * (the `key.destroyed` events durable, the old keys still active); the last two run inside the vault writer session.
+   * copy written, no writer held), `after-copy` (every copy durable, no `key.destroyed` event yet), `after-event`
+   * (the `key.destroyed` events durable, the old keys still active; these two run inside the vault writer session) and
+   * `after-finish` (the old keys destroyed, the writer released, before the index update).
    */
-  rekeyCollectionCheckpoint?: (point: 'after-begin' | 'after-copy' | 'after-event') => void;
+  rekeyCollectionCheckpoint?: (point: 'after-begin' | 'after-copy' | 'after-event' | 'after-finish') => void;
   /**
    * R26-2, inline only: the copy-register read/replay of `profile erase` / `collection erase` / `erase status` fails.
    * `true` throws a `VaultFormatError` (the existing fault); an Error object is thrown as-is (R27-2: a hook that
@@ -764,6 +765,8 @@ interface RekeyWorkItem {
   readonly seq: number;
   readonly event: VaultRecordLocation;
   readonly blob: VaultRecordLocation;
+  /** The encoded length of the blob record (a bound on its plaintext, for batching). */
+  readonly blobBytes: number;
 }
 
 interface RekeyWorkList {
@@ -799,7 +802,7 @@ function rekeyWorkList(
     const redacted = new Set<number>();
     const copied = new Set<number>();
     const recorded = new Set<string>();
-    const blobs = new Map<string, VaultRecordLocation>();
+    const blobs = new Map<string, VaultRecordLocation & { bytes: number }>();
     for (const entry of replay.replay({ blobFilter: keyId => sources.has(keyId) })) {
       if (entry.type === 'skipped') {
         if (sources.has(entry.keyId)) throw new CliError('INTERNAL', 'a source key of this rekey is already destroyed');
@@ -807,7 +810,9 @@ function rekeyWorkList(
       }
       if (entry.type === 'blob') {
         const key = `${entry.keyId}:${entry.blobId}`;
-        if (sources.has(entry.keyId) && !blobs.has(key)) blobs.set(key, locationOf(entry.location));
+        if (sources.has(entry.keyId) && !blobs.has(key)) {
+          blobs.set(key, { ...locationOf(entry.location), bytes: entry.location.encodedLength });
+        }
         continue;
       }
       const { event, seq, keyId } = entry;
@@ -836,7 +841,7 @@ function rekeyWorkList(
       if (redacted.has(candidate.seq)) continue;
       const blob = blobs.get(candidate.blobKey);
       if (blob === undefined) throw new CliError('INTERNAL', 'an item of this collection has no stored original');
-      work.push({ seq: candidate.seq, event: candidate.event, blob });
+      work.push({ seq: candidate.seq, event: candidate.event, blob: locationOf(blob), blobBytes: blob.bytes });
     }
     return { work, copiedBefore, recorded };
   } finally {
@@ -890,6 +895,8 @@ function copyForward(
         || typeof event.profile !== 'string' || typeof event.collection !== 'string') {
         throw new CliError('REKEY_REFUSED', REKEY_UNCOPYABLE_TEXT);
       }
+      // Keep a batch near REKEY_BATCH_BYTES: an item that would cross it goes into the next batch.
+      if (plaintexts.length > 0 && bytes + item.blobBytes > REKEY_BATCH_BYTES) flush();
       const blobRecord = vault.readVaultRecord(directory, item.blob, unlocked);
       const plaintext = blobRecord.plaintext;
       plaintexts.push(plaintext);
@@ -1037,6 +1044,7 @@ async function rekeyCollectionCommand(ctx: Context, name: string): Promise<void>
       }
     }
 
+    ctx.hooks.rekeyCollectionCheckpoint?.('after-finish');
     // The index (rank 4, after the vault writer is released). The destroyed keys fail the index's prefix proof, so
     // `updateIndex` builds a new generation; the next search would do the same after a stop here.
     updateIndex(await indexOptions(ctx, session));
@@ -1050,7 +1058,7 @@ async function rekeyCollectionCommand(ctx: Context, name: string): Promise<void>
       });
       return;
     }
-    ctx.out(`Collection ${name} now uses a new key. ${total} item${total === 1 ? '' : 's'} copied; the old key is destroyed.\n`
+    ctx.out(`Collection ${name} now uses a new key. ${total} items copied; the old key is destroyed.\n`
       + 'The index is rebuilt.\n'
       + rekeyCopyLine(copies));
   });
