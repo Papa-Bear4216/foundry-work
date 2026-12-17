@@ -354,13 +354,23 @@ test('test 5, in progress: vault rekey --all refuses with the line and changes n
 
 test('ruling (i): collection erase mid-rekey erases every generation; the rerun is refused ERASED', async t => {
   const h = await rekeyHome(t);
+  // P-2c2c (r3 m3): a second collection under the same profile, so an erase that also took a sibling's key would show.
+  const vaultDir = join(h.home, 'vault');
+  const sibling = 'me/test-only-sibling';
+  const siblingKey = ensureCollectionKeys(join(vaultDir, 'keyring', 'keyring.json'), vaultIdOf(vaultDir),
+    { passphrase: PASSPHRASE }, 'me', [sibling]).keyIds.get(sibling);
   await h.run(rekeyArgv(h.collection), { hooks: crashAt('after-copy') });
   // Fix r2 (m5): the two active generations, captured before the erase; exactly those are destroyed by it.
   const active = lineage(h.home, h.collection).filter(k => k.state === 'active').map(k => k.id);
   assert.equal(active.length, 2);
+  const before = keyStates(h.home);
+  assert.equal(before[siblingKey], 'active');
   await h.ok(['collection', 'erase', h.collection, '--confirm', h.collection]);
   const states = keyStates(h.home);
   for (const id of active) assert.equal(states[id], 'destroyed', 'each active generation is destroyed');
+  const moved = Object.keys(before).filter(id => before[id] === 'active' && states[id] === 'destroyed');
+  assert.deepEqual(moved.sort(), [...active].sort(), 'exactly the two captured generations moved from active to destroyed');
+  assert.equal(states[siblingKey], 'active', 'the sibling collection key stays active');
   const rerun = await h.run(rekeyArgv(h.collection));
   assert.equal(rerun.code, 2);
   assert.match(rerun.stderr, /\[ERASED\]/u);
@@ -501,17 +511,49 @@ test('fixed rule 2: a blob shared by two kept items and an orphan blob are each 
   } finally {
     source.close();
   }
+  // P-2c2c (r3 m2): the orphan is complete but NOT synced: the codec writer's own `before-batch-fsync` checkpoint
+  // stops the batch after the write and before its fsync.
   withKeyring(home, PASSPHRASE, unlocked => {
-    const writer = VaultWriter.open(vaultDir, unlocked);
+    const writer = VaultWriter.open(vaultDir, unlocked, {
+      checkpoint: point => {
+        if (point === 'before-batch-fsync') throw new Error('TEST ONLY stop before the batch fsync');
+      },
+    });
     try {
-      writer.appendBatch([{ type: 'blob', keyId: newKey, plaintext }]);
+      assert.throws(() => writer.appendBatch([{ type: 'blob', keyId: newKey, plaintext }]), /TEST ONLY stop before the batch fsync/u);
     } finally {
       writer.release();
     }
   });
   assert.equal(blobRecords(home).filter(b => b.keyId === newKey).length, 1, 'the orphan exists');
 
-  const result = JSON.parse((await ok([...rekeyArgv(collection), '--json'])).stdout);
+  // The rerun runs inline, on this process's codec: wrap `VaultWriter.open` to pass the writer's existing `checkpoint`
+  // option and record, per writer, every checkpoint it reaches (no hook in src).
+  const reached = [];
+  const realOpen = VaultWriter.open;
+  let writers = 0;
+  VaultWriter.open = (directory, unlocked, options = {}) => {
+    const writer = ++writers;
+    return realOpen.call(VaultWriter, directory, unlocked, {
+      ...options,
+      checkpoint: point => {
+        reached.push({ writer, point });
+        options.checkpoint?.(point);
+      },
+    });
+  };
+  let rerun;
+  try {
+    rerun = await ok([...rekeyArgv(collection), '--json']);
+  } finally {
+    VaultWriter.open = realOpen;
+  }
+  const firstWrite = reached.findIndex(entry => entry.point === 'before-write');
+  assert.ok(firstWrite >= 0, 'the rerun writes a copy');
+  const openSync = reached.findIndex(entry => entry.writer === reached[firstWrite].writer && entry.point === 'after-open-sync');
+  assert.ok(openSync >= 0 && openSync < firstWrite, 'the copy writer syncs the open segment before its first copy write');
+
+  const result = JSON.parse(rerun.stdout);
   assert.equal(result.copied, 3);
   const newItems = itemsUnder(home, collection, newKey);
   const newBlobs = blobRecords(home).filter(b => b.keyId === newKey);
