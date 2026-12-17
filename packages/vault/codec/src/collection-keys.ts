@@ -14,6 +14,11 @@ import type { UnlockedKeyring } from './record-file.ts';
  * NK = HKDF-SHA256(ikm = raw master key, salt = 16 raw vault ID bytes, info = "foundry/collection-key-id/v1"), which is
  * exactly vaultKey(masterKey, vaultId, 'collection-key-id'). No case folding, normalisation or trimming. This rule can
  * never change once real vaults exist.
+ * A-55 (amends A-41, owner decision 2026-12-17, before any real vault): that input is GENERATION 0 of the name.
+ * Generation g >= 1 uses P + "\n" + N + "\n" + decimal(g) (ASCII digits, no leading zeros) under the same NK, HMAC
+ * and truncation. Nothing is stored: the current generation is found by probing the derived IDs for g = 0, 1, 2, ...
+ * under the CURRENT NK while the ID is present in the keyring (any state); the last present one is current, the first
+ * missing one is next. Reserved names (the rule marker) have generation 0 only.
  */
 const ID_LABEL = 'collection-key-id';
 const RESERVED_PREFIX = 'foundry:';
@@ -31,8 +36,15 @@ export interface EnsureCollectionKeysResult {
   created: number;
 }
 
+/**
+ * Every profile label and collection name the codec takes goes through here. A-55 (fix r1): LF (U+000A) is refused, so
+ * a name in the A-41/A-55 ID input never contains LF: the generation 0 input then holds exactly one LF and every
+ * generation >= 1 input exactly two, and no two (name, generation) pairs share an input. Callers refuse control
+ * characters already (profiles `validateCollectionName`).
+ */
 function validText(value: unknown): asserts value is string {
   check(typeof value === 'string' && value.isWellFormed(), 'KEY');
+  check(!value.includes('\n'), 'KEY');
   const size = value.length > MAX_TEXT_BYTES ? MAX_TEXT_BYTES + 1 : Buffer.from(value, 'utf8').length;
   check(size >= 1 && size <= MAX_TEXT_BYTES, 'KEY');
 }
@@ -57,15 +69,65 @@ function validateRequest(profileLabel: unknown, names: unknown): string[] {
   return [...distinct];
 }
 
-function deriveId(nk: Buffer, profileKeyId: string, name: string): string {
-  return createHmac('sha256', nk).update(Buffer.from(profileKeyId + '\n' + name, 'utf8')).digest()
-    .subarray(0, 16).toString('hex');
+function deriveId(nk: Buffer, profileKeyId: string, name: string, generation = 0): string {
+  const input = generation === 0 ? profileKeyId + '\n' + name : profileKeyId + '\n' + name + '\n' + String(generation);
+  return createHmac('sha256', nk).update(Buffer.from(input, 'utf8')).digest().subarray(0, 16).toString('hex');
+}
+
+interface Generations {
+  /** The present IDs of the name, generation 0 first, current last. Empty: generation 0 is absent. */
+  present: string[];
+  /** The first missing ID: generation 0 when `present` is empty, else generation current + 1. */
+  next: string;
 }
 
 /**
- * A-53: the A-41 IDs of (profile key ID, collection name) pairs under one master key, in input order. `rekeyAll` uses
- * it to find each collection's current entry under the old MK and its new ID under the new MK. The name is the entry's
- * collection label (the rule marker's label is its reserved marker name). Zeroes NK; does not touch `masterKey`.
+ * A-55: probe the generations of `name` under `profileKeyId` with the NK given. A present entry at g >= 1 must be a
+ * collection entry of that profile (KEY otherwise), as the callers check for generation 0. Names never contain LF
+ * (`validText`), so a generation's input cannot equal another name's. Reserved names (the rule marker) are probed at
+ * generation 0 only.
+ */
+function probeGenerations(
+  nk: Buffer, byId: ReadonlyMap<string, Entries[number]>, profileKeyId: string, name: string,
+): Generations {
+  const present: string[] = [];
+  for (let generation = 0; generation <= byId.size; generation++) {
+    const id = deriveId(nk, profileKeyId, name, generation);
+    const entry = byId.get(id);
+    if (entry === undefined) return { present, next: id };
+    if (generation > 0) {
+      check(entry.kind === 'collection' && entry.parent === profileKeyId, 'KEY');
+    }
+    present.push(id);
+    if (name.startsWith(RESERVED_PREFIX)) return { present, next: '' };
+  }
+  // Every probed ID present: more generations than entries. Cannot occur in a valid keyring.
+  throw new VaultFormatError('KEY');
+}
+
+/**
+ * A-55 (`rekeyAll`): for each (profile key ID, name) pair, the present generation IDs of the name under `masterKey`
+ * (current last; empty when generation 0 is absent), probed against `entries`. Zeroes NK; does not touch `masterKey`.
+ */
+export function probeCollectionGenerations(
+  masterKey: Buffer, vaultId: string, entries: Entries,
+  pairs: readonly (readonly [profileKeyId: string, name: string])[],
+): string[][] {
+  const byId = new Map(entries.map(entry => [entry.key_id, entry]));
+  const nk = vaultKey(masterKey, vaultId, ID_LABEL);
+  try {
+    return pairs.map(([profileKeyId, name]) => probeGenerations(nk, byId, profileKeyId, name).present);
+  } finally {
+    nk.fill(0);
+  }
+}
+
+/**
+ * A-53: the A-41 IDs (A-55: generation 0) of (profile key ID, collection name) pairs under one master key, in input
+ * order. `rekeyAll` uses it for each current collection's new ID under the NEW MK, where every collection restarts at
+ * generation 0; the current entry under the OLD MK is found by probing its generations (`probeCollectionGenerations`),
+ * and a collection rekey in progress refuses the master rekey. The name is the entry's collection label (the rule
+ * marker's label is its reserved marker name). Zeroes NK; does not touch `masterKey`.
  */
 export function deriveCollectionKeyIds(
   masterKey: Buffer, vaultId: string, pairs: readonly (readonly [profileKeyId: string, name: string])[],
@@ -116,23 +178,41 @@ function refuseErasedNames(names: readonly string[], erased?: ErasedTargets): vo
   for (const name of names) check(!collections.has(name), 'ERASED');
 }
 
+interface Resolved {
+  /** Name -> the CURRENT generation's ID (A-55), or the generation 0 ID for an absent name. */
+  ids: Map<string, string>;
+  /** Name -> its probed generations. */
+  generations: Map<string, Generations>;
+  markerId: string;
+  hasCollections: boolean;
+  absent: string[];
+}
+
 /**
- * Shared checks after the profile is known, in this order: marker rule (KEY), distinct derived IDs including the
- * marker (KEY), then per name in order: destroyed (ERASED), another kind or parent (KEY). Zeroes NK.
+ * Shared checks after the profile is known, in this order: generation probe (KEY, see probeGenerations), marker rule
+ * (KEY), distinct current IDs including the marker (KEY), then per name in order: an entry below the current generation
+ * of another kind or parent (KEY), current generation destroyed (ERASED), current entry of another kind or parent (KEY).
+ * A-55: a destroyed generation below an active current one is a rotated collection, not an erased one. Zeroes NK.
  */
 function resolveNames(
-  entries: Entries, masterKey: Buffer, vaultId: string, profileKeyId: string, names: readonly string[],
-): { ids: Map<string, string>; markerId: string; hasCollections: boolean; absent: string[] } {
+  entries: Entries, masterKey: Buffer, vaultId: string,
+  profileKeyId: string, names: readonly string[],
+): Resolved {
+  const byId = new Map(entries.map(entry => [entry.key_id, entry]));
   const nk = vaultKey(masterKey, vaultId, ID_LABEL);
   let markerId: string;
   const ids = new Map<string, string>();
+  const generations = new Map<string, Generations>();
   try {
     markerId = deriveId(nk, profileKeyId, RULE_MARKER);
-    for (const name of names) ids.set(name, deriveId(nk, profileKeyId, name));
+    for (const name of names) {
+      const probed = probeGenerations(nk, byId, profileKeyId, name);
+      generations.set(name, probed);
+      ids.set(name, probed.present.at(-1) ?? probed.next);
+    }
   } finally {
     nk.fill(0);
   }
-  const byId = new Map(entries.map(entry => [entry.key_id, entry]));
   const hasCollections = entries.some(entry => entry.kind === 'collection' && entry.parent === profileKeyId);
   if (hasCollections) {
     const marker = byId.get(markerId);
@@ -150,10 +230,14 @@ function resolveNames(
       absent.push(name);
       continue;
     }
+    for (const below of generations.get(name)!.present.slice(0, -1)) {
+      const lower = byId.get(below)!;
+      check(lower.kind === 'collection' && lower.parent === profileKeyId, 'KEY');
+    }
     check(entry.state !== 'destroyed', 'ERASED');
     check(entry.kind === 'collection' && entry.parent === profileKeyId, 'KEY');
   }
-  return { ids, markerId, hasCollections, absent };
+  return { ids, generations, markerId, hasCollections, absent };
 }
 
 /**
@@ -188,8 +272,8 @@ export function ensureCollectionKeys(
       do profileKeyId = randomBytes(16).toString('hex'); while (ids.has(profileKeyId));
       additions.push({ key_id: profileKeyId, kind: 'profile', parent: 'master', key: fresh(), label: profileLabel });
     }
-    const { ids, markerId, hasCollections, absent } = resolveNames(entries, unlocked.masterKey, vaultId, profileKeyId,
-      requested);
+    const { ids, markerId, hasCollections, absent } = resolveNames(entries, unlocked.masterKey,
+      vaultId, profileKeyId, requested);
     if (absent.length === 0) {
       syncDirectory(dirname(keyringPath));
     } else {
@@ -213,7 +297,8 @@ export function ensureCollectionKeys(
 
 /**
  * A-41: the ID of the active collection key for `name` in the profile labelled `profileLabel`, or undefined when the
- * profile or the key does not exist yet. Pure: reads no file and does not zero the caller's keys. Destroyed key or
+ * profile or the key does not exist yet. A-55: the CURRENT generation's ID (new writes go there, also while a
+ * collection rekey is in progress). Pure: reads no file and does not zero the caller's keys. Destroyed current key or
  * erased-profile rule: ERASED. Ambiguous label or broken rule marker: KEY. A-48: `erased` as for ensureCollectionKeys
  * (an erased profile or collection is ERASED even while its key is still active).
  */
@@ -226,8 +311,47 @@ export function collectionKeyId(
   const { keyring, labels, masterKey } = unlocked;
   const profileKeyId = findProfile(keyring.keys, labels, profileLabel, erased);
   if (profileKeyId === undefined) return undefined;
-  const { ids, absent } = resolveNames(keyring.keys, masterKey, keyring.vault_id, profileKeyId, [name]);
+  const { ids, absent } = resolveNames(keyring.keys, masterKey, keyring.vault_id, profileKeyId,
+    [name]);
   return absent.length === 0 ? ids.get(name) : undefined;
+}
+
+export interface CollectionGenerations {
+  /** The current generation number (0 before any collection rekey). */
+  current: number;
+  /** The current generation's key ID (the ID `collectionKeyId` returns). */
+  currentKeyId: string;
+  /** IDs of ACTIVE generations below the current one, lowest first. Non-empty: a collection rekey is in progress. */
+  activeBelow: string[];
+}
+
+/**
+ * A-55: the generations of `name` in the profile labelled `profileLabel` under the current master key, or undefined
+ * when the profile or the name has no key yet. Same refusals as `collectionKeyId`. Pure: reads no file and does not
+ * zero the caller's keys.
+ */
+export function collectionGenerations(
+  unlocked: UnlockedKeyring, profileLabel: string, name: string, erased?: ErasedTargets,
+): CollectionGenerations | undefined {
+  validText(profileLabel);
+  validName(name);
+  refuseErasedNames([name], erased);
+  const { keyring, labels, masterKey } = unlocked;
+  const profileKeyId = findProfile(keyring.keys, labels, profileLabel, erased);
+  if (profileKeyId === undefined) return undefined;
+  const { generations } = resolveNames(keyring.keys, masterKey, keyring.vault_id,
+    profileKeyId, [name]);
+  return summarize(keyring.keys, generations.get(name)!.present);
+}
+
+function summarize(entries: Entries, present: readonly string[]): CollectionGenerations | undefined {
+  if (present.length === 0) return undefined;
+  const active = new Set(entries.filter(entry => entry.state === 'active').map(entry => entry.key_id));
+  return {
+    current: present.length - 1,
+    currentKeyId: present.at(-1)!,
+    activeBelow: present.slice(0, -1).filter(id => active.has(id)),
+  };
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -285,7 +409,8 @@ export function assertErasable(target: unknown): asserts target is ErasureTarget
  *   every historical one: `rekeyAll` retains each old current entry with its label), plus `recordedKeyId` only when it
  *   names a DESTROYED collection entry with that parent, plus the entry at the name's A-41 ID when that entry is a
  *   DESTROYED collection entry with that parent (destroyed entries keep no label; listing it again destroys nothing
- *   and keeps a finished erasure listed). An active entry is always resolved strictly by authenticated label. Sorted.
+ *   and keeps a finished erasure listed). A-55: "the name's A-41 ID" means every generation of the name under the
+ *   current NK, so an erase after a collection rekey destroys every generation. An active entry is always resolved strictly by authenticated label. Sorted.
  *   One erasure therefore destroys every ID the collection ever had; no caller may compute erasure IDs any other way.
  *
  * Returns [] when no active profile has the label but some destroyed profile entry exists: a destroyed profile has no
@@ -336,20 +461,23 @@ export function erasureKeyIds(unlocked: UnlockedKeyring, target: ErasureTarget, 
   const recorded = recordedKeyId === undefined ? undefined : entries.find(entry => entry.key_id === recordedKeyId);
   if (recorded !== undefined && recorded.kind === 'collection' && recorded.state === 'destroyed'
     && recorded.parent === profileKeyId) ids.add(recorded.key_id);
-  const derived = derivedCollectionId(unlocked, profileKeyId, name);
-  const atDerived = entries.find(entry => entry.key_id === derived);
-  if (atDerived !== undefined && atDerived.kind === 'collection' && atDerived.state === 'destroyed'
-    && atDerived.parent === profileKeyId) ids.add(derived);
+  // A-55: every generation of the name under the current NK (active generations already match by label above).
+  for (const derived of generationIds(unlocked, profileKeyId, name).present) {
+    const atDerived = entries.find(entry => entry.key_id === derived);
+    if (atDerived !== undefined && atDerived.kind === 'collection' && atDerived.state === 'destroyed'
+      && atDerived.parent === profileKeyId) ids.add(derived);
+  }
   if (ids.size === 0) throw new EraseNotAllowedError('unknown-target');
   return [...ids].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
 }
 
-/** The A-41 ID of `name` under the profile key `profileKeyId` and the CURRENT master key. Reads no entry. */
-function derivedCollectionId(unlocked: UnlockedKeyring, profileKeyId: string, name: string): string {
+/** A-55: the probed generations of `name` under the profile key `profileKeyId` and the CURRENT master key. */
+function generationIds(unlocked: UnlockedKeyring, profileKeyId: string, name: string): Generations {
   const { keyring, masterKey } = unlocked;
+  const byId = new Map(keyring.keys.map(entry => [entry.key_id, entry]));
   const nk = vaultKey(masterKey, keyring.vault_id, ID_LABEL);
   try {
-    return deriveId(nk, profileKeyId, name);
+    return probeGenerations(nk, byId, profileKeyId, name);
   } finally {
     nk.fill(0);
   }
@@ -369,14 +497,15 @@ export function erasureEventKeyId(unlocked: UnlockedKeyring, target: ErasureTarg
     throw error;
   }
   if (target.collection !== undefined) {
-    // A-53 (R36-1): the event names the CURRENT entry, the active entry at the name's A-41 ID, but only when that
-    // entry's label is the name. Otherwise (no current entry: only historical keys, or a foreign label at the derived
+    // A-53 (R36-1): the event names the CURRENT entry, the active entry at the name's A-41 ID (A-55: the current
+    // generation's ID), but only when that entry's label is the name. Otherwise (no current entry: only historical keys, or a foreign label at the derived
     // ID) it names the lowest-sorted matching ID. A non-empty result means one active profile has the label.
     if (ids.length === 0) return undefined;
     const { keyring, labels, collectionLabels } = unlocked;
     const profile = keyring.keys.find(entry => entry.kind === 'profile' && entry.state === 'active'
       && labels.get(entry.key_id) === target.profile)!;
-    const derived = derivedCollectionId(unlocked, profile.key_id, target.collection);
+    const probed = generationIds(unlocked, profile.key_id, target.collection);
+    const derived = probed.present.at(-1) ?? probed.next;
     const current = keyring.keys.find(entry => entry.key_id === derived);
     if (current !== undefined && current.kind === 'collection' && current.state === 'active'
       && current.parent === profile.key_id && collectionLabels.get(derived) === target.collection) return derived;
@@ -436,4 +565,136 @@ export function destroyErasureKeys(
     unlocked.labels.clear();
     unlocked.collectionLabels.clear();
   }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// A-55 (P-2c2a): the two keyring steps of a collection rekey. The copy-forward and the `key.destroyed` event between
+// them belong to the CLI (P-2c2b). Both publish under the rank-5 keyring publish lock (A-51) through publishKeyring.
+
+export interface BeginCollectionRekeyResult {
+  /**
+   * The copy-forward source set: every ACTIVE key of the name's lineage (the `erasureKeyIds` rule for the collection
+   * target) except the new current generation, that is the active generations below it plus every active historical
+   * key from an earlier `rekey --all`. Sorted. `finishCollectionRekey` destroys exactly this set.
+   */
+  oldKeyIds: string[];
+  /** The generation that new writes and copied records go to. */
+  newKeyId: string;
+  /** True when a rekey was already in progress: nothing was written. */
+  resumed: boolean;
+}
+
+export interface FinishCollectionRekeyResult {
+  /** The source set this call found and destroyed (see BeginCollectionRekeyResult.oldKeyIds); [] when not in progress. */
+  keyIds: string[];
+  /** Entries this call changed from active to destroyed (0: nothing to do, no write). */
+  destroyed: number;
+  /** The keyring version after this call: the new version when it published, else the version it read. */
+  version: number;
+}
+
+/**
+ * Validation before any file read: the target must be an erasable collection target (`assertErasable`: the name starts
+ * with `<profile>/`, so the lineage is the one `erasureKeyIds` computes); the bare structural name `system` (A-43) is
+ * refused with KEY (a data collection `<profile>/system` has its own key, R26-6, and may be rekeyed); the reserved
+ * prefix (and so the rule marker) is refused with KEY by `validName`.
+ */
+function validateRekeyTarget(profileLabel: unknown, name: unknown): asserts name is string {
+  validText(profileLabel);
+  validName(name);
+  check(name !== SYSTEM_COLLECTION_NAME, 'KEY');
+  assertErasable({ profile: profileLabel, collection: name });
+}
+
+/** Read and unlock the keyring, resolve the name's generations, run `work`, zero every unlocked key buffer. */
+function withGenerations<T>(
+  keyringPath: string, vaultId: string, credential: Unlock, profileLabel: string, name: string,
+  erased: ErasedTargets | undefined,
+  work: (context: {
+    previous: Buffer; ring: ReturnType<typeof readKeyring>; unlocked: ReturnType<typeof unlockKeyring>;
+    profileKeyId: string; generations: CollectionGenerations; next: string; lineage: string[];
+  }) => T,
+): T {
+  const previous = readFileSync(keyringPath);
+  const ring = readKeyring(previous, vaultId);
+  const unlocked = unlockKeyring(ring, credential);
+  try {
+    const profileKeyId = findProfile(ring.keys, unlocked.labels, profileLabel, erased);
+    check(profileKeyId !== undefined, 'KEY');
+    const { generations: probed } = resolveNames(ring.keys, unlocked.masterKey, vaultId,
+      profileKeyId, [name]);
+    const { present, next } = probed.get(name)!;
+    const generations = summarize(ring.keys, present);
+    check(generations !== undefined, 'KEY');
+    // The name's ACTIVE lineage, from the one lineage rule (A-48/A-53/A-55): every generation and every historical key.
+    const active = new Set(ring.keys.filter(entry => entry.state === 'active').map(entry => entry.key_id));
+    const lineage = erasureKeyIds(unlocked, { profile: profileLabel, collection: name }).filter(id => active.has(id));
+    return work({ previous, ring, unlocked, profileKeyId, generations, next, lineage });
+  } finally {
+    for (const key of unlocked.keys.values()) key.fill(0);
+    unlocked.masterKey.fill(0);
+    unlocked.labels.clear();
+    unlocked.collectionLabels.clear();
+  }
+}
+
+/**
+ * A-55 step 1 of a collection rekey: publish generation current + 1 ACTIVE beside the current one (random 32-byte key,
+ * label = name, ONE keyring publish). Already in progress (an active generation below the current one): resume, return
+ * the current generation unchanged and write nothing. `oldKeyIds` is the copy-forward source set: the whole active
+ * lineage of the name except the new current generation. Refusals, nothing written: unknown profile or name (KEY), the
+ * bare `system` collection or a reserved name (KEY), an erased profile or collection (ERASED, `erased` before any file
+ * read as for ensureCollectionKeys, and a destroyed current generation). Never creates a profile. The caller holds the
+ * vault writer lock. Every unlocked key buffer is zeroed before return.
+ */
+export function beginCollectionRekey(
+  keyringPath: string, vaultId: string, credential: Unlock, profileLabel: string, name: string, erased?: ErasedTargets,
+): BeginCollectionRekeyResult {
+  validateRekeyTarget(profileLabel, name);
+  check(!erased?.profiles?.has(profileLabel), 'ERASED');
+  refuseErasedNames([name], erased);
+  return withGenerations(keyringPath, vaultId, credential, profileLabel, name, erased,
+    ({ previous, ring, unlocked, profileKeyId, generations, next, lineage }) => {
+      if (generations.activeBelow.length > 0) {
+        syncDirectory(dirname(keyringPath));
+        const oldKeyIds = lineage.filter(id => id !== generations.currentKeyId);
+        return { oldKeyIds, newKeyId: generations.currentKeyId, resumed: true };
+      }
+      const key = randomBytes(32);
+      try {
+        publishKeyring(keyringPath, appendKeyringEntries(ring, unlocked.masterKey, unlocked.keys,
+          [{ key_id: next, kind: 'collection', parent: profileKeyId, key, label: name }]), previous);
+      } finally {
+        key.fill(0);
+      }
+      return { oldKeyIds: lineage, newKeyId: next, resumed: false };
+    });
+}
+
+/**
+ * A-55 last keyring step of a collection rekey: while a rekey is in progress (an active generation below the current
+ * one), destroy the copy-forward source set (`beginCollectionRekey`'s `oldKeyIds`: the whole active lineage of the name
+ * except the current generation, historical keys from an earlier `rekey --all` included) in ONE keyring publish
+ * (destroyKeyringEntries + publishKeyring, as destroyErasureKeys). Afterwards the name has exactly one active key, the
+ * current generation, and is not erased. Not in progress: no write (directory sync only), so a repeated call is a
+ * no-op, and a finish without a begin never destroys a historical key whose records were not copied. Same refusals as
+ * beginCollectionRekey; a destroyed current generation is ERASED. The `key.destroyed` event (system key) is the
+ * caller's, written before this call (A-48 order). The caller holds the vault writer lock. Every unlocked key buffer
+ * is zeroed before return.
+ */
+export function finishCollectionRekey(
+  keyringPath: string, vaultId: string, credential: Unlock, profileLabel: string, name: string,
+): FinishCollectionRekeyResult {
+  validateRekeyTarget(profileLabel, name);
+  return withGenerations(keyringPath, vaultId, credential, profileLabel, name, undefined,
+    ({ previous, ring, unlocked, generations, lineage }) => {
+      const keyIds = generations.activeBelow.length > 0 ? lineage.filter(id => id !== generations.currentKeyId) : [];
+      const next = destroyKeyringEntries(ring, unlocked.masterKey, keyIds);
+      if (next === undefined) {
+        syncDirectory(dirname(keyringPath));
+        return { keyIds, destroyed: 0, version: ring.version };
+      }
+      publishKeyring(keyringPath, next, previous);
+      return { keyIds, destroyed: keyIds.length, version: ring.version + 1 };
+    });
 }

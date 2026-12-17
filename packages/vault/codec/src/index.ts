@@ -25,11 +25,12 @@ export { openVaultReplay } from './vault-replay.ts';
 export type { CaptureOptions, ReplayLocation, ReplayOptions, VaultReplayItem } from './vault-replay.ts';
 export { retireIndexKey, stageIndexKey } from './index-keys.ts';
 export {
-  assertErasable, collectionKeyId, destroyErasureKeys, ensureCollectionKeys, EraseNotAllowedError, erasureEventKeyId, erasureKeyIds,
-  OWNER_PROFILE_LABEL, SYSTEM_COLLECTION_NAME,
+  assertErasable, beginCollectionRekey, collectionGenerations, collectionKeyId, destroyErasureKeys, ensureCollectionKeys,
+  EraseNotAllowedError, erasureEventKeyId, erasureKeyIds, finishCollectionRekey, OWNER_PROFILE_LABEL, SYSTEM_COLLECTION_NAME,
 } from './collection-keys.ts';
 export type {
-  DestroyErasureKeysResult, EnsureCollectionKeysResult, EraseRefusal, ErasedTargets, ErasureTarget,
+  BeginCollectionRekeyResult, CollectionGenerations, DestroyErasureKeysResult, EnsureCollectionKeysResult, EraseRefusal,
+  ErasedTargets, ErasureTarget, FinishCollectionRekeyResult,
 } from './collection-keys.ts';
 // P-3 (second copy, anchor, ISO export, reminders) is the separate entry `vault/second-copy` (second-copy-index.ts),
 // so commands without a second copy load none of it (R18-8 D2).
