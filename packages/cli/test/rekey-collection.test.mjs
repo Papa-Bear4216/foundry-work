@@ -355,8 +355,12 @@ test('test 5, in progress: vault rekey --all refuses with the line and changes n
 test('ruling (i): collection erase mid-rekey erases every generation; the rerun is refused ERASED', async t => {
   const h = await rekeyHome(t);
   await h.run(rekeyArgv(h.collection), { hooks: crashAt('after-copy') });
+  // Fix r2 (m5): the two active generations, captured before the erase; exactly those are destroyed by it.
+  const active = lineage(h.home, h.collection).filter(k => k.state === 'active').map(k => k.id);
+  assert.equal(active.length, 2);
   await h.ok(['collection', 'erase', h.collection, '--confirm', h.collection]);
-  assert.ok(lineage(h.home, h.collection).every(k => k.state === 'destroyed'), 'both generations destroyed');
+  const states = keyStates(h.home);
+  for (const id of active) assert.equal(states[id], 'destroyed', 'each active generation is destroyed');
   const rerun = await h.run(rekeyArgv(h.collection));
   assert.equal(rerun.code, 2);
   assert.match(rerun.stderr, /\[ERASED\]/u);
@@ -368,16 +372,20 @@ test('ruling (i): collection erase mid-rekey erases every generation; the rerun 
 
 test('ruling (ii), fix r1: redact is refused while a collection rekey is unfinished; after it, redact of the copy works', async t => {
   for (const point of ['after-begin', 'after-copy']) {
-    const h = await rekeyHome(t);
+    const h = await rekeyHome(t, { partner: true });
     const seqA = await h.seqOf(WORDS.a);
+    const seqPartner = await h.seqOf(PARTNER_WORD);
     await h.run(rekeyArgv(h.collection), { hooks: crashAt(point) });
     const vaultDir = join(h.home, 'vault');
     const before = snapshot(vaultDir);
-    const refused = await h.run(redactArgv([seqA]));
-    assert.equal(refused.code, 2, `${point}: ${refused.stderr}`);
-    assert.match(refused.stderr, /\[REKEY_IN_PROGRESS\]/u);
-    assert.match(refused.stderr, IN_PROGRESS);
-    assert.doesNotMatch(refused.stderr, new RegExp(h.collection.replace(/\//gu, '\\/'), 'u'), 'the name is not printed');
+    // Fix r2 (m5): an item of the rekeyed collection AND an item of a different collection are both refused.
+    for (const seq of [seqA, seqPartner]) {
+      const refused = await h.run(redactArgv([seq]));
+      assert.equal(refused.code, 2, `${point}: ${refused.stderr}`);
+      assert.match(refused.stderr, /\[REKEY_IN_PROGRESS\]/u);
+      assert.match(refused.stderr, IN_PROGRESS);
+      assert.doesNotMatch(refused.stderr, new RegExp(h.collection.replace(/\//gu, '\\/'), 'u'), 'the name is not printed');
+    }
     assert.deepEqual(snapshot(vaultDir), before, `${point}: keyring and log unchanged`);
     await h.ok(rekeyArgv(h.collection));
     const copyA = await h.seqOf(WORDS.a);
@@ -606,16 +614,17 @@ test('B2, fix r1: a kept item whose bytes are redacted is not copied; no blob wi
   const hits = async word => JSON.parse((await ok(['search', word, '--json'])).stdout).results;
   await ok(['profile', 'add', 'me']);
   const same = message(5201, 'Same', `Text ${WORDS.a}.`);
-  await ok(['import', await mailArchive(dir, 'shared.zip', [same, same, message(5202, 'Other', `Text ${WORDS.b}.`)])]);
+  // Fix r2 (M3): four items share the redacted bytes, so a rotation skips several (one by sequence, three by tombstone).
+  await ok(['import', await mailArchive(dir, 'shared.zip', [same, same, same, same, message(5202, 'Other', `Text ${WORDS.b}.`)])]);
   const collection = events(home).events.find(e => e.kind === 'item.imported').collection;
   const oldKey = lineage(home, collection)[0].id;
   const oldItems = itemsUnder(home, collection, oldKey);
   const counts = new Map();
   for (const e of oldItems) counts.set(e.body.blob, (counts.get(e.body.blob) ?? 0) + 1);
-  const sharedBlob = [...counts].find(([, n]) => n === 2)[0];
+  const sharedBlob = [...counts].find(([, n]) => n === 4)[0];
   const seqX = oldItems.find(e => e.body.blob === sharedBlob).seq;
   const redactedBytes = blobBytes(home, blobRecords(home).find(b => b.keyId === oldKey && b.blobId === sharedBlob).location);
-  // Redact one of the two items: the tombstone hides both (same bytes); the other stays a kept, unredacted event.
+  // Redact one of the four items: the tombstone hides all four (same bytes); the other three stay kept, unredacted events.
   await ok(redactArgv([seqX]));
   assert.equal((await hits(WORDS.a)).length, 0);
 

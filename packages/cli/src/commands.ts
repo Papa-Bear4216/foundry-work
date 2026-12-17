@@ -883,6 +883,18 @@ function rekeyWorkList(
   }
 }
 
+/**
+ * Fix r2 (M3): wipe an item's plaintext and, when it owns its whole backing store of 64 KiB or more (the codec's rule
+ * for its own large buffers), detach that store at once, so no large allocation waits for a collection. Used on the
+ * copy path and the tombstone-skip path alike.
+ */
+function releasePlaintext(plaintext: Buffer): void {
+  plaintext.fill(0);
+  if (plaintext.length >= 64 * 1024 && plaintext.byteOffset === 0 && plaintext.length === plaintext.buffer.byteLength) {
+    plaintext.buffer.transfer(0);
+  }
+}
+
 /** B2 (fix r1): the importer's A-49 redaction check, reused (`tombstoneDigest` over the index's tombstone set). */
 interface RekeyTombstones {
   readonly key: Uint8Array;
@@ -925,26 +937,30 @@ function copyForward(
         throw new CliError('INTERNAL', 'a source event changed during the rekey');
       }
       const plaintext = vault.readVaultRecord(directory, item.blob!, unlocked).plaintext;
+      const large = plaintext.length >= 1024 * 1024;
       try {
-        if (tombstones.set.size > 0 && tombstones.set.has(importers.tombstoneDigest(tombstones.key, plaintext))) continue;
-        const blob = vault.blobId(idKey, plaintext);
-        writer.appendBatch([{ type: 'blob', keyId: newKeyId, plaintext }]);
-        writer.appendBatch([{
-          type: 'event', keyId: newKeyId,
-          event: {
-            ...event,
-            body: {
-              ...body, blob,
-              item_key: importers.computeItemKey(event.profile, event.collection, event.source, body.path, blob),
-              rekeyed_from: item.seq,
+        // B2: the importer's A-49 check; a match is skipped, and its buffer is released like a copied one (fix r2, M3).
+        const redacted = tombstones.set.size > 0 && tombstones.set.has(importers.tombstoneDigest(tombstones.key, plaintext));
+        if (!redacted) {
+          const blob = vault.blobId(idKey, plaintext);
+          writer.appendBatch([{ type: 'blob', keyId: newKeyId, plaintext }]);
+          writer.appendBatch([{
+            type: 'event', keyId: newKeyId,
+            event: {
+              ...event,
+              body: {
+                ...body, blob,
+                item_key: importers.computeItemKey(event.profile, event.collection, event.source, body.path, blob),
+                rekeyed_from: item.seq,
+              },
             },
-          },
-        }]);
-        copied++;
+          }]);
+          copied++;
+        }
       } finally {
-        plaintext.fill(0);
+        releasePlaintext(plaintext);
       }
-      if (++sinceCollect >= REKEY_GC_EVERY_ITEMS || plaintext.length >= 1024 * 1024) {
+      if (++sinceCollect >= REKEY_GC_EVERY_ITEMS || large) {
         sinceCollect = 0;
         maybeCollectGarbage();
       }
@@ -1073,6 +1089,10 @@ async function rekeyCollectionCommand(ctx: Context, name: string): Promise<void>
       const systemKeyId = vault.collectionKeyId(second, PROFILE, 'system', { profiles: new Set<string>() });
       if (systemKeyId === undefined) throw new CliError('INTERNAL', 'the owner profile has no system key');
       const opened = writer = vault.VaultWriter.open(dir, second);
+      // Fix r2 (B1): the writer's recovery fsyncs only the open tails it truncates, so a complete blob an interrupted
+      // run wrote may not be durable yet, and the writer reuses it without syncing (its dirty set stays empty). Make
+      // every record of the open segment durable once, before any copy event can rely on such a blob.
+      opened.syncOpen();
       const tombstoneKey = vault.tombstoneKey(second);
       try {
         copied = copyForward(vault, importers, opened, dir, second, id, newKeyId, planned.list.work,

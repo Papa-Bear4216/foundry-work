@@ -158,9 +158,10 @@ export const REDACT_REFUSALS: Readonly<Record<string, string>> = {
  */
 export const REDACT_LIMITS: readonly string[] = [
   'Limits of this redaction:',
-  '1. The item is hidden now and removed from the index. The encrypted original stays in the vault, and in every'
-    + ' second copy, until `foundry vault rekey <collection>` copies the rest of its collection to a new key and destroys'
-    + ' the old key. Items of that collection with the same bytes are not copied either, so they become unreadable too.'
+  '1. The item is hidden now and removed from the index. The encrypted original stays readable in the working vault'
+    + ' until `foundry vault rekey <collection>` copies the rest of its collection to a new key and destroys the old key,'
+    + ' and on each second copy until that copy\'s next `foundry vault seal` after the rekey. Items of that collection'
+    + ' with the same bytes are not copied either. The ciphertext stays on disk; only the key is destroyed.'
     + ' `foundry vault rekey --all` keeps the old key.',
   '2. The redaction keeps a keyed fingerprint (tombstone) of the original bytes, so the same bytes are refused at every'
     + ' later import, under any file name or collection. The trade: the vault\'s owner can later confirm that a given'

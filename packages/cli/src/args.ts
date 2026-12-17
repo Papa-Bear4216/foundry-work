@@ -519,6 +519,7 @@ Commands:
                                             erased profile (or its erased collections) that can be redacted.
   vault verify                             Check the vault without a key.
   vault reset-passphrase                    Set a new passphrase with the recovery key.
+  vault rekey <profile>/<name>              Copy one collection to a new key and destroy its old keys.
   vault rekey --all                         Rotate every key and issue a new recovery key.
   index rebuild                             Build a new index from the vault.
   vault copy init <folder>                  Prepare a second-copy folder on an external drive.
@@ -557,7 +558,8 @@ terminal prompt, or from stdin with --passphrase-stdin / --recovery-key-stdin.
     + '  With a collection: copies its items to a new collection key, destroys the old key, and updates the index.\n'
     + '  Only the current passphrase or recovery key is read. If it stops with an error before the old key is\n'
     + '  destroyed, run the same command again to finish it. If it says the key is already rotated, run\n'
-    + '  `foundry index rebuild` instead; a run after that starts a new rotation (nothing is lost).\n'
+    + '  `foundry index rebuild` and do not run the rekey again. If the process was killed before that line could be\n'
+    + '  printed, running the command again can start another rotation; nothing is lost.\n'
     + '  With --all: rotates the master key, profile keys, collection keys and the index key,\n'
     + '  rebuilds the index, and prints a new recovery key once, like init.\n'
     + '  With both stdin flags, line 1 is the current recovery key and line 2 the new passphrase.\n'
@@ -599,7 +601,9 @@ terminal prompt, or from stdin with --passphrase-stdin / --recovery-key-stdin.
     + '  imported again under any name or collection. Identical bytes elsewhere in the vault are hidden too. Then the\n'
     + '  index is rebuilt. A consent record or a custom collection name can be redacted only after its profile or\n'
     + '  collection was erased. The output shows three states: hidden, removed from the index, and key destroyed\n'
-    + '  (not yet: the encrypted original stays in the vault until `foundry vault rekey`). If the command stops, run it again.\n',
+    + '  (not yet: the original stays readable in the vault until `foundry vault rekey <collection>`, and on each\n'
+    + '  second copy until that copy\'s next `foundry vault seal` after the rekey; the ciphertext stays on disk).\n'
+    + '  Refused while a collection rekey is unfinished. If the command stops, run it again.\n',
   'redact status': 'Usage: foundry redact status <seq> [--json] [--passphrase-stdin | --recovery-key-stdin]\n'
     + '  Shows hidden, removed from the index, and key destroyed, without changing anything.\n',
   'redact candidates': 'Usage: foundry redact candidates <profile> [--reveal] [--json]\n'
