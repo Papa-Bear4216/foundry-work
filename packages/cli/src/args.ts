@@ -406,6 +406,8 @@ export function parseCommandLine(argv: readonly string[], env: Readonly<Record<s
     if ((values.all === true) === (rekeyCollection !== undefined) || positionals.length > spec.words + 1) {
       throw usage(REKEY_USAGE);
     }
+    // B5 (fix r1): an empty or whitespace-only operand names no collection (refused before any prompt).
+    if (rekeyCollection !== undefined && rekeyCollection.trim() === '') throw usage(REKEY_USAGE);
     if (rekeyCollection !== undefined && values['passphrase-stdin'] === true && values['recovery-key-stdin'] === true) {
       throw usage('give either --passphrase-stdin or --recovery-key-stdin, not both');
     }
@@ -553,7 +555,9 @@ terminal prompt, or from stdin with --passphrase-stdin / --recovery-key-stdin.
   'vault rekey': 'Usage: foundry vault rekey <profile>/<name> [--json] [--passphrase-stdin | --recovery-key-stdin]\n'
     + '       foundry vault rekey --all [--passphrase-stdin] [--recovery-key-stdin] [--json]\n'
     + '  With a collection: copies its items to a new collection key, destroys the old key, and updates the index.\n'
-    + '  Only the current passphrase or recovery key is read. If it stops, run the same command again to finish it.\n'
+    + '  Only the current passphrase or recovery key is read. If it stops with an error before the old key is\n'
+    + '  destroyed, run the same command again to finish it. If it says the key is already rotated, run\n'
+    + '  `foundry index rebuild` instead; a run after that starts a new rotation (nothing is lost).\n'
     + '  With --all: rotates the master key, profile keys, collection keys and the index key,\n'
     + '  rebuilds the index, and prints a new recovery key once, like init.\n'
     + '  With both stdin flags, line 1 is the current recovery key and line 2 the new passphrase.\n'

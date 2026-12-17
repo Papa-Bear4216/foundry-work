@@ -372,12 +372,20 @@ keyring MAC. The rewrite can use the current passphrase to unlock MK and needs n
   historical. Each current collection, the rule marker included, gets a new key under the
   generation 0 ID the rule gives for its name under the new MK, so collection bindings
   keep working after the rekey and every collection restarts at generation 0. A rekey is
-  refused (`KEY`) while a collection rekey is in progress (an active generation below the
-  current one): that state would be lost, because probing restarts at generation 0. The index must be rebuilt under the
+  refused while a collection rekey is in progress (an active generation below the
+  current one; the command line refuses with `REKEY_IN_PROGRESS` before the library, which
+  refuses with `KEY`): that state would be lost, because probing restarts at generation 0. The index must be rebuilt under the
   new index key. Sealed segments stay byte-identical. It preserves the vault signing key
   and printed anchor, and so the tombstone key (5.7). See A-53 in DECISIONS.md. If
   the signing key may be compromised, create a new vault and import the old vault's
   contents. The new vault has its own vault ID, signing key and printed anchor.
+- `foundry vault rekey <profile>/<name>` rotates one collection key (A-56): it copies the
+  kept items under a new generation, records `key.destroyed`, and destroys every older key
+  of that name, the historical keys `--all` kept included. Redacted bytes are not copied,
+  including the same bytes in a kept item, so they become unreadable. It never touches
+  `me`/`system` (consent records and collection bindings). `--all` keeps the old collection
+  keys as historical keys, so `--all` alone makes no stored item unreadable. `foundry redact` and `vault rekey --all` are
+  refused while a collection rekey is unfinished.
 
 ### 5.4 Keyring file
 
@@ -540,7 +548,7 @@ Append-only storage and "delete my data" are reconciled by destroying keys.
 |---|---|---|
 | Erase a profile | Destroy the profile key and all its collection keys in the keyring; append `key.destroyed`; purge the profile's rows from the index and vacuum | Every copy of that data, sealed or not, is unreadable once every keyring copy is updated |
 | Erase a collection | Same, for every key of the collection's lineage (its current key and every historical key a rekey kept) | Same, narrower |
-| Erase one item | Append `redaction.applied` (hidden from all projections at once). Physical removal needs `foundry vault rekey <collection>`: remaining items are re-encrypted under a new collection key into new segments and the old key is destroyed | Hidden immediately; unreadable after the re-key |
+| Erase one item | Append `redaction.applied` (hidden from all projections at once). Physical removal needs `foundry vault rekey <collection>`: remaining items are re-encrypted under a new collection key into new segments and the old key is destroyed; items with the redacted bytes are not copied | Hidden immediately; unreadable after the collection re-key (also the same bytes in another item of that collection). `vault rekey --all` keeps the old key. A redacted consent record or collection name under `me`/`system` stays readable: no collection re-key touches `system` |
 
 Order of operations. Each step is durable before the next starts, and an interrupted
 erasure resumes from the first step not yet recorded:

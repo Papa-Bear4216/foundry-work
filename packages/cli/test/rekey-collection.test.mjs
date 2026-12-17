@@ -5,7 +5,9 @@ import assert from 'node:assert/strict';
 import { Buffer } from 'node:buffer';
 import { createHash } from 'node:crypto';
 import { readdirSync, readFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
 import { join, relative } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import { decodeKeyring, decodeVaultMetadata, ensureCollectionKeys, erasureKeyIds, openVaultReplay, VaultWriter } from 'vault';
 import { syntheticEmail, writeZipArchive } from 'importers/fixtures';
@@ -76,7 +78,7 @@ function events(home, passphrase = PASSPHRASE) {
   try {
     for (const entry of source.replay()) {
       if (entry.type === 'event') {
-        out.push({ seq: entry.seq, kind: entry.event.kind, keyId: entry.keyId, collection: entry.event.collection, body: entry.event.body });
+        out.push({ seq: entry.seq, kind: entry.event.kind, keyId: entry.keyId, collection: entry.event.collection, body: entry.event.body, event: entry.event });
       } else if (entry.type === 'skipped' && entry.recordType === 'event') skipped++;
     }
   } finally {
@@ -192,6 +194,22 @@ test('vault rekey parse: a collection or --all, exactly one; one credential for 
   assert.equal(parsed.rekeyCollection, 'me/a/2023');
   assert.equal(parsed.timeoutSeconds, 21600);
   assert.equal(parseCommandLine(['vault', 'rekey', '--all'], {}).rekeyCollection, undefined);
+  // B5 (fix r1): an empty or whitespace-only operand is a usage error at parse time.
+  for (const operand of ['', ' ', '\t \t']) {
+    assert.throws(() => parseCommandLine(['vault', 'rekey', operand], {}),
+      error => error.code === 'USAGE' && error.exit === 1 && usageLine.test(error.message), JSON.stringify(operand));
+  }
+});
+
+test('B5: vault rekey "" exits 1 before any prompt or credential', async t => {
+  const dir = scratch(t, 'foundry-rekey-collection-');
+  const { home } = await initVault(dir);
+  for (const operand of ['', '   ']) {
+    const result = await runInline(dir, ['vault', 'rekey', operand, '--vault', home, '--passphrase-stdin'], { stdin: `${PASSPHRASE}\n` });
+    assert.equal(result.code, 1, result.stderr);
+    assert.match(result.stderr, /give one collection/u);
+    assert.equal(result.kdf, 0, 'no credential is read');
+  }
 });
 
 test('test 1, happy path: every item found once, old key destroyed, not erased, same archive stores 0', async t => {
@@ -201,6 +219,7 @@ test('test 1, happy path: every item found once, old key destroyed, not erased, 
   const oldKey = before[0].id;
   const oldSeqs = itemsUnder(h.home, h.collection, oldKey).map(e => e.seq);
   assert.equal(oldSeqs.length, 3);
+  const sourceEvents = new Map(itemsUnder(h.home, h.collection, oldKey).map(e => [e.seq, e.event]));
 
   const result = await h.ok([...rekeyArgv(h.collection), '--json']);
   assert.equal(result.kdf, 1, 'only the current credential is read');
@@ -214,6 +233,17 @@ test('test 1, happy path: every item found once, old key destroyed, not erased, 
   assert.equal(active.length, 1, 'exactly one active key: the new generation');
   const copies = itemsUnder(h.home, h.collection, active[0].id);
   assert.deepEqual(copies.map(e => e.body.rekeyed_from).sort((x, y) => x - y), oldSeqs);
+  // M8 (fix r1): a copy keeps the original top-level fields (ts included) and every body field but the three it sets.
+  for (const copy of copies) {
+    const { seq: _copySeq, body: copyBody, ...copyTop } = copy.event;
+    const source = sourceEvents.get(copy.body.rekeyed_from);
+    const { seq: _sourceSeq, body: sourceBody, ...sourceTop } = source;
+    assert.deepEqual(copyTop, sourceTop, 'top-level fields (ts, kind, profile, collection, sensitivity, source, tags) unchanged');
+    const { blob: _b1, item_key: _k1, rekeyed_from: _r, ...copyRest } = copyBody;
+    const { blob: _b2, item_key: _k2, ...sourceRest } = sourceBody;
+    assert.deepEqual(copyRest, sourceRest, 'other body fields unchanged');
+    assert.notEqual(copyBody.blob, sourceBody.blob, 'the blob ID is keyed by the new collection key');
+  }
   for (const word of Object.values(WORDS)) {
     const seq = await h.seqOf(word);
     assert.ok(copies.some(e => e.seq === seq), `${word} is found as its copy`);
@@ -267,6 +297,12 @@ test('test 3, crash after the copy before the destroy: each item found once; a r
   assert.doesNotMatch(crashed.stderr, /do not run the rekey again/u, 'no finished-guidance before the destroy');
   const mid = lineage(h.home, h.collection);
   assert.equal(mid.filter(k => k.state === 'active').length, 2, 'old and new generation active');
+  // M8 (fix r1): the copies are durable before the rerun, each with its blob record under the new key.
+  const midKey = mid.find(k => k.state === 'active' && k.id !== oldKey).id;
+  const durable = itemsUnder(h.home, h.collection, midKey);
+  assert.equal(durable.length, 3, 'three copy events are durable before the rerun');
+  const midBlobs = new Set(blobRecords(h.home).filter(b => b.keyId === midKey).map(b => b.blobId));
+  for (const copy of durable) assert.ok(midBlobs.has(copy.body.blob), 'each copy event has its blob record');
   for (const word of Object.values(WORDS)) assert.equal((await h.hits(word)).length, 1, `${word} once in the crash window`);
   // The full rebuild goes through the same R-D3b branch as the incremental update.
   await h.ok(['index', 'rebuild']);
@@ -286,6 +322,10 @@ test('test 4, crash after key.destroyed before finish: a rerun finishes; nothing
   const crashed = await h.run(rekeyArgv(h.collection), { hooks: crashAt('after-event') });
   assert.equal(crashed.code, 2, crashed.stderr);
   assert.equal(keyStates(h.home)[oldKey], 'active', 'the event exists, the key is not destroyed yet');
+  // M8 (fix r1): before the rerun, exactly one `key.destroyed` event, under me/system, with the body `{ key_id }`.
+  const early = events(h.home).events.filter(e => e.kind === 'key.destroyed');
+  assert.deepEqual(early.map(e => ({ profile: e.event.profile, collection: e.collection, body: e.body })),
+    [{ profile: 'me', collection: 'system', body: { key_id: oldKey } }]);
   for (const word of Object.values(WORDS)) assert.equal((await h.hits(word)).length, 1, `${word} once before finish`);
   await assertNotErased(h);
 
@@ -326,22 +366,27 @@ test('ruling (i): collection erase mid-rekey erases every generation; the rerun 
     'no item event of the collection replays');
 });
 
-test('ruling (ii): redact a source item mid-rekey (before and after its copy); the rerun finishes, the item stays hidden', async t => {
+test('ruling (ii), fix r1: redact is refused while a collection rekey is unfinished; after it, redact of the copy works', async t => {
   for (const point of ['after-begin', 'after-copy']) {
     const h = await rekeyHome(t);
     const seqA = await h.seqOf(WORDS.a);
     await h.run(rekeyArgv(h.collection), { hooks: crashAt(point) });
-    await h.ok(redactArgv([seqA]));
-    assert.equal((await h.hits(WORDS.a)).length, 0, `${point}: hidden after the redaction`);
-    const rerun = JSON.parse((await h.ok([...rekeyArgv(h.collection), '--json'])).stdout);
-    assert.equal(rerun.copied, point === 'after-begin' ? 2 : 3, `${point}: a redacted source is copied only if it was before`);
-    assert.equal((await h.hits(WORDS.a)).length, 0, `${point}: still hidden after the rekey`);
+    const vaultDir = join(h.home, 'vault');
+    const before = snapshot(vaultDir);
+    const refused = await h.run(redactArgv([seqA]));
+    assert.equal(refused.code, 2, `${point}: ${refused.stderr}`);
+    assert.match(refused.stderr, /\[REKEY_IN_PROGRESS\]/u);
+    assert.match(refused.stderr, IN_PROGRESS);
+    assert.doesNotMatch(refused.stderr, new RegExp(h.collection.replace(/\//gu, '\\/'), 'u'), 'the name is not printed');
+    assert.deepEqual(snapshot(vaultDir), before, `${point}: keyring and log unchanged`);
+    await h.ok(rekeyArgv(h.collection));
+    const copyA = await h.seqOf(WORDS.a);
+    assert.notEqual(copyA, seqA);
+    await h.ok(redactArgv([copyA]));
+    assert.equal((await h.hits(WORDS.a)).length, 0, `${point}: the redacted copy is hidden`);
     for (const word of [WORDS.b, WORDS.c]) assert.equal((await h.hits(word)).length, 1);
-    const status = JSON.parse((await h.ok(['redact', 'status', String(seqA), '--json'])).stdout);
+    const status = JSON.parse((await h.ok(['redact', 'status', String(copyA), '--json'])).stdout);
     assert.equal(status.hidden, true, `${point}: redact status`);
-    assert.equal(status.removedFromIndex, true, `${point}: removed from the index`);
-    assert.equal(status.itemsHidden, null, `${point}: the original can no longer be read`);
-    assert.ok(lineage(h.home, h.collection).filter(k => k.state === 'active').length === 1);
   }
 });
 
@@ -496,4 +541,137 @@ test('fixed rule 1: rekeyed_from in another collection is ignored; the named ite
   assert.equal((await h.hits('zarvelquin')).length, 1, 'the foreign event projects as a normal item');
   await h.ok(['index', 'rebuild']);
   assert.equal(await h.seqOf(WORDS.b), seqB, 'also after a full rebuild');
+});
+
+/** Plant records with the public vault writer (a test-only stand-in for damage or an older record shape). */
+function plant(home, items) {
+  const vaultDir = join(home, 'vault');
+  return withKeyring(home, PASSPHRASE, unlocked => {
+    const writer = VaultWriter.open(vaultDir, unlocked);
+    try {
+      return items.map(item => writer.appendBatch([item])[0]);
+    } finally {
+      writer.release();
+    }
+  });
+}
+
+const plantedEvent = (collection, body) => ({
+  ts: '2026-12-17T00:00:00Z', kind: 'item.imported', profile: 'me', collection, sensitivity: 'personal',
+  source: 'test-only', tags: [], body,
+});
+
+/** The plaintext of one blob record. */
+function blobBytes(home, location) {
+  const source = openVaultReplay(join(home, 'vault'), { passphrase: PASSPHRASE });
+  try {
+    return Buffer.concat([...source.streamBlob(location)]);
+  } finally {
+    source.close();
+  }
+}
+
+test('B1, fix r1: a copy event whose blob is missing refuses as damaged before any destroy; nothing changes', async t => {
+  const h = await rekeyHome(t);
+  const oldKey = lineage(h.home, h.collection)[0].id;
+  const seqA = await h.seqOf(WORDS.a);
+  await h.run(rekeyArgv(h.collection), { hooks: crashAt('after-begin') });
+  const newKey = lineage(h.home, h.collection).find(k => k.state === 'active' && k.id !== oldKey).id;
+  plant(h.home, [{
+    type: 'event', keyId: newKey,
+    event: plantedEvent(h.collection, {
+      blob: 'b'.repeat(64), path: 'test-only.txt', mime: 'text/plain', size: 1, item_key: 'c'.repeat(64), rekeyed_from: seqA,
+    }),
+  }]);
+  const vaultDir = join(h.home, 'vault');
+  const before = snapshot(vaultDir);
+  const refused = await h.run(rekeyArgv(h.collection));
+  assert.equal(refused.code, 2, refused.stderr);
+  assert.match(refused.stderr, /\[VAULT_DAMAGED\]/u);
+  assert.match(refused.stderr, /the old key is kept and nothing was destroyed/u);
+  assert.deepEqual(snapshot(vaultDir), before, 'keyring and log unchanged');
+  assert.equal(keyStates(h.home)[oldKey], 'active');
+  assert.equal(events(h.home).events.filter(e => e.kind === 'key.destroyed').length, 0);
+});
+
+test('B2, fix r1: a kept item whose bytes are redacted is not copied; no blob with those bytes under the new key', async t => {
+  const dir = scratch(t, 'foundry-rekey-collection-');
+  const { home } = await initVault(dir);
+  const run = argv => runInline(dir, [...argv, '--vault', home, '--passphrase-stdin'], { stdin: `${PASSPHRASE}\n` });
+  const ok = async argv => {
+    const result = await run(argv);
+    assert.equal(result.code, 0, `${argv.join(' ')}: ${result.stderr}`);
+    return result;
+  };
+  const hits = async word => JSON.parse((await ok(['search', word, '--json'])).stdout).results;
+  await ok(['profile', 'add', 'me']);
+  const same = message(5201, 'Same', `Text ${WORDS.a}.`);
+  await ok(['import', await mailArchive(dir, 'shared.zip', [same, same, message(5202, 'Other', `Text ${WORDS.b}.`)])]);
+  const collection = events(home).events.find(e => e.kind === 'item.imported').collection;
+  const oldKey = lineage(home, collection)[0].id;
+  const oldItems = itemsUnder(home, collection, oldKey);
+  const counts = new Map();
+  for (const e of oldItems) counts.set(e.body.blob, (counts.get(e.body.blob) ?? 0) + 1);
+  const sharedBlob = [...counts].find(([, n]) => n === 2)[0];
+  const seqX = oldItems.find(e => e.body.blob === sharedBlob).seq;
+  const redactedBytes = blobBytes(home, blobRecords(home).find(b => b.keyId === oldKey && b.blobId === sharedBlob).location);
+  // Redact one of the two items: the tombstone hides both (same bytes); the other stays a kept, unredacted event.
+  await ok(redactArgv([seqX]));
+  assert.equal((await hits(WORDS.a)).length, 0);
+
+  const noRedactedBytes = keyId => {
+    for (const record of blobRecords(home).filter(b => b.keyId === keyId)) {
+      assert.equal(blobBytes(home, record.location).equals(redactedBytes), false, 'no blob with the redacted bytes');
+    }
+  };
+  for (let round = 1; round <= 2; round++) {
+    const result = JSON.parse((await ok([...rekeyArgv(collection), '--json'])).stdout);
+    assert.equal(result.copied, 1, `round ${round}: only the unredacted item is copied`);
+    const newKey = lineage(home, collection).find(k => k.state === 'active').id;
+    assert.equal(itemsUnder(home, collection, newKey).length, 1);
+    noRedactedBytes(newKey);
+    assert.equal((await hits(WORDS.a)).length, 0, `round ${round}: still hidden`);
+    assert.equal((await hits(WORDS.b)).length, 1);
+  }
+  const status = JSON.parse((await ok(['redact', 'status', String(seqX), '--json'])).stdout);
+  assert.equal(status.hidden, true);
+  assert.equal(status.removedFromIndex, true);
+});
+
+test('M6, fix r1: an item event without body.path refuses in the read-only pass; nothing changes', async t => {
+  const h = await rekeyHome(t);
+  const oldKey = lineage(h.home, h.collection)[0].id;
+  const text = Buffer.from('TEST ONLY pathless text pelvorant.', 'utf8');
+  const [blob] = plant(h.home, [{ type: 'blob', keyId: oldKey, plaintext: Buffer.from(text) }]);
+  plant(h.home, [{
+    type: 'event', keyId: oldKey,
+    event: plantedEvent(h.collection, { blob: blob.id, mime: 'text/plain', size: text.length, item_key: 'd'.repeat(64) }),
+  }]);
+  assert.equal((await h.hits('pelvorant')).length, 1, 'the index projects the pathless item');
+  const vaultDir = join(h.home, 'vault');
+  const before = snapshot(vaultDir);
+  const refused = await h.run(rekeyArgv(h.collection));
+  assert.equal(refused.code, 2, refused.stderr);
+  assert.match(refused.stderr, /\[REKEY_REFUSED\]/u);
+  assert.match(refused.stderr, /cannot copy; nothing was changed/u);
+  assert.deepEqual(snapshot(vaultDir), before, 'keyring and log unchanged');
+  assert.equal(lineage(h.home, h.collection).length, 1, 'no new generation');
+});
+
+test('B3 known limit, fix r1: a hard stop after finish, before the index step; the rerun loses nothing', async t => {
+  const h = await rekeyHome(t);
+  const oldKey = lineage(h.home, h.collection)[0].id;
+  const child = fileURLToPath(new URL('./rekey-collection-child.mjs', import.meta.url));
+  const stopped = spawnSync(process.execPath, [child, h.dir, h.home, h.collection],
+    { encoding: 'utf8', windowsHide: true, timeout: 300_000 });
+  assert.notEqual(stopped.status, 0, 'the child was stopped');
+  assert.doesNotMatch(stopped.stdout ?? '', /NOT STOPPED/u);
+  assert.equal(keyStates(h.home)[oldKey], 'destroyed', 'the child finished before it stopped');
+  // The known limit (A-56): the rerun starts a new rotation. Nothing is lost; each item is found exactly once.
+  const rerun = JSON.parse((await h.ok([...rekeyArgv(h.collection), '--json'])).stdout);
+  assert.equal(rerun.copied, 3);
+  assert.equal(lineage(h.home, h.collection).filter(k => k.state === 'active').length, 1);
+  for (const word of Object.values(WORDS)) assert.equal((await h.hits(word)).length, 1, `${word} found once`);
+  const again = JSON.parse((await h.ok(['import', h.archive, '--json'])).stdout);
+  assert.equal(again.itemsAdded, 0);
 });

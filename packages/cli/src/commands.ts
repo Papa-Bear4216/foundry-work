@@ -734,9 +734,12 @@ const REKEY_IN_PROGRESS_TEXT = 'a collection rekey is not finished; run `foundry
 /** A source record that is not an imported item: copying would drop it, so the rekey refuses before any write. */
 const REKEY_UNCOPYABLE_TEXT = 'this collection holds a record the rekey cannot copy; nothing was changed';
 
-/** Items per `appendBatch` and plaintext bytes per batch during copy-forward (a larger item is a batch on its own). */
-const REKEY_BATCH_ITEMS = 8;
-const REKEY_BATCH_BYTES = 4 * 1024 * 1024;
+/** B1 (fix r1): a copy event under the new key whose blob record is missing. Old keys stay active; nothing destroyed. */
+const REKEY_DAMAGED_TEXT = 'the vault is damaged: a copied item of this collection has no stored original under the new key; '
+  + 'the old key is kept and nothing was destroyed; run `foundry vault verify`';
+
+/** B4 (fix r1): run a garbage collection after this many copied items (one plaintext is live at a time). */
+const REKEY_GC_EVERY_ITEMS = 64;
 
 /** R-D1b: true when any collection has an active generation below its current one (the codec's own rule). */
 function collectionRekeyInProgress(vault: typeof import('vault'), unlocked: UnlockedKeyring): boolean {
@@ -760,13 +763,11 @@ function collectionRekeyInProgress(vault: typeof import('vault'), unlocked: Unlo
   return false;
 }
 
-/** One kept source item: its event sequence and the places of its event and blob records. */
+/** One kept source item: its event sequence and the places of its event and blob records (B4: nothing else). */
 interface RekeyWorkItem {
   readonly seq: number;
   readonly event: VaultRecordLocation;
-  readonly blob: VaultRecordLocation;
-  /** The encoded length of the blob record (a bound on its plaintext, for batching). */
-  readonly blobBytes: number;
+  blob: VaultRecordLocation | undefined;
 }
 
 interface RekeyWorkList {
@@ -786,11 +787,25 @@ function locationOf(location: VaultRecordLocation): VaultRecordLocation {
   return { segment: location.segment, stream: location.stream, offset: location.offset };
 }
 
+const BLOB_ID = /^[0-9a-f]{64}$/u;
+
+/** M6 (fix r1): every field copy-forward needs, checked in the read-only pass (no refusal after `begin`). */
+function copyable(event: Record<string, unknown>, profile: string, collection: string): boolean {
+  const body = plainBody(event.body);
+  return event.kind === 'item.imported' && event.profile === profile && event.collection === collection
+    && typeof event.source === 'string' && typeof body?.blob === 'string' && BLOB_ID.test(body.blob)
+    && typeof body.path === 'string';
+}
+
 /**
- * R-D3, R-D3c (read only, one replay, closed before any write): the kept items of `sources`. A source event that is
- * not an `item.imported` of this collection refuses the rekey (fail closed: destroying its key would lose it). Kept =
- * not redacted (`redaction.applied` `target_ref`) and not copied yet (an `item.imported` under `newKeyId` whose
- * `body.rekeyed_from` names it). Orphan blobs are never listed: only a kept event's blob is.
+ * R-D3, R-D3c, fix r1 (read only, one replay, closed before any write): the kept items of `sources`.
+ * - A source event that is not a copyable `item.imported` of this collection refuses the rekey (fail closed: destroying
+ *   its key would lose it). M6: every field copying needs is checked here.
+ * - Kept = not redacted (`redaction.applied` `target_ref`) and not copied yet. B1: a copy is done when an
+ *   `item.imported` under `newKeyId` names it in `body.rekeyed_from` (its blob was made durable in an earlier
+ *   `appendBatch`). A copy event whose blob record is missing under `newKeyId` refuses as a damaged vault.
+ * - B4: only the blob locations of kept candidates are held (event streams replay before blob streams), never an
+ *   orphan's, and never a full event.
  */
 function rekeyWorkList(
   vault: typeof import('vault'), directory: string, session: UnlockSession, profile: string, collection: string,
@@ -798,88 +813,101 @@ function rekeyWorkList(
 ): RekeyWorkList {
   const replay = vault.openVaultReplay(directory, { session });
   try {
-    const candidates: { seq: number; event: VaultRecordLocation; blobKey: string }[] = [];
+    const work: RekeyWorkItem[] = [];
+    /** `${keyId}:${blobId}` of each candidate -> the candidates that need its location. */
+    const wanted = new Map<string, RekeyWorkItem[]>();
     const redacted = new Set<number>();
     const copied = new Set<number>();
+    /** Blob IDs that copy events under `newKeyId` name; each must exist as a blob record under `newKeyId`. */
+    const copyBlobs = new Set<string>();
     const recorded = new Set<string>();
-    const blobs = new Map<string, VaultRecordLocation & { bytes: number }>();
-    for (const entry of replay.replay({ blobFilter: keyId => sources.has(keyId) })) {
+    const filter = (keyId: string) => sources.has(keyId) || keyId === newKeyId;
+    for (const entry of replay.replay({ blobFilter: filter })) {
       if (entry.type === 'skipped') {
         if (sources.has(entry.keyId)) throw new CliError('INTERNAL', 'a source key of this rekey is already destroyed');
         continue;
       }
       if (entry.type === 'blob') {
-        const key = `${entry.keyId}:${entry.blobId}`;
-        if (sources.has(entry.keyId) && !blobs.has(key)) {
-          blobs.set(key, { ...locationOf(entry.location), bytes: entry.location.encodedLength });
+        if (entry.keyId === newKeyId) {
+          copyBlobs.delete(entry.blobId);
+          continue;
         }
+        const key = `${entry.keyId}:${entry.blobId}`;
+        const waiting = wanted.get(key);
+        if (waiting === undefined) continue;
+        const location = locationOf(entry.location);
+        for (const item of waiting) item.blob = location;
+        wanted.delete(key);
         continue;
       }
       const { event, seq, keyId } = entry;
       const body = plainBody(event.body);
       if (sources.has(keyId)) {
-        if (event.kind !== 'item.imported' || event.profile !== profile || event.collection !== collection
-          || typeof body?.blob !== 'string') {
+        if (!copyable(event as Record<string, unknown>, profile, collection)) {
           throw new CliError('REKEY_REFUSED', REKEY_UNCOPYABLE_TEXT);
         }
-        candidates.push({ seq, event: locationOf(entry.location), blobKey: `${keyId}:${body.blob}` });
+        const item: RekeyWorkItem = { seq, event: locationOf(entry.location), blob: undefined };
+        work.push(item);
+        const key = `${keyId}:${body!.blob as string}`;
+        const waiting = wanted.get(key);
+        if (waiting === undefined) wanted.set(key, [item]);
+        else waiting.push(item);
       } else if (keyId === newKeyId) {
         const from = body?.rekeyed_from;
-        if (event.kind === 'item.imported' && typeof from === 'number' && Number.isSafeInteger(from)) copied.add(from);
+        if (event.kind === 'item.imported' && typeof from === 'number' && Number.isSafeInteger(from)) {
+          if (typeof body?.blob !== 'string') throw new CliError('VAULT_DAMAGED', REKEY_DAMAGED_TEXT);
+          copied.add(from);
+          copyBlobs.add(body.blob);
+        }
       } else if (event.profile === PROFILE && event.collection === 'system') {
         if (event.kind === 'redaction.applied' && typeof body?.target_ref === 'number') redacted.add(body.target_ref);
         if (event.kind === 'key.destroyed' && typeof body?.key_id === 'string') recorded.add(body.key_id);
       }
     }
-    const work: RekeyWorkItem[] = [];
+    // Every blob record of `newKeyId` came after every event, so a name still listed has no blob record.
+    if (copyBlobs.size > 0) throw new CliError('VAULT_DAMAGED', REKEY_DAMAGED_TEXT);
     let copiedBefore = 0;
-    for (const candidate of candidates) {
-      if (copied.has(candidate.seq)) {
+    const kept: RekeyWorkItem[] = [];
+    for (const item of work) {
+      if (copied.has(item.seq)) {
         copiedBefore++;
         continue;
       }
-      if (redacted.has(candidate.seq)) continue;
-      const blob = blobs.get(candidate.blobKey);
-      if (blob === undefined) throw new CliError('INTERNAL', 'an item of this collection has no stored original');
-      work.push({ seq: candidate.seq, event: candidate.event, blob: locationOf(blob), blobBytes: blob.bytes });
+      if (redacted.has(item.seq)) continue;
+      if (item.blob === undefined) throw new CliError('INTERNAL', 'an item of this collection has no stored original');
+      kept.push(item);
     }
-    return { work, copiedBefore, recorded };
+    return { work: kept, copiedBefore, recorded };
   } finally {
     replay.close();
   }
 }
 
+/** B2 (fix r1): the importer's A-49 redaction check, reused (`tombstoneDigest` over the index's tombstone set). */
+interface RekeyTombstones {
+  readonly key: Uint8Array;
+  readonly set: { readonly size: number; has(tombstone: string): boolean };
+}
+
 /**
- * R-D3: copy each work item forward under `newKeyId`: read its event and blob by location (each read opens and closes
- * its file, so no read is open while the writer appends or seals), write the blob under the new key, then the event
- * with its original fields, the new `body.blob`, the recomputed `body.item_key` and `body.rekeyed_from`. A blob that
- * an interrupted earlier run already wrote (an orphan) or that two kept items share is found by the writer's
- * vault-wide blob lookup and not written again (`duplicate`). Every plaintext is zeroed after its batch.
+ * R-D3, fix r1: copy each work item forward under `newKeyId`, ONE item at a time (B4: one plaintext live). Read its
+ * event and blob by location (each read opens and closes its file, so no read is open while the writer appends or
+ * seals). B2: an item whose bytes match a redaction tombstone is not copied (the importer's own check). B1: the blob is
+ * appended in its own `appendBatch` (durable when it returns, vault-writer.ts `#syncDirty`), then the event with its
+ * original fields, the new `body.blob`, the recomputed `body.item_key` and `body.rekeyed_from` in the next one. A blob
+ * that an interrupted earlier run already wrote (an orphan) or that two kept items share is found by the writer's
+ * vault-wide blob lookup and not written again. Every plaintext is zeroed after its item.
  */
 function copyForward(
   vault: typeof import('vault'), importers: typeof import('importers'), writer: ReturnType<typeof import('vault').VaultWriter.open>,
   directory: string, unlocked: UnlockedKeyring, vaultIdText: string, newKeyId: string, work: readonly RekeyWorkItem[],
+  tombstones: RekeyTombstones,
 ): number {
   const newKey = unlocked.keys.get(newKeyId);
   if (newKey === undefined) throw new CliError('INTERNAL', 'the new collection key is not in the keyring');
   const idKey = vault.collectionIdKey(newKey, vaultIdText);
-  let batch: VaultAppend[] = [];
-  let plaintexts: Buffer[] = [];
-  let bytes = 0;
   let copied = 0;
-  const flush = (): void => {
-    if (batch.length === 0) return;
-    try {
-      writer.appendBatch(batch);
-      copied += plaintexts.length;
-    } finally {
-      for (const plaintext of plaintexts) plaintext.fill(0);
-      batch = [];
-      plaintexts = [];
-      bytes = 0;
-    }
-    maybeCollectGarbage();
-  };
+  let sinceCollect = 0;
   try {
     for (const item of work) {
       const eventRecord = vault.readVaultRecord(directory, item.event, unlocked);
@@ -890,35 +918,38 @@ function copyForward(
       } finally {
         eventRecord.plaintext.fill(0);
       }
+      // Checked in the read-only pass (M6); the same authenticated record, so a failure here is internal.
       const body = plainBody(event.body);
       if (body === undefined || typeof body.path !== 'string' || typeof event.source !== 'string'
         || typeof event.profile !== 'string' || typeof event.collection !== 'string') {
-        throw new CliError('REKEY_REFUSED', REKEY_UNCOPYABLE_TEXT);
+        throw new CliError('INTERNAL', 'a source event changed during the rekey');
       }
-      // Keep a batch near REKEY_BATCH_BYTES: an item that would cross it goes into the next batch.
-      if (plaintexts.length > 0 && bytes + item.blobBytes > REKEY_BATCH_BYTES) flush();
-      const blobRecord = vault.readVaultRecord(directory, item.blob, unlocked);
-      const plaintext = blobRecord.plaintext;
-      plaintexts.push(plaintext);
-      const blob = vault.blobId(idKey, plaintext);
-      batch.push({ type: 'blob', keyId: newKeyId, plaintext });
-      batch.push({
-        type: 'event', keyId: newKeyId,
-        event: {
-          ...event,
-          body: {
-            ...body, blob,
-            item_key: importers.computeItemKey(event.profile, event.collection, event.source, body.path, blob),
-            rekeyed_from: item.seq,
+      const plaintext = vault.readVaultRecord(directory, item.blob!, unlocked).plaintext;
+      try {
+        if (tombstones.set.size > 0 && tombstones.set.has(importers.tombstoneDigest(tombstones.key, plaintext))) continue;
+        const blob = vault.blobId(idKey, plaintext);
+        writer.appendBatch([{ type: 'blob', keyId: newKeyId, plaintext }]);
+        writer.appendBatch([{
+          type: 'event', keyId: newKeyId,
+          event: {
+            ...event,
+            body: {
+              ...body, blob,
+              item_key: importers.computeItemKey(event.profile, event.collection, event.source, body.path, blob),
+              rekeyed_from: item.seq,
+            },
           },
-        },
-      });
-      bytes += plaintext.length;
-      if (plaintexts.length >= REKEY_BATCH_ITEMS || bytes >= REKEY_BATCH_BYTES) flush();
+        }]);
+        copied++;
+      } finally {
+        plaintext.fill(0);
+      }
+      if (++sinceCollect >= REKEY_GC_EVERY_ITEMS || plaintext.length >= 1024 * 1024) {
+        sinceCollect = 0;
+        maybeCollectGarbage();
+      }
     }
-    flush();
   } finally {
-    for (const plaintext of plaintexts) plaintext.fill(0);
     idKey.fill(0);
   }
   return copied;
@@ -932,6 +963,23 @@ function zeroKeyring(unlocked: UnlockedKeyring): void {
 function noteCollectionRekeyFinished(ctx: Context): void {
   ctx.collectionRekeyFinished = true;
   if (ctx.io.rekeyPublishedFlag !== undefined) Atomics.store(ctx.io.rekeyPublishedFlag, 0, 2);
+}
+
+/** B3 (fix r1): true when the published keyring shows the rekey finished (no active generation below `newKeyId`). */
+function rekeyFinishedOnDisk(
+  vault: typeof import('vault'), ctx: Context, session: UnlockSession, id: string, profile: string, collection: string,
+  newKeyId: string,
+): boolean {
+  let unlocked: UnlockedKeyring | undefined;
+  try {
+    unlocked = vault.decodeKeyring(readKeyring(ctx), { session }, id);
+    const generations = vault.collectionGenerations(unlocked, profile, collection);
+    return generations !== undefined && generations.currentKeyId === newKeyId && generations.activeBelow.length === 0;
+  } catch {
+    return false;
+  } finally {
+    if (unlocked !== undefined) zeroKeyring(unlocked);
+  }
 }
 
 /** Map the codec's refusals of a rekey target (before any write) to fixed lines without the name (R14). */
@@ -948,7 +996,7 @@ async function rekeyCollectionCommand(ctx: Context, name: string): Promise<void>
   const vault = await import('vault');
   const profiles = await import('foundry-profiles');
   const importers = await import('importers');
-  const { updateIndex } = await import('foundry-index');
+  const { openItemKeyLookup, updateIndex } = await import('foundry-index');
   const secondCopy = await import('vault/second-copy');
   // Refused before the credential is used: a name outside `<profile>/...` (bare `system` included).
   if (!name.includes('/')) throw new CliError('REKEY_REFUSED', 'give the collection as `<profile>/<name>`; nothing was changed');
@@ -960,7 +1008,7 @@ async function rekeyCollectionCommand(ctx: Context, name: string): Promise<void>
     // Session 1 (vault writer, rank 3): recover, refuse, build the work list (read only), then the keyring steps
     // (rank 5, inside rank 3 as A-51 allows). Nothing is written to the vault in this session.
     const first = vault.decodeKeyring(readKeyring(ctx), { session }, id);
-    let planned: { list: RekeyWorkList; sources: string[] };
+    let planned: { list: RekeyWorkList; sources: string[]; tombstones: RekeyTombstones['set'] };
     let writer: ReturnType<typeof vault.VaultWriter.open> | undefined;
     try {
       writer = vault.VaultWriter.open(dir, first);
@@ -984,6 +1032,13 @@ async function rekeyCollectionCommand(ctx: Context, name: string): Promise<void>
       const sources = (resuming ? lineage.filter(keyId => keyId !== generations.currentKeyId) : lineage).sort();
       const list = rekeyWorkList(vault, dir, session, profile, collection, new Set(sources),
         resuming ? generations.currentKeyId : undefined);
+      // B2 (fix r1): the importer's A-49 source of redaction tombstones (CLI import does the same): bring the index up
+      // to date (rank 4 inside rank 3, A-51), open the item-key lookup, keep its packed tombstone set, close it.
+      const options = await indexOptions(ctx, session);
+      updateIndex(options);
+      const lookup = openItemKeyLookup(options);
+      const tombstones = lookup.tombstones;
+      lookup.close();
       // Every refusal is decided; now the keyring steps. `me`/`system` holds the `key.destroyed` events.
       vault.ensureCollectionKeys(ctx.paths.keyring, id, { session }, PROFILE, ['system'], erased);
       try {
@@ -994,7 +1049,7 @@ async function rekeyCollectionCommand(ctx: Context, name: string): Promise<void>
       } catch (error) {
         rekeyTargetRefusal(error);
       }
-      planned = { list, sources };
+      planned = { list, sources, tombstones };
     } finally {
       try {
         writer?.release();
@@ -1018,7 +1073,13 @@ async function rekeyCollectionCommand(ctx: Context, name: string): Promise<void>
       const systemKeyId = vault.collectionKeyId(second, PROFILE, 'system', { profiles: new Set<string>() });
       if (systemKeyId === undefined) throw new CliError('INTERNAL', 'the owner profile has no system key');
       const opened = writer = vault.VaultWriter.open(dir, second);
-      copied = copyForward(vault, importers, opened, dir, second, id, newKeyId, planned.list.work);
+      const tombstoneKey = vault.tombstoneKey(second);
+      try {
+        copied = copyForward(vault, importers, opened, dir, second, id, newKeyId, planned.list.work,
+          { key: tombstoneKey, set: planned.tombstones });
+      } finally {
+        tombstoneKey.fill(0);
+      }
       // A-52 rule 2: copies an interrupted run wrote are made durable before the next step relies on them.
       opened.syncOpen();
       ctx.hooks.rekeyCollectionCheckpoint?.('after-copy');
@@ -1034,7 +1095,13 @@ async function rekeyCollectionCommand(ctx: Context, name: string): Promise<void>
       }
       ctx.hooks.rekeyCollectionCheckpoint?.('after-event');
       // A-48 order: the events are durable before the keys are destroyed (one keyring publish, rank 5).
-      vault.finishCollectionRekey(ctx.paths.keyring, id, { session }, profile, collection);
+      try {
+        vault.finishCollectionRekey(ctx.paths.keyring, id, { session }, profile, collection);
+      } catch (error) {
+        // B3 (fix r1): a failure after the keyring rename (for example its folder sync) still finished the rekey.
+        if (rekeyFinishedOnDisk(vault, ctx, session, id, profile, collection, newKeyId)) noteCollectionRekeyFinished(ctx);
+        throw error;
+      }
       noteCollectionRekeyFinished(ctx);
     } finally {
       try {
@@ -1911,8 +1978,17 @@ async function redactCommand(ctx: Context): Promise<void> {
   if (seqs === undefined || seqs.length === 0) throw usage('give one or more event sequence numbers');
   const profiles = await import('foundry-profiles');
   const index = await import('foundry-index');
+  const vault = await import('vault');
   await keyed(ctx, async (session, id) => {
     await refuseOlderKeyring(ctx, session);
+    // P-2c2b fix r1: no redaction while any collection rekey is unfinished (read only; the same check as `--all`), so a
+    // redaction never lands after its item's copy within one rotation.
+    const unlocked = vault.decodeKeyring(readKeyring(ctx), { session }, id);
+    try {
+      if (collectionRekeyInProgress(vault, unlocked)) throw new CliError('REKEY_IN_PROGRESS', REKEY_IN_PROGRESS_TEXT);
+    } finally {
+      zeroKeyring(unlocked);
+    }
     const options = await indexOptions(ctx, session);
     const checkpoint = ctx.hooks.redactCheckpoint;
     const port = erasureIndexPort(ctx, id, index, options, checkpoint);
