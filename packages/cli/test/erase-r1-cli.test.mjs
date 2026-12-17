@@ -453,9 +453,10 @@ test('(P-2a r1 #12) the disclosure names consent records AND custom collection n
   const h = await erasureHome(t);
   assert.match(ERASE_CONSENT_NOTE, /Consent records/u);
   assert.match(ERASE_CONSENT_NOTE, /names of custom collections/u);
-  // A-49 (P-2b): the sentence now names the command that hides them and says the ciphertext stays until P-2c.
+  // A-49 (P-2b): the sentence names the command that hides them. P-2c2b fix r1 (M9): the ciphertext stays, because no
+  // rekey touches the owner's system key.
   assert.match(ERASE_CONSENT_NOTE, /`foundry redact <event>` hides them/u);
-  assert.match(ERASE_CONSENT_NOTE, /encrypted records stay in the vault until P-2c/u);
+  assert.match(ERASE_CONSENT_NOTE, /encrypted records stay in the vault: no rekey removes them/u);
   const text = await h.run(['collection', 'erase', COLLECTION_2023, '--confirm', COLLECTION_2023]);
   assert.equal(text.code, 0, text.stderr);
   assert.ok(text.stdout.includes(ERASE_CONSENT_NOTE));

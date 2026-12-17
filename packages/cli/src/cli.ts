@@ -39,7 +39,10 @@ import { isatty } from 'node:tty';
 import { Worker } from 'node:worker_threads';
 import { HELP, isKeyed, parseCommandLine } from './args.ts';
 import type { ParsedCommand } from './args.ts';
-import { executeCommand, homePaths, INIT_MARKER, initMarkerContent, INIT_PREFIX, REKEY_POST_PUBLISH_GUIDANCE } from './commands.ts';
+import {
+  COLLECTION_REKEY_FINISHED_GUIDANCE, executeCommand, homePaths, INIT_MARKER, initMarkerContent, INIT_PREFIX,
+  REKEY_POST_PUBLISH_GUIDANCE,
+} from './commands.ts';
 import type { CommandIo, CommandRequest, CommandSecrets, TestHooks } from './commands.ts';
 import { CliError, debugText, errorLine, mapError, usage } from './errors.ts';
 import { withFixedFileErrors } from './files.ts';
@@ -145,6 +148,8 @@ async function readSecrets(run: Run, fd: number, terminal: PromptIo, secrets: Co
       }
       return undefined;
     case 'vault rekey':
+      // P-2c2b: a collection rekey reads only the current credential (no new passphrase).
+      if (run.rekeyCollection !== undefined) return readCurrentCredential(run, fd, terminal, secrets, track, trackPrompt);
       // Current credential, then the new passphrase (reset-passphrase order, with a passphrase current as well).
       if (run.recoveryKeyStdin && run.passphraseStdin) {
         [secrets.recoveryKey, secrets.newPassphrase] = await readTwoSecrets(fd, track);
@@ -163,13 +168,19 @@ async function readSecrets(run: Run, fd: number, terminal: PromptIo, secrets: Co
       secrets.newPassphrase = await promptNew(terminal, trackPrompt);
       return 'passphrase';
     default:
-      if (run.recoveryKeyStdin) {
-        secrets.recoveryKey = await readOneSecret(fd, track);
-        return 'recovery';
-      }
-      secrets.passphrase = run.passphraseStdin ? await readOneSecret(fd, track) : await promptHidden('Passphrase: ', terminal, trackPrompt);
-      return 'passphrase';
+      return readCurrentCredential(run, fd, terminal, secrets, track, trackPrompt);
   }
+}
+
+/** The current passphrase or recovery key of a keyed command (one secret). */
+async function readCurrentCredential(run: Run, fd: number, terminal: PromptIo, secrets: CommandSecrets,
+  track: (read: StdinRead) => void, trackPrompt: (pending: Cancellable) => void): Promise<CommandRequest['credential']> {
+  if (run.recoveryKeyStdin) {
+    secrets.recoveryKey = await readOneSecret(fd, track);
+    return 'recovery';
+  }
+  secrets.passphrase = run.passphraseStdin ? await readOneSecret(fd, track) : await promptHidden('Passphrase: ', terminal, trackPrompt);
+  return 'passphrase';
 }
 
 /** A `--*-stdin` flag with a terminal on stdin would echo the secret: refuse it (exit 1). */
@@ -276,8 +287,10 @@ interface WorkerHandle {
 }
 
 function postPublishGuidance(handle: WorkerHandle): readonly string[] {
-  const flagged = handle.rekeyPublishedFlag !== undefined && Atomics.load(handle.rekeyPublishedFlag, 0) === 1;
-  return flagged || handle.rekeyPublished === true ? [REKEY_POST_PUBLISH_GUIDANCE] : [];
+  const flag = handle.rekeyPublishedFlag === undefined ? 0 : Atomics.load(handle.rekeyPublishedFlag, 0);
+  // P-2c2b: 2 = a collection rekey destroyed the old collection key (`noteCollectionRekeyFinished`).
+  if (flag === 2) return [COLLECTION_REKEY_FINISHED_GUIDANCE];
+  return flag === 1 || handle.rekeyPublished === true ? [REKEY_POST_PUBLISH_GUIDANCE] : [];
 }
 
 /**
@@ -350,7 +363,7 @@ function runInWorker(
       code = 2;
     });
     worker.on('exit', () => {
-      const published = (handle.rekeyPublishedFlag !== undefined && Atomics.load(handle.rekeyPublishedFlag, 0) === 1)
+      const published = (handle.rekeyPublishedFlag !== undefined && Atomics.load(handle.rekeyPublishedFlag, 0) !== 0)
         || handle.rekeyPublished === true;
       if (code === undefined && handle.stopping !== true && published && handle.rekeyGuidancePrinted !== true) {
         io.err(errorLine(
@@ -464,6 +477,7 @@ export async function runCli(argv: readonly string[], options: RunOptions = {}):
       query: run.query,
       targetProfile: run.targetProfile,
       targetCollection: run.targetCollection,
+      rekeyCollection: run.rekeyCollection,
       importProfile: run.importProfile,
       importCollection: run.importCollection,
       displayName: run.displayName,

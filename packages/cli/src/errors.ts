@@ -158,8 +158,11 @@ export const REDACT_REFUSALS: Readonly<Record<string, string>> = {
  */
 export const REDACT_LIMITS: readonly string[] = [
   'Limits of this redaction:',
-  '1. The item is hidden now and removed from the index. The encrypted original stays in the vault, and in every'
-    + ' second copy, until `foundry vault rekey` (P-2c) re-encrypts the rest of its collection and destroys the old key.',
+  '1. The item is hidden now and removed from the index. The encrypted original stays readable in the working vault'
+    + ' until `foundry vault rekey <collection>` copies the rest of its collection to a new key and destroys the old key,'
+    + ' and on each second copy until that copy\'s next `foundry vault seal` after the rekey. Items of that collection'
+    + ' with the same bytes are not copied either. The ciphertext stays on disk; only the key is destroyed.'
+    + ' `foundry vault rekey --all` keeps the old key.',
   '2. The redaction keeps a keyed fingerprint (tombstone) of the original bytes, so the same bytes are refused at every'
     + ' later import, under any file name or collection. The trade: the vault\'s owner can later confirm that a given'
     + ' file was once redacted.',
@@ -173,15 +176,15 @@ export const REDACT_LIMITS: readonly string[] = [
 export const REDACT_RECORD_LIMITS: readonly string[] = [
   'Limits of this redaction:',
   '1. The record is hidden now: it is gone from the replayed profile state, the consent listings and the collection'
-    + ' list, and the index was rebuilt. The encrypted record stays in the vault, and in every second copy, until'
-    + ' `foundry vault rekey` (P-2c).',
+    + ' list, and the index was rebuilt. The encrypted record stays in the vault, and in every second copy: it is under'
+    + ' the owner\'s system key, which no rekey destroys.',
   '2. A consent record or a collection name has no bytes to match: this redaction refuses nothing at a later import.',
 ];
 
 /** R31-10: the extra line when one batch redacts items AND consent records or bindings (after `REDACT_LIMITS`). */
 export const REDACT_MIXED_LIMIT = '4. The consent records and collection names in this batch carry no tombstone: for'
-  + ' them nothing is refused at a later import; their encrypted records stay in the vault until `foundry vault rekey`'
-  + ' (P-2c).';
+  + ' them nothing is refused at a later import; their encrypted records stay in the vault (under the owner\'s system key,'
+  + ' which no rekey destroys).';
 
 /** R31-10: the limits for a batch, by its target kinds: item text only for items, record text only for records. */
 export function redactLimitsFor(targets: readonly ('item' | 'record')[]): readonly string[] {
@@ -212,7 +215,7 @@ export const ERASE_LIMITS: readonly string[] = [
 /** R26-7: the fixed disclosure sentence of an erase (plain output, and the `disclosure` field of `--json`). */
 export const ERASE_CONSENT_NOTE = 'Consent records and their notes, and the names of custom collections, stay under '
   + 'the owner\'s (me) system key; this erasure does not remove them. After it, `foundry redact <event>` hides them; '
-  + 'their encrypted records stay in the vault until P-2c (`foundry vault rekey`).';
+  + 'their encrypted records stay in the vault: no rekey removes them (a collection rekey never touches the system key).';
 
 const RECOVERY_FORMAT = new Set([
   'Invalid recovery key format.', 'Recovery key checksum mismatch.', 'Invalid recovery key padding.',
