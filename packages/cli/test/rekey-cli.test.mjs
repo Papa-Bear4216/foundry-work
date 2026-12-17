@@ -33,14 +33,15 @@ async function importedVault(t) {
 }
 
 test('vault rekey without --all, or with an extra argument, is a usage error', () => {
+  // P-2c2b: the usage line now names both forms (`<profile>/<name>` or --all); a single collection operand is legal.
   assert.throws(() => parseCommandLine(['vault', 'rekey'], {}), error => {
     assert.equal(error.code, 'USAGE');
-    assert.match(error.message, /only --all is available/u);
+    assert.match(error.message, /or --all, not both/u);
     return true;
   });
   // Design 4.4: the secret-input guard runs before any other argument decision, so a surplus token is
   // refused as an unexpected argument (it might be a pasted secret) rather than the --all usage line.
-  for (const argv of [['vault', 'rekey', 'foo'], ['vault', 'rekey', '--all', 'foo']]) {
+  for (const argv of [['vault', 'rekey', 'me/a/2023', 'foo'], ['vault', 'rekey', '--all', 'foo']]) {
     assert.throws(() => parseCommandLine(argv, {}), error => {
       assert.match(error.message, /Unexpected command-line arguments/u);
       return true;
@@ -48,7 +49,7 @@ test('vault rekey without --all, or with an extra argument, is a usage error', (
   }
   assert.throws(() => parseCommandLine(['vault', 'rekey', '--bogus'], {}), error => {
     assert.equal(error.code, 'USAGE');
-    assert.match(error.message, /only --all is available/u);
+    assert.match(error.message, /or --all, not both/u);
     return true;
   });
   const parsed = parseCommandLine(['vault', 'rekey', '--all'], {});

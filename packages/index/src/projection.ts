@@ -118,6 +118,10 @@ function prepareStatements(db: SqlDriver) {
     deleteTombstonedOrigin: db.prepare(
       'DELETE FROM event_origin WHERE event_seq IN (SELECT event_seq FROM items WHERE key_id=? AND blob_id=?)',
     ),
+    // P-2c2b R-D3b (A-56): the item rows of a rekey copy's source (only an item of the same profile and collection).
+    deleteRekeySource: db.prepare(
+      'DELETE FROM event_origin WHERE event_seq IN (SELECT event_seq FROM items WHERE event_seq=? AND profile=? AND collection=?)',
+    ),
     insertChunk: db.prepare('INSERT INTO chunks VALUES (?, ?, ?, ?)'),
     insertLocation: db.prepare('INSERT OR IGNORE INTO blob_locator VALUES (?, ?, ?, ?, ?, ?, ?)'),
     markDerived: db.prepare('UPDATE items SET derived=1 WHERE event_seq=?'),
@@ -211,6 +215,15 @@ function projectEvent(stmts: Statements, { event, seq, keyId }: Event): void {
   if (kind === 'item.imported' && typeof body?.item_key === 'string' && body.item_key.length === 64
     && !stmts.isErased.get(keyId, profile ?? null, collection ?? null)) {
     stmts.insertItemKey.run(body.item_key);
+  }
+  // P-2c2b R-D3b (A-56): a collection rekey copy (`body.rekeyed_from = S`) replaces seq S, so an item is never listed
+  // twice between the copy and the destroy step. Honoured only when S < seq and S projected an item row (so S is an
+  // `item.imported`) of the same profile and collection; otherwise the field is ignored and the copy is a normal item.
+  // The cascade removes S's items, places, graph sources and chunks. Events project in sequence order (S first).
+  const from = kind === 'item.imported' ? body?.rekeyed_from : undefined;
+  if (typeof from === 'number' && Number.isSafeInteger(from) && from > 0 && from < seq
+    && profile !== null && collection !== null) {
+    stmts.deleteRekeySource.run(from, profile, collection);
   }
   if (stmts.isHidden.get(itemId, String(seq), keyId, profile, collection)) return;
 

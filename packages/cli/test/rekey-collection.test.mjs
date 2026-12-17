@@ -1,0 +1,376 @@
+// TEST ONLY: P-2c2b (A-56) `foundry vault rekey <profile>/<name>`: copy-forward to a new collection key generation,
+// `key.destroyed { key_id }` for each old key, destroy, index update. Synthetic archives, words and secrets only.
+// Run on its own: `node --test test/rekey-collection.test.mjs` (after `npm run build`).
+import assert from 'node:assert/strict';
+import { Buffer } from 'node:buffer';
+import { createHash } from 'node:crypto';
+import { readdirSync, readFileSync } from 'node:fs';
+import { join, relative } from 'node:path';
+import { test } from 'node:test';
+import { decodeKeyring, decodeVaultMetadata, erasureKeyIds, openVaultReplay } from 'vault';
+import { syntheticEmail, writeZipArchive } from 'importers/fixtures';
+import { parseCommandLine } from '../dist/args.js';
+import { initVault, PASSPHRASE, runInline, scratch } from './helpers.mjs';
+
+const NEW_PASSPHRASE = 'TEST ONLY collection rekey passphrase';
+/** Synthetic marker words, one per mail of the same 2023 collection. */
+const WORDS = { a: 'quorbalene', b: 'vintrossel', c: 'glemmarith' };
+const PARTNER_WORD = 'drossenwile';
+const Y2023 = { mbox: 'Tue Apr 11 14:30:00 +0000 2023', rfc: 'Tue, 11 Apr 2023 14:30:00 +0000' };
+const IN_PROGRESS = /a collection rekey is not finished; run `foundry vault rekey <collection>`/u;
+
+function message(id, subject, body) {
+  return [
+    `From ${id}@xxx ${Y2023.mbox}`,
+    `From: <${syntheticEmail('sender-p2c2b')}>`,
+    `To: <${syntheticEmail('recipient-p2c2b')}>`,
+    `Date: ${Y2023.rfc}`,
+    `Subject: ${subject}`,
+    'Content-Type: text/plain; charset="utf-8"',
+    '',
+    body,
+    '',
+  ].join('\r\n');
+}
+
+async function mailArchive(dir, name, messages) {
+  const path = join(dir, name);
+  const data = Buffer.from(messages.join(''), 'utf8');
+  await writeZipArchive(path, [{ path: 'Takeout/Mail/All mail Including Spam and Trash.mbox', data, compression: 'deflate' }]);
+  return path;
+}
+
+const vaultIdOf = vaultDir => decodeVaultMetadata(readFileSync(join(vaultDir, 'VAULT.json'))).vault_id;
+
+function withKeyring(home, passphrase, work) {
+  const vaultDir = join(home, 'vault');
+  const unlocked = decodeKeyring(readFileSync(join(vaultDir, 'keyring', 'keyring.json')), { passphrase }, vaultIdOf(vaultDir));
+  try {
+    return work(unlocked);
+  } finally {
+    unlocked.masterKey.fill(0);
+    for (const key of unlocked.keys.values()) key.fill(0);
+  }
+}
+
+/** key_id -> state of every non-index key. */
+function keyStates(home, passphrase = PASSPHRASE) {
+  return withKeyring(home, passphrase, unlocked => Object.fromEntries(
+    unlocked.keyring.keys.filter(entry => entry.kind !== 'index').map(entry => [entry.key_id, entry.state])));
+}
+
+/** The name's lineage (every key ID the codec maps to it), with states. */
+function lineage(home, collection, passphrase = PASSPHRASE) {
+  return withKeyring(home, passphrase, unlocked => {
+    const states = new Map(unlocked.keyring.keys.map(entry => [entry.key_id, entry.state]));
+    return erasureKeyIds(unlocked, { profile: collection.split('/')[0], collection })
+      .map(id => ({ id, state: states.get(id) }));
+  });
+}
+
+/** Every event of the vault (seq, kind, keyId, collection, body); `skipped` records counted. */
+function events(home, passphrase = PASSPHRASE) {
+  const source = openVaultReplay(join(home, 'vault'), { passphrase });
+  const out = [];
+  let skipped = 0;
+  try {
+    for (const entry of source.replay()) {
+      if (entry.type === 'event') {
+        out.push({ seq: entry.seq, kind: entry.event.kind, keyId: entry.keyId, collection: entry.event.collection, body: entry.event.body });
+      } else if (entry.type === 'skipped' && entry.recordType === 'event') skipped++;
+    }
+  } finally {
+    source.close();
+  }
+  return { events: out, skipped };
+}
+
+/** Every file under a folder (a local copy: importing another test file would run its tests too). */
+function filesUnder(dir) {
+  const out = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) out.push(...filesUnder(full));
+    else out.push(full);
+  }
+  return out;
+}
+
+/** SHA-256 of every file under a folder, by relative path. */
+function snapshot(dir) {
+  const out = {};
+  for (const file of filesUnder(dir)) out[relative(dir, file)] = createHash('sha256').update(readFileSync(file)).digest('hex');
+  return out;
+}
+
+const crashAt = point => ({
+  rekeyCollectionCheckpoint: reached => {
+    if (reached === point) throw new Error(`TEST ONLY crash at ${point}`);
+  },
+});
+
+/** A vault with `me` and three owner mails in one 2023 collection, imported and indexed. */
+async function rekeyHome(t, { partner = false } = {}) {
+  const dir = scratch(t, 'foundry-rekey-collection-');
+  const { home } = await initVault(dir);
+  let passphrase = PASSPHRASE;
+  const run = (argv, options = {}) => runInline(dir, [...argv, '--vault', home, '--passphrase-stdin'],
+    { stdin: `${passphrase}\n`, ...options });
+  const ok = async (argv, options) => {
+    const result = await run(argv, options);
+    assert.equal(result.code, 0, `${argv.join(' ')}: ${result.stderr}`);
+    return result;
+  };
+  await ok(['profile', 'add', 'me']);
+  const archive = await mailArchive(dir, 'owner.zip', [
+    message(5001, 'Owner a', `Text ${WORDS.a}.`), message(5002, 'Owner b', `Text ${WORDS.b}.`),
+    message(5003, 'Owner c', `Text ${WORDS.c}.`),
+  ]);
+  await ok(['import', archive]);
+  let partnerCollection;
+  if (partner) {
+    await ok(['profile', 'add', 'partner']);
+    await ok(['consent', 'record', 'partner', '--basis', 'exported-by-them']);
+    const partnerArchive = await mailArchive(dir, 'partner.zip', [message(6001, 'Partner', `Text ${PARTNER_WORD}.`)]);
+    await ok(['import', partnerArchive, '--profile', 'partner']);
+    partnerCollection = events(home).events.find(e => e.kind === 'item.imported' && e.collection.startsWith('partner/')).collection;
+  }
+  const collection = events(home).events.find(e => e.kind === 'item.imported' && e.collection.startsWith('me/')).collection;
+  const hits = async word => JSON.parse((await ok(['search', word, '--json'])).stdout).results;
+  const seqOf = async word => {
+    const found = await hits(word);
+    assert.equal(found.length, 1, `${word} is found once`);
+    return found[0].eventSeq;
+  };
+  const setPassphrase = value => { passphrase = value; };
+  return { dir, home, run, ok, hits, seqOf, archive, collection, partnerCollection, setPassphrase };
+}
+
+const rekeyArgv = collection => ['vault', 'rekey', collection];
+const redactArgv = seqs => ['redact', ...seqs.map(String), '--confirm', seqs.join(',')];
+
+/** The `item.imported` events of `collection` under `keyId`. */
+const itemsUnder = (home, collection, keyId) => events(home).events
+  .filter(e => e.kind === 'item.imported' && e.collection === collection && e.keyId === keyId);
+
+test('vault rekey parse: a collection or --all, exactly one; one credential for a collection', () => {
+  const usageLine = /give one collection \(`<profile>\/<name>`\) or --all, not both/u;
+  for (const argv of [['vault', 'rekey'], ['vault', 'rekey', '--bogus'], ['vault', 'rekey', 'me/a/2023', 'me/b/2023']]) {
+    assert.throws(() => parseCommandLine(argv, {}), error => {
+      if (error.code === 'USAGE') assert.match(error.message, usageLine);
+      else assert.match(error.message, /Unexpected command-line arguments/u);
+      return true;
+    }, argv.join(' '));
+  }
+  // `--all` with a positional: the secret-input guard refuses the extra token first (it might be a pasted secret).
+  assert.throws(() => parseCommandLine(['vault', 'rekey', '--all', 'me/a/2023'], {}), /Unexpected command-line arguments/u);
+  assert.throws(() => parseCommandLine(['vault', 'rekey', 'me/a/2023', '--passphrase-stdin', '--recovery-key-stdin'], {}),
+    error => error.code === 'USAGE' && /either --passphrase-stdin or --recovery-key-stdin/u.test(error.message));
+  const parsed = parseCommandLine(['vault', 'rekey', 'me/a/2023', '--json'], {});
+  assert.equal(parsed.command, 'vault rekey');
+  assert.equal(parsed.rekeyCollection, 'me/a/2023');
+  assert.equal(parsed.timeoutSeconds, 21600);
+  assert.equal(parseCommandLine(['vault', 'rekey', '--all'], {}).rekeyCollection, undefined);
+});
+
+test('test 1, happy path: every item found once, old key destroyed, not erased, same archive stores 0', async t => {
+  const h = await rekeyHome(t);
+  const before = lineage(h.home, h.collection);
+  assert.equal(before.length, 1);
+  const oldKey = before[0].id;
+  const oldSeqs = itemsUnder(h.home, h.collection, oldKey).map(e => e.seq);
+  assert.equal(oldSeqs.length, 3);
+
+  const result = await h.ok([...rekeyArgv(h.collection), '--json']);
+  assert.equal(result.kdf, 1, 'only the current credential is read');
+  assert.deepEqual(JSON.parse(result.stdout), {
+    ok: true, collection: h.collection, copied: 3, indexRebuilt: true, copies: { confirmed: 0, total: 0 },
+  });
+
+  const after = lineage(h.home, h.collection);
+  assert.equal(after.find(k => k.id === oldKey).state, 'destroyed');
+  const active = after.filter(k => k.state === 'active');
+  assert.equal(active.length, 1, 'exactly one active key: the new generation');
+  const copies = itemsUnder(h.home, h.collection, active[0].id);
+  assert.deepEqual(copies.map(e => e.body.rekeyed_from).sort((x, y) => x - y), oldSeqs);
+  for (const word of Object.values(WORDS)) {
+    const seq = await h.seqOf(word);
+    assert.ok(copies.some(e => e.seq === seq), `${word} is found as its copy`);
+  }
+  // A-56: one `key.destroyed { key_id }` event, under me/system, naming only the old key.
+  const destroyedEvents = events(h.home).events.filter(e => e.kind === 'key.destroyed');
+  assert.deepEqual(destroyedEvents.map(e => e.body), [{ key_id: oldKey }]);
+
+  const status = await h.ok(['erase', 'status', h.collection, '--json']);
+  assert.equal(JSON.parse(status.stdout).hidden, false, 'erase status does not report the collection erased');
+  const again = JSON.parse((await h.ok(['import', h.archive, '--json'])).stdout);
+  assert.equal(again.itemsAdded, 0, 'the same archive stores nothing');
+  assert.equal(again.itemsAlreadyPresent, 3);
+  for (const word of Object.values(WORDS)) assert.equal((await h.hits(word)).length, 1);
+
+  // Text output and a second collection rekey (from generation 1 to 2).
+  const text = await h.ok(rekeyArgv(h.collection));
+  assert.match(text.stdout, new RegExp(`^Collection ${h.collection} now uses a new key\\. 3 items copied; the old key is destroyed\\.\\n`
+    + 'The index is rebuilt\\.\\n0 of 0 second copies hold the new keys\\.', 'u'));
+  assert.equal(lineage(h.home, h.collection).filter(k => k.state === 'active').length, 1);
+  for (const word of Object.values(WORDS)) assert.equal((await h.hits(word)).length, 1);
+});
+
+test('test 2, redacted item: not copied and stays hidden; redact of an old seq refused, of a copy seq works', async t => {
+  const h = await rekeyHome(t);
+  const seqA = await h.seqOf(WORDS.a);
+  const seqB = await h.seqOf(WORDS.b);
+  await h.ok(redactArgv([seqA]));
+  const result = JSON.parse((await h.ok([...rekeyArgv(h.collection), '--json'])).stdout);
+  assert.equal(result.copied, 2, 'the redacted item is not copied');
+  assert.equal((await h.hits(WORDS.a)).length, 0, 'the redacted item stays hidden');
+  const copyB = await h.seqOf(WORDS.b);
+  assert.notEqual(copyB, seqB);
+  assert.equal(events(h.home).events.some(e => e.body?.rekeyed_from === seqA), false);
+
+  const refused = await h.run(redactArgv([seqB]));
+  assert.equal(refused.code, 2);
+  assert.match(refused.stderr, /\[REDACT_NOT_ALLOWED\]/u);
+  assert.match(refused.stderr, /its key is destroyed/u);
+  await h.ok(redactArgv([copyB]));
+  assert.equal((await h.hits(WORDS.b)).length, 0, 'the redacted copy is hidden');
+  assert.equal((await h.hits(WORDS.c)).length, 1);
+  const statusA = JSON.parse((await h.ok(['redact', 'status', String(seqA), '--json'])).stdout);
+  assert.equal(statusA.hidden, true);
+});
+
+test('test 3, crash after the copy before the destroy: each item found once; a rerun resumes and finishes', async t => {
+  const h = await rekeyHome(t);
+  const oldKey = lineage(h.home, h.collection)[0].id;
+  const crashed = await h.run([...rekeyArgv(h.collection), '--json'], { hooks: crashAt('after-copy') });
+  assert.equal(crashed.code, 2, crashed.stderr);
+  assert.doesNotMatch(crashed.stderr, /do not run the rekey again/u, 'no finished-guidance before the destroy');
+  const mid = lineage(h.home, h.collection);
+  assert.equal(mid.filter(k => k.state === 'active').length, 2, 'old and new generation active');
+  for (const word of Object.values(WORDS)) assert.equal((await h.hits(word)).length, 1, `${word} once in the crash window`);
+
+  const rerun = JSON.parse((await h.ok([...rekeyArgv(h.collection), '--json'])).stdout);
+  assert.equal(rerun.copied, 3, 'the copies of the first run count; none is written twice');
+  const newKey = lineage(h.home, h.collection).find(k => k.state === 'active').id;
+  assert.equal(itemsUnder(h.home, h.collection, newKey).length, 3, 'no duplicate copy events');
+  assert.equal(keyStates(h.home)[oldKey], 'destroyed');
+  for (const word of Object.values(WORDS)) assert.equal((await h.hits(word)).length, 1);
+});
+
+test('test 4, crash after key.destroyed before finish: a rerun finishes; nothing lost; one event per key', async t => {
+  const h = await rekeyHome(t);
+  const oldKey = lineage(h.home, h.collection)[0].id;
+  const crashed = await h.run(rekeyArgv(h.collection), { hooks: crashAt('after-event') });
+  assert.equal(crashed.code, 2, crashed.stderr);
+  assert.equal(keyStates(h.home)[oldKey], 'active', 'the event exists, the key is not destroyed yet');
+  for (const word of Object.values(WORDS)) assert.equal((await h.hits(word)).length, 1, `${word} once before finish`);
+  const status = JSON.parse((await h.ok(['erase', 'status', h.collection, '--json'])).stdout);
+  assert.equal(status.hidden, false, 'the rekey event does not erase the collection');
+
+  await h.ok(rekeyArgv(h.collection));
+  assert.equal(keyStates(h.home)[oldKey], 'destroyed');
+  const destroyedEvents = events(h.home).events.filter(e => e.kind === 'key.destroyed');
+  assert.deepEqual(destroyedEvents.map(e => e.body), [{ key_id: oldKey }], 'the rerun reuses the event');
+  for (const word of Object.values(WORDS)) assert.equal((await h.hits(word)).length, 1);
+});
+
+test('test 5, in progress: vault rekey --all refuses with the line and changes nothing', async t => {
+  const h = await rekeyHome(t);
+  await h.run(rekeyArgv(h.collection), { hooks: crashAt('after-copy') });
+  const keyring = join(h.home, 'vault', 'keyring', 'keyring.json');
+  const bytes = readFileSync(keyring);
+  const refused = await h.run(['vault', 'rekey', '--all'], { stdin: `${PASSPHRASE}\n${NEW_PASSPHRASE}\n` });
+  assert.equal(refused.code, 2);
+  assert.match(refused.stderr, IN_PROGRESS);
+  assert.match(refused.stderr, /\[REKEY_IN_PROGRESS\]/u);
+  assert.doesNotMatch(refused.stderr, new RegExp(h.collection.replace(/\//gu, '\\/'), 'u'), 'the name is not printed');
+  assert.deepEqual(readFileSync(keyring), bytes, 'keyring unchanged');
+  await h.ok(rekeyArgv(h.collection));
+  const all = await h.run(['vault', 'rekey', '--all'], { stdin: `${PASSPHRASE}\n${NEW_PASSPHRASE}\n` });
+  assert.equal(all.code, 0, all.stderr);
+});
+
+test('ruling (i): collection erase mid-rekey erases every generation; the rerun is refused ERASED', async t => {
+  const h = await rekeyHome(t);
+  await h.run(rekeyArgv(h.collection), { hooks: crashAt('after-copy') });
+  await h.ok(['collection', 'erase', h.collection, '--confirm', h.collection]);
+  assert.ok(lineage(h.home, h.collection).every(k => k.state === 'destroyed'), 'both generations destroyed');
+  const rerun = await h.run(rekeyArgv(h.collection));
+  assert.equal(rerun.code, 2);
+  assert.match(rerun.stderr, /\[ERASED\]/u);
+  for (const word of Object.values(WORDS)) assert.equal((await h.hits(word)).length, 0, `${word} is not readable`);
+  const { events: list } = events(h.home);
+  assert.equal(list.filter(e => e.kind === 'item.imported' && e.collection === h.collection).length, 0,
+    'no item event of the collection replays');
+});
+
+test('ruling (ii): redact a source item mid-rekey (before and after its copy); the rerun finishes, the item stays hidden', async t => {
+  for (const point of ['after-begin', 'after-copy']) {
+    const h = await rekeyHome(t);
+    const seqA = await h.seqOf(WORDS.a);
+    await h.run(rekeyArgv(h.collection), { hooks: crashAt(point) });
+    await h.ok(redactArgv([seqA]));
+    assert.equal((await h.hits(WORDS.a)).length, 0, `${point}: hidden after the redaction`);
+    const rerun = JSON.parse((await h.ok([...rekeyArgv(h.collection), '--json'])).stdout);
+    assert.equal(rerun.copied, point === 'after-begin' ? 2 : 3, `${point}: a redacted source is copied only if it was before`);
+    assert.equal((await h.hits(WORDS.a)).length, 0, `${point}: still hidden after the rekey`);
+    for (const word of [WORDS.b, WORDS.c]) assert.equal((await h.hits(word)).length, 1);
+    const status = JSON.parse((await h.ok(['redact', 'status', String(seqA), '--json'])).stdout);
+    assert.equal(status.hidden, true, `${point}: redact status`);
+    assert.equal(status.removedFromIndex, true, `${point}: removed from the index`);
+    assert.equal(status.itemsHidden, null, `${point}: the original can no longer be read`);
+    assert.ok(lineage(h.home, h.collection).filter(k => k.state === 'active').length === 1);
+  }
+});
+
+test('ruling Q4: profile erase during a collection rekey destroys both active generations', async t => {
+  const h = await rekeyHome(t, { partner: true });
+  await h.run(rekeyArgv(h.partnerCollection), { hooks: crashAt('after-copy') });
+  const mid = lineage(h.home, h.partnerCollection);
+  assert.equal(mid.filter(k => k.state === 'active').length, 2);
+  await h.ok(['profile', 'erase', 'partner', '--confirm', 'partner']);
+  const states = keyStates(h.home);
+  for (const { id } of mid) assert.equal(states[id], 'destroyed', 'every generation is destroyed');
+  assert.equal((await h.hits(PARTNER_WORD)).length, 0);
+  for (const word of Object.values(WORDS)) assert.equal((await h.hits(word)).length, 1, 'the owner collection stays');
+});
+
+test('test 6, refusals before any write: unknown, system, erased; nothing in the vault changes', async t => {
+  const h = await rekeyHome(t);
+  const vaultDir = join(h.home, 'vault');
+  const refuse = async (collection, code) => {
+    const before = snapshot(vaultDir);
+    const result = await h.run(rekeyArgv(collection));
+    assert.equal(result.code, 2, `${collection}: ${result.stderr}`);
+    assert.match(result.stderr, new RegExp(`\\[${code}\\]`, 'u'), collection);
+    assert.deepEqual(snapshot(vaultDir), before, `${collection}: no vault file changed`);
+    return result;
+  };
+  await refuse('me/nothing-here/2099', 'UNKNOWN_COLLECTION');
+  const bare = await refuse('system', 'REKEY_REFUSED');
+  assert.equal(bare.kdf, 0, 'refused before the credential is used');
+  await refuse('me/system', 'UNKNOWN_COLLECTION');
+  await h.ok(['collection', 'erase', h.collection, '--confirm', h.collection]);
+  await refuse(h.collection, 'ERASED');
+});
+
+test('test 7, rekey after vault rekey --all: every historical key of the name destroyed, items readable', async t => {
+  const h = await rekeyHome(t);
+  const all = await h.run(['vault', 'rekey', '--all'], { stdin: `${PASSPHRASE}\n${NEW_PASSPHRASE}\n` });
+  assert.equal(all.code, 0, all.stderr);
+  h.setPassphrase(NEW_PASSPHRASE);
+  const before = lineage(h.home, h.collection, NEW_PASSPHRASE);
+  assert.ok(before.filter(k => k.state === 'active').length >= 2, 'a historical key and the current one are active');
+  const result = JSON.parse((await h.ok([...rekeyArgv(h.collection), '--json'])).stdout);
+  assert.equal(result.copied, 3);
+  // A destroyed historical key has no readable label, so the lineage no longer lists it: check the keyring states.
+  const states = keyStates(h.home, NEW_PASSPHRASE);
+  for (const { id } of before) assert.equal(states[id], 'destroyed', 'every earlier key destroyed');
+  const after = lineage(h.home, h.collection, NEW_PASSPHRASE);
+  assert.equal(after.filter(k => k.state === 'active').length, 1);
+  const destroyedEvents = events(h.home, NEW_PASSPHRASE).events.filter(e => e.kind === 'key.destroyed');
+  assert.deepEqual(destroyedEvents.map(e => e.body.key_id).sort(), before.map(k => k.id).sort(), 'one event per old key');
+  for (const word of Object.values(WORDS)) assert.equal((await h.hits(word)).length, 1);
+  const again = JSON.parse((await h.ok(['import', h.archive, '--json'])).stdout);
+  assert.equal(again.itemsAdded, 0);
+});
