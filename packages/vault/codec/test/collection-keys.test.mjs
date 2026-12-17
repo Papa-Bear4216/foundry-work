@@ -13,8 +13,9 @@ import { getKdfCallCountForTest, resetKdfCallCountForTest } from '../src/keyring
 import { setErasureKeysObserverForTest } from '../src/collection-keys.ts';
 import { formatRecoveryKey } from '../src/recovery.ts';
 import {
-  collectionKeyId, create, decodeKeyring, decodeRecord, decodeRecoveryKey, destroyErasureKeys, encodeKeyring, encodeRecord,
-  ensureCollectionKeys, erasureKeyIds, rekeyAll, unlockVault,
+  beginCollectionRekey, collectionGenerations, collectionKeyId, create, decodeKeyring, decodeRecord, decodeRecoveryKey,
+  destroyErasureKeys, encodeKeyring, encodeRecord, ensureCollectionKeys, erasureKeyIds, finishCollectionRekey, rekeyAll,
+  unlockVault,
 } from '../src/index.ts';
 
 const PASSPHRASE = 'TEST ONLY collection keys passphrase';
@@ -547,4 +548,143 @@ test('P-2a step-1 window: an erased profile or collection whose keys are still a
     ring.partner.keyIds.get('partner/test-source/2024'));
   assert.equal(ensureCollectionKeys(ring.path, ring.vaultId, ring.credential, 'partner', ['partner/test-source/2025'],
     collectionGone).created, 1);
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// P-2c2a (A-55): collection key generations.
+
+/** The A-55 generation rule, written out independently of the code under test (g = 0 is the pinned A-41 input). */
+function expectedGenerationId(masterKey, vaultId, profileKeyId, name, generation) {
+  return expectedId(masterKey, vaultId, profileKeyId, generation === 0 ? name : `${name}\n${generation}`);
+}
+
+test('A-55 vectors: generation 0 is the A-41 ID byte for byte; generation 1 appends "\\n1" (fixed vectors)', t => {
+  const masterKey = Buffer.alloc(32, 0x11);
+  const vaultId = '22'.repeat(16);
+  const P = '33'.repeat(16);
+  const name = 'TEST ONLY/mail';
+  const g0 = '25ae91f2ad48fb73f31ff8a38522f2dc';
+  const g1 = '5d45f16b5ec58b5851eccebcb4777dc8';
+  assert.equal(expectedId(masterKey, vaultId, P, name), g0, 'the fixed vector is the A-41 rule');
+  assert.equal(expectedGenerationId(masterKey, vaultId, P, name, 1), g1);
+  const markerId = expectedId(masterKey, vaultId, P, MARKER);
+  const ring = buildRing(t, [signing(), profile(P, 'me'), collection(markerId, P, MARKER), collection(g0, P, name)],
+    { vaultId, masterKey });
+  assert.equal(collectionKeyId(unlock(ring), 'me', name), g0, 'generation 0 resolves to today\'s ID');
+  assert.deepEqual(collectionGenerations(unlock(ring), 'me', name), { current: 0, currentKeyId: g0, activeBelow: [] });
+  const rotated = buildRing(t, [signing(), profile(P, 'me'), collection(markerId, P, MARKER),
+    destroyed(g0, 'collection', P), collection(g1, P, name)], { vaultId, masterKey });
+  assert.equal(collectionKeyId(unlock(rotated), 'me', name), g1, 'a destroyed g0 below an active g1 is not erased');
+  assert.deepEqual(collectionGenerations(unlock(rotated), 'me', name), { current: 1, currentKeyId: g1, activeBelow: [] });
+});
+
+/** A keyring with "me", its marker, `me/mail` and `me/notes` (the latter must never change). */
+function rotationRing(t) {
+  const ring = buildRing(t, [signing()]);
+  const made = ensureCollectionKeys(ring.path, ring.vaultId, ring.credential, 'me', ['me/mail', 'me/notes']);
+  return { ...ring, P: made.profileKeyId, g0: made.keyIds.get('me/mail'), notes: made.keyIds.get('me/notes') };
+}
+
+test('A-55 begin: generation 1 is published active beside generation 0; new writes resolve to it; resume writes nothing',
+  t => {
+    const ring = rotationRing(t);
+    const before = parse(ring.path);
+    const begun = beginCollectionRekey(ring.path, ring.vaultId, ring.credential, 'me', 'me/mail');
+    const unlocked = unlock(ring);
+    const g1 = expectedGenerationId(unlocked.masterKey, ring.vaultId, ring.P, 'me/mail', 1);
+    assert.deepEqual(begun, { oldKeyIds: [ring.g0], newKeyId: g1, resumed: false });
+    assert.equal(unlocked.keyring.version, before.version + 1, 'one publish');
+    assert.equal(unlocked.keyring.keys.length, before.keys.length + 1, 'exactly one new entry');
+    assert.deepEqual([entryOf(unlocked, ring.g0).state, entryOf(unlocked, g1).state], ['active', 'active']);
+    assert.equal(entryOf(unlocked, g1).parent, ring.P);
+    assert.equal(unlocked.collectionLabels.get(g1), 'me/mail', 'the new generation carries the name as its label');
+    assert.deepEqual(collectionGenerations(unlocked, 'me', 'me/mail'),
+      { current: 1, currentKeyId: g1, activeBelow: [ring.g0] }, 'in progress is reported');
+    assert.equal(collectionKeyId(unlocked, 'me', 'me/mail'), g1, 'new writes go to generation 1');
+    assert.equal(collectionKeyId(unlocked, 'me', 'me/notes'), ring.notes, 'another collection is untouched');
+
+    const bytes = readFileSync(ring.path);
+    const ensured = ensureCollectionKeys(ring.path, ring.vaultId, ring.credential, 'me', ['me/mail']);
+    assert.equal(ensured.created, 0, 'ensureCollectionKeys creates nothing for the name');
+    assert.equal(ensured.keyIds.get('me/mail'), g1);
+    assert.deepEqual(readFileSync(ring.path), bytes);
+
+    const again = beginCollectionRekey(ring.path, ring.vaultId, ring.credential, 'me', 'me/mail');
+    assert.deepEqual(again, { oldKeyIds: [ring.g0], newKeyId: g1, resumed: true }, 'resume: same IDs');
+    assert.deepEqual(readFileSync(ring.path), bytes, 'resume: keyring bytes unchanged (no publish)');
+  });
+
+test('A-55 finish: generation 0 destroyed in one publish, generation 1 active, the name is not erased; repeat is a no-op',
+  t => {
+    const ring = rotationRing(t);
+    const { newKeyId: g1 } = beginCollectionRekey(ring.path, ring.vaultId, ring.credential, 'me', 'me/mail');
+    const version = parse(ring.path).version;
+    const finished = finishCollectionRekey(ring.path, ring.vaultId, ring.credential, 'me', 'me/mail');
+    assert.deepEqual(finished, { keyIds: [ring.g0], destroyed: 1, version: version + 1 });
+    const unlocked = unlock(ring);
+    assert.equal(entryOf(unlocked, ring.g0).state, 'destroyed');
+    assert.equal(entryOf(unlocked, g1).state, 'active');
+    assert.equal(entryOf(unlocked, ring.notes).state, 'active', 'another collection is untouched');
+    assert.equal(collectionKeyId(unlocked, 'me', 'me/mail'), g1, 'not ERASED: the current generation is active');
+    assert.deepEqual(collectionGenerations(unlocked, 'me', 'me/mail'), { current: 1, currentKeyId: g1, activeBelow: [] });
+    const ensured = ensureCollectionKeys(ring.path, ring.vaultId, ring.credential, 'me', ['me/mail', 'me/new']);
+    assert.equal(ensured.keyIds.get('me/mail'), g1);
+    assert.equal(ensured.created, 1, 'only the new name gets a key');
+
+    const bytes = readFileSync(ring.path);
+    const again = finishCollectionRekey(ring.path, ring.vaultId, ring.credential, 'me', 'me/mail');
+    assert.deepEqual(again, { keyIds: [], destroyed: 0, version: parse(ring.path).version });
+    assert.deepEqual(readFileSync(ring.path), bytes, 'a repeated finish writes nothing');
+
+    // The next rotation starts from generation 1.
+    const next = beginCollectionRekey(ring.path, ring.vaultId, ring.credential, 'me', 'me/mail');
+    assert.deepEqual(next, { oldKeyIds: [g1], resumed: false,
+      newKeyId: expectedGenerationId(unlocked.masterKey, ring.vaultId, ring.P, 'me/mail', 2) });
+  });
+
+test('A-55 refusals: unknown, reserved, marker, system and erased targets fail before any keyring change', t => {
+  const ring = rotationRing(t);
+  ensureCollectionKeys(ring.path, ring.vaultId, ring.credential, 'me', ['system', 'me/gone']);
+  const begin = (profileLabel, name, erased) => () =>
+    beginCollectionRekey(ring.path, ring.vaultId, ring.credential, profileLabel, name, erased);
+  const finish = (profileLabel, name) => () =>
+    finishCollectionRekey(ring.path, ring.vaultId, ring.credential, profileLabel, name);
+  for (const [label, action, code] of [
+    ['unknown name (begin)', begin('me', 'me/unknown'), 'KEY'],
+    ['unknown name (finish)', finish('me', 'me/unknown'), 'KEY'],
+    ['unknown profile (begin)', begin('nobody', 'nobody/x'), 'KEY'],
+    ['unknown profile (finish)', finish('nobody', 'nobody/x'), 'KEY'],
+    ['reserved name', begin('me', 'foundry:anything'), 'KEY'],
+    ['marker (begin)', begin('me', MARKER), 'KEY'],
+    ['marker (finish)', finish('me', MARKER), 'KEY'],
+    ['system (begin)', begin('me', 'system'), 'KEY'],
+    ['system (finish)', finish('me', 'system'), 'KEY'],
+    ['erased profile set', begin('me', 'me/mail', { profiles: new Set(['me']) }), 'ERASED'],
+    ['erased collection set', begin('me', 'me/mail', { collections: new Set(['me/mail']) }), 'ERASED'],
+  ]) assertFailsUnchanged(ring.path, action, code, label);
+
+  destroyErasureKeys(ring.path, ring.vaultId, ring.credential, { profile: 'me', collection: 'me/gone' });
+  assertFailsUnchanged(ring.path, begin('me', 'me/gone'), 'ERASED', 'erased collection (destroyed current) begin');
+  assertFailsUnchanged(ring.path, finish('me', 'me/gone'), 'ERASED', 'erased collection (destroyed current) finish');
+  assert.throws(() => collectionGenerations(unlock(ring), 'me', 'me/gone'), { code: 'ERASED' });
+});
+
+test('A-55 fail closed: an active entry with another label at a generation >= 1 ID is never resolved (KEY)', t => {
+  const masterKey = crypto.randomBytes(32);
+  const vaultId = newId();
+  const P = newId();
+  const g0 = expectedId(masterKey, vaultId, P, 'me/x');
+  // TEST ONLY: the codec accepts "\n" in a name, so `me/x\n1` derives the ID of generation 1 of `me/x`.
+  const g1 = expectedGenerationId(masterKey, vaultId, P, 'me/x', 1);
+  assert.equal(g1, expectedId(masterKey, vaultId, P, 'me/x\n1'), 'the two inputs are the same bytes');
+  const ring = buildRing(t, [signing(), profile(P, 'me'), collection(expectedId(masterKey, vaultId, P, MARKER), P, MARKER),
+    collection(g0, P, 'me/x'), collection(g1, P, 'me/x\n1')], { vaultId, masterKey });
+  const unlocked = unlock(ring);
+  assert.throws(() => collectionKeyId(unlocked, 'me', 'me/x'), { code: 'KEY' });
+  assert.throws(() => collectionGenerations(unlocked, 'me', 'me/x'), { code: 'KEY' });
+  assertFailsUnchanged(ring.path, () => ensureCollectionKeys(ring.path, ring.vaultId, ring.credential, 'me', ['me/x']),
+    'KEY', 'ensure');
+  assertFailsUnchanged(ring.path, () => beginCollectionRekey(ring.path, ring.vaultId, ring.credential, 'me', 'me/x'),
+    'KEY', 'begin');
+  assert.equal(collectionKeyId(unlocked, 'me', 'me/x\n1'), g1, 'the other name still resolves at its generation 0');
 });
