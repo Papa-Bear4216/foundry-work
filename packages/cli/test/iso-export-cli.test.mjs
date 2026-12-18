@@ -211,6 +211,13 @@ test('(P-2d 2) export without the flag: no credential, no event, no register, be
   assert.ok(!Object.hasOwn(json, 'isoExport'));
   assert.ok(!existsSync(join(h.home, REGISTER_NAME)), 'nothing is written in the home');
   assert.equal(exportEvents(h.home).length, 0);
+  // Fix r3 (r3-2): the plain text keeps the one-line open-file count and seal hint of main c90c377, byte for byte.
+  assert.ok(json.openFilesNotExported > 0, 'the plain export has open files');
+  const plainText = await runInline(h.dir, ['vault', 'export-iso', join(h.dir, 'plain-text.iso'), '--vault', h.home]);
+  assert.equal(plainText.code, 0, plainText.stderr);
+  assert.ok(plainText.stdout.includes(`\n${json.openFilesNotExported} file(s) of the open segment are not on the image; `
+    + 'run `foundry vault seal` first to include them.\n'), plainText.stdout);
+  assert.doesNotMatch(plainText.stdout, /^Run `foundry vault seal`/mu);
   const refused = await runInline(h.dir, ['vault', 'export-iso', join(h.dir, 'x.iso'), '--vault', h.home, '--passphrase-stdin'], STDIN);
   assert.equal(refused.code, 1);
   assert.match(refused.stderr, /\[USAGE\]\n$/u);

@@ -2772,9 +2772,12 @@ async function exportIsoCommand(ctx: Context): Promise<void> {
         + (open.ownRecordOnImage
           ? 'Its own record was sealed onto this image (its segment became full).\n'
           : 'Its own record is in the open segment, so it is not on this image.\n'))
-    // Fix r2 (m3): the count on its own line whenever it is non-zero; the seal hint only for other records.
-    + (result.openFiles > 0 ? `${result.openFiles} file(s) of the open segment are not on the image.\n` : '')
-    + (others ? 'Run `foundry vault seal` first to include them.\n' : '')
+    // Without the flag: the text of before P-2d, byte for byte (fix r3, r3-2). With it (fix r2, m3): the count on its
+    // own line whenever it is non-zero; the seal hint only for other records.
+    + (open === undefined
+      ? (others ? `${result.openFiles} file(s) of the open segment are not on the image; run \`foundry vault seal\` first to include them.\n` : '')
+      : (result.openFiles > 0 ? `${result.openFiles} file(s) of the open segment are not on the image.\n` : '')
+        + (others ? 'Run `foundry vault seal` first to include them.\n' : ''))
     + `${FINALISE_DISC}\n\n`
     + `${vault.anchorText(result.anchor)}\n`);
 }
