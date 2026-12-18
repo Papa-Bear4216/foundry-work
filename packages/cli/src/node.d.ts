@@ -83,6 +83,8 @@ declare module 'node:fs' {
   export function renameSync(from: string, to: string): void;
   export function rmSync(path: string, options?: { recursive?: boolean; force?: boolean }): void;
   export function mkdtempSync(prefix: string): string;
+  /** P-5 `foundry check`: free space of the drive that holds a path. */
+  export function statfsSync(path: string): { bavail: number | bigint; bsize: number | bigint };
   export function createReadStream(path: string | null, options: { fd: number; autoClose?: boolean }): import('node:stream').Readable;
 }
 
@@ -91,6 +93,9 @@ declare module 'node:tty' {
 }
 
 declare module 'node:os' {
+  export function availableParallelism(): number;
+  export function freemem(): number;
+  export function totalmem(): number;
   export function homedir(): string;
   export function hostname(): string;
   export function tmpdir(): string;
@@ -244,6 +249,11 @@ declare module 'node:child_process' {
   export function spawnSync(
     command: string, args: readonly string[], options: { stdio: 'ignore'; windowsHide: boolean },
   ): { status: number | null };
+  /** P-5 `foundry check`: one fixed read-only OS query. */
+  export function spawnSync(
+    command: string, args: readonly string[],
+    options: { shell: false; encoding: 'utf8'; windowsHide: boolean; timeout: number },
+  ): { status: number | null; stdout: string; error?: Error };
 }
 
 declare function setTimeout(callback: () => void, ms: number): { unref(): void };

@@ -28,20 +28,63 @@ function blocker(api) {
 }
 
 const require = createRequire(import.meta.url);
+const allowLoopback = process.env.CLI_OFFLINE_ALLOW_LOOPBACK === '1';
+
+function isLoopbackListenArgs(args) {
+  if (args.length === 0) return false;
+  const first = args[0];
+  if (typeof first === 'object' && first !== null) {
+    return first.host === '127.0.0.1'
+      && first.path === undefined
+      && first.fd === undefined
+      && first.handle === undefined;
+  }
+  if (typeof first === 'number' || (typeof first === 'string' && /^[0-9]+$/u.test(first))) {
+    return args[1] === '127.0.0.1';
+  }
+  return false;
+}
 
 const moduleFns = {
-  net: ['connect', 'createConnection', 'createServer', 'Socket', 'Stream', 'Server'],
+  net: allowLoopback ? ['connect', 'createConnection', 'createServer'] : ['connect', 'createConnection', 'createServer', 'Socket', 'Stream', 'Server'],
   tls: ['connect', 'createServer', 'TLSSocket', 'Server'],
   dgram: ['createSocket', 'Socket'],
-  dns: [
+  dns: (allowLoopback ? [
+    'lookupService', 'resolve', 'resolve4', 'resolve6', 'resolveAny', 'resolveCaa',
+    'resolveCname', 'resolveMx', 'resolveNaptr', 'resolveNs', 'resolvePtr', 'resolveSoa',
+    'resolveSrv', 'resolveTxt', 'reverse', 'Resolver',
+  ] : [
     'lookup', 'lookupService', 'resolve', 'resolve4', 'resolve6', 'resolveAny', 'resolveCaa',
     'resolveCname', 'resolveMx', 'resolveNaptr', 'resolveNs', 'resolvePtr', 'resolveSoa',
     'resolveSrv', 'resolveTxt', 'reverse', 'Resolver',
-  ],
-  http: ['request', 'get', 'createServer', 'Agent', 'ClientRequest', 'Server'],
+  ]),
+  http: allowLoopback ? ['request', 'get', 'Agent', 'ClientRequest'] : ['request', 'get', 'createServer', 'Agent', 'ClientRequest', 'Server'],
   https: ['request', 'get', 'createServer', 'Agent', 'Server'],
   http2: ['connect', 'createServer', 'createSecureServer'],
 };
+
+if (allowLoopback) {
+  const netMod = require('node:net');
+  const origNetListen = netMod.Server.prototype.listen;
+  netMod.Server.prototype.listen = function guardedLoopbackListen(...args) {
+    if (!isLoopbackListenArgs(args)) block('net.Server.listen:non-loopback');
+    return origNetListen.apply(this, args);
+  };
+  const httpMod = require('node:http');
+  if (Object.hasOwn(httpMod.Server.prototype, 'listen')) {
+    const origHttpListen = httpMod.Server.prototype.listen;
+    httpMod.Server.prototype.listen = function guardedHttpLoopbackListen(...args) {
+      if (!isLoopbackListenArgs(args)) block('http.Server.listen:non-loopback');
+      return origHttpListen.apply(this, args);
+    };
+  }
+  const dnsMod = require('node:dns');
+  const origDnsLookup = dnsMod.lookup;
+  dnsMod.lookup = function guardedLoopbackLookup(hostname, ...rest) {
+    if (hostname !== '127.0.0.1') block('dns.lookup');
+    return origDnsLookup.call(this, hostname, ...rest);
+  };
+}
 
 for (const [modName, names] of Object.entries(moduleFns)) {
   const mod = require(`node:${modName}`);

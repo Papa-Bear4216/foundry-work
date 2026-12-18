@@ -1,0 +1,134 @@
+import assert from 'node:assert/strict';
+import { request as httpRequest } from 'node:http';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { describe, it } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { openerCommand } from '../dist/open.js';
+import { startWizard } from '../dist/server.js';
+
+const REAL_CLI = fileURLToPath(new URL('../../cli/bin/foundry.mjs', import.meta.url));
+
+function rawHttp(port, { method = 'GET', path = '/', headers = {}, body = '' } = {}) {
+  return new Promise((resolveReq, rejectReq) => {
+    const req = httpRequest({ host: '127.0.0.1', port, method, path, headers }, res => {
+      const chunks = [];
+      res.on('data', c => chunks.push(c));
+      res.on('end', () => resolveReq({
+        status: res.statusCode,
+        headers: res.headers,
+        body: Buffer.concat(chunks).toString('utf8'),
+      }));
+    });
+    req.on('error', rejectReq);
+    if (body) req.write(body);
+    req.end();
+  });
+}
+
+describe('Wizard HTTP security & opener (W2, B1, B2)', () => {
+  it('enforces one-time token, cookie, Host, Origin, fixed endpoints, body limit, and no CORS', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'foundry-wiz-sec-'));
+    const handle = await startWizard({ cliEntry: REAL_CLI, vault: dir, closeGraceMs: 20 });
+    try {
+      assert.match(handle.url, /^http:\/\/127\.0\.0\.1:\d+\/\?token=[0-9a-f]{64}$/u);
+      const parsed = new URL(handle.url);
+      const port = Number(parsed.port);
+      const tokenPath = `/?token=${parsed.searchParams.get('token')}`;
+      const host = `127.0.0.1:${port}`;
+      const origin = `http://127.0.0.1:${port}`;
+
+      // HEAD on token URL must NOT consume the token
+      const headToken = await rawHttp(port, { method: 'HEAD', path: tokenPath, headers: { Host: host } });
+      assert.equal(headToken.status, 403);
+
+      // Wrong Host refused
+      const badHost = await rawHttp(port, { method: 'GET', path: '/', headers: { Host: `localhost:${port}` } });
+      assert.equal(badHost.status, 400);
+
+      // First GET on token URL exchanges it for HttpOnly SameSite=Strict cookie
+      const exchange = await rawHttp(port, { method: 'GET', path: tokenPath, headers: { Host: host } });
+      assert.equal(exchange.status, 303);
+      assert.equal(exchange.headers.location, '/');
+      const setCookie = exchange.headers['set-cookie']?.[0] ?? '';
+      assert.match(setCookie, /^foundry_wizard=[0-9a-f]{64}; HttpOnly; SameSite=Strict; Path=\/$/u);
+      assert.equal(exchange.headers['access-control-allow-origin'], undefined);
+      assert.equal(exchange.headers['cache-control'], 'no-store');
+      assert.equal(exchange.headers['x-frame-options'], 'DENY');
+      const cookie = setCookie.split(';')[0];
+
+      // Token reuse refused
+      const reuse = await rawHttp(port, { method: 'GET', path: tokenPath, headers: { Host: host } });
+      assert.equal(reuse.status, 403);
+
+      // Missing / forged cookie refused
+      const noCookie = await rawHttp(port, { method: 'GET', path: '/', headers: { Host: host } });
+      assert.equal(noCookie.status, 403);
+      const badCookie = await rawHttp(port, {
+        method: 'POST', path: '/api/heartbeat',
+        headers: { Host: host, Origin: origin, Cookie: 'foundry_wizard=0000' },
+      });
+      assert.equal(badCookie.status, 403);
+
+      // Wrong or missing Origin on POST refused
+      const noOrigin = await rawHttp(port, {
+        method: 'POST', path: '/api/heartbeat', headers: { Host: host, Cookie: cookie },
+      });
+      assert.equal(noOrigin.status, 403);
+      const badOrigin = await rawHttp(port, {
+        method: 'POST', path: '/api/heartbeat',
+        headers: { Host: host, Origin: 'http://evil.example', Cookie: cookie },
+      });
+      assert.equal(badOrigin.status, 403);
+
+      // Unknown paths 404
+      for (const [m, p] of [['GET', '/etc/passwd'], ['GET', '/?foo=bar'], ['POST', '/api/erase'], ['POST', '/api/step/2']]) {
+        const res = await rawHttp(port, {
+          method: m, path: p, headers: { Host: host, Origin: origin, Cookie: cookie },
+        });
+        assert.equal(res.status, 404, `${m} ${p} should 404`);
+      }
+
+      // Over-limit body 413
+      const bigBody = 'x'.repeat(65 * 1024);
+      const tooBig = await rawHttp(port, {
+        method: 'POST', path: '/api/heartbeat',
+        headers: { Host: host, Origin: origin, Cookie: cookie, 'Content-Length': String(Buffer.byteLength(bigBody)) },
+        body: bigBody,
+      });
+      assert.equal(tooBig.status, 413);
+
+      // Static files 200
+      for (const p of ['/', '/wizard.css', '/wizard.js']) {
+        const res = await rawHttp(port, { method: 'GET', path: p, headers: { Host: host, Cookie: cookie } });
+        assert.equal(res.status, 200, `GET ${p} should 200`);
+        assert.equal(res.headers['access-control-allow-origin'], undefined);
+      }
+
+      // Step 1 check
+      const step1 = await rawHttp(port, {
+        method: 'POST', path: '/api/step/1',
+        headers: { Host: host, Origin: origin, Cookie: cookie },
+      });
+      assert.equal(step1.status, 200);
+      const step1Json = JSON.parse(step1.body);
+      assert.equal(step1Json.ok, true);
+      assert.ok(typeof step1Json.check?.ram?.totalBytes === 'number');
+      assert.ok(typeof step1Json.check?.cpu?.cores === 'number');
+    } finally {
+      await handle.close('closed');
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('openerCommand uses fixed args without shell and rejects non-wizard URLs', () => {
+    const valid = `http://127.0.0.1:43210/?token=${'a'.repeat(64)}`;
+    const win = openerCommand(valid, 'win32', { SystemRoot: 'C:\\Windows' });
+    assert.deepEqual(win, { command: 'C:\\Windows\\System32\\rundll32.exe', args: ['url.dll,FileProtocolHandler', valid] });
+    const lin = openerCommand(valid, 'linux', {});
+    assert.deepEqual(lin, { command: 'xdg-open', args: [valid] });
+    assert.equal(openerCommand(valid, 'darwin', {}), undefined);
+    assert.throws(() => openerCommand('https://example.com/', 'win32', {}), /not a wizard address/u);
+  });
+});

@@ -11,6 +11,7 @@ const sources = {
   importers: 'packages/importers',
   'foundry-profiles': 'packages/profiles',
   'foundry-index': 'packages/index',
+  'foundry-wizard': 'packages/wizard',
   [addon]: 'node_modules/' + addon,
 };
 const dependencies = {};
