@@ -125,6 +125,10 @@ async function promptNew(terminal: PromptIo, track: (pending: Cancellable) => vo
  */
 async function readSecrets(run: Run, fd: number, terminal: PromptIo, secrets: CommandSecrets,
   track: (read: StdinRead) => void, trackPrompt: (pending: Cancellable) => void): Promise<CommandRequest['credential']> {
+  // P-2d (A-57): an ISO export with the keyring records an event, so it reads the current credential.
+  if (run.command === 'vault export-iso' && run.includeKeyring === true) {
+    return readCurrentCredential(run, fd, terminal, secrets, track, trackPrompt);
+  }
   switch (run.command) {
     case 'vault verify':
     // P-3: keyless second-copy commands (only `vault copy init`, `vault seal` and `vault session` read a key).
@@ -529,7 +533,8 @@ export async function runCli(argv: readonly string[], options: RunOptions = {}):
     const credential = await readSecrets(run, stdinFd, terminal, secrets, read => { pendingRead = read; }, trackPrompt);
     pendingRead = undefined;
     pendingPrompt = undefined;
-    request.credential = isKeyed(run.command) || run.command === 'vault rekey' ? credential : undefined;
+    request.credential = isKeyed(run.command, { includeKeyring: run.includeKeyring === true }) || run.command === 'vault rekey'
+      ? credential : undefined;
     if (finished) return 2;
     return options.inline ? executeCommand(request, io, options.testHooks) : runInWorker(request, options.testHooks ?? {}, io, handle, lock !== undefined);
   };

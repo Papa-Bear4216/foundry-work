@@ -137,7 +137,9 @@ const COMMANDS: Readonly<Record<CommandName, CommandSpec>> = {
   'vault session': { words: 2, positional: 'target', options: [...COMMON, ...CREDENTIAL, 'json', 'copy', 'anchor-svg', 'qr-invert'], keyed: true },
   'vault status': { words: 2, options: [...COMMON, 'json'], keyed: false },
   'vault reminder': { words: 2, options: [...COMMON, 'json', 'verify'], keyed: false },
-  'vault export-iso': { words: 2, positional: 'output', options: [...COMMON, 'json', 'include-keyring-irreversible'], keyed: false },
+  // Keyless without the flag. P-2d (A-57): keyed with `--include-keyring-irreversible` (`isKeyed`), because it records
+  // the export as a `copy.exported` event; a credential flag without it is refused in `parseArgs`.
+  'vault export-iso': { words: 2, positional: 'output', options: [...COMMON, ...CREDENTIAL, 'json', 'include-keyring-irreversible'], keyed: false },
   // Keyless check of a second copy against an anchor or the recorded seal (fix round 1, finding 32).
   'vault verify-copy': { words: 2, positional: 'target', options: [...COMMON, 'json', 'anchor', 'copy'], keyed: false },
   'vault schedule set': { words: 3, options: [...COMMON, 'json', 'cadence', 'verify'], keyed: false },
@@ -417,7 +419,12 @@ export function parseCommandLine(argv: readonly string[], env: Readonly<Record<s
   }
   const passphraseStdin = values['passphrase-stdin'] === true;
   const recoveryKeyStdin = values['recovery-key-stdin'] === true;
-  if (spec.keyed && passphraseStdin && recoveryKeyStdin) {
+  // P-2d (A-57): `vault export-iso` reads a credential only with `--include-keyring-irreversible`.
+  const keyringExport = command === 'vault export-iso' && values['include-keyring-irreversible'] === true;
+  if (command === 'vault export-iso' && !keyringExport && (passphraseStdin || recoveryKeyStdin)) {
+    throw usage('vault export-iso reads no key without --include-keyring-irreversible');
+  }
+  if ((spec.keyed || keyringExport) && passphraseStdin && recoveryKeyStdin) {
     throw usage('give either --passphrase-stdin or --recovery-key-stdin, not both');
   }
   const vault = textOption(values.vault);
@@ -489,8 +496,9 @@ export function parseCommandLine(argv: readonly string[], env: Readonly<Record<s
   };
 }
 
-export function isKeyed(command: CommandName): boolean {
-  return COMMANDS[command].keyed;
+/** P-2d (A-57): `vault export-iso` is keyed only with `--include-keyring-irreversible`. */
+export function isKeyed(command: CommandName, options: { includeKeyring?: boolean } = {}): boolean {
+  return COMMANDS[command].keyed || (command === 'vault export-iso' && options.includeKeyring === true);
 }
 
 export const HELP: Readonly<Record<CommandName | 'main', string>> = {
@@ -634,9 +642,11 @@ terminal prompt, or from stdin with --passphrase-stdin / --recovery-key-stdin.
   'vault reminder': 'Usage: foundry vault reminder [--verify] [--json]\n'
     + '  Checks the seal age against the cadence and records the check. --verify also runs the keyless vault check.\n'
     + '  The scheduled reminder runs this command; it never reads a key.\n',
-  'vault export-iso': 'Usage: foundry vault export-iso <file.iso> [--include-keyring-irreversible] [--json]\n'
+  'vault export-iso': 'Usage: foundry vault export-iso <file.iso> [--include-keyring-irreversible\n'
+    + '       [--passphrase-stdin | --recovery-key-stdin]] [--json]\n'
     + '  Writes VAULT.json, HEAD.json and every sealed segment as an ISO 9660 + Joliet image. The keyring is left out:\n'
-    + '  a key burned to a disc can never be erased. --include-keyring-irreversible adds it anyway.\n',
+    + '  a key burned to a disc can never be erased. --include-keyring-irreversible adds it anyway; it then reads a key\n'
+    + '  and records the export, which counts as a copy that still holds the old key after every later erase or rekey.\n',
   'vault verify-copy': 'Usage: foundry vault verify-copy <folder> [--anchor <compact anchor>] [--copy <label>] [--json]\n'
     + '  Checks a second copy without a key. With --anchor (the "compact" line of a printed anchor), the copy must hold\n'
     + '  that segment with that hash, so an older copy fails; no Foundry folder is needed. Without it, the copy must hold\n'

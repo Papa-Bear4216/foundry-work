@@ -6,7 +6,7 @@
  */
 export * from './index.ts';
 export {
-  addCopyRecord, assertCadence, assertCopyLabel, assertSealFitsRegister, beginCopySeal, CADENCE_DAYS, CADENCES,
+  addCopyRecord, addIsoExport, COPY_EXPORTED, copyExportedBody, assertCadence, assertCopyLabel, assertSealFitsRegister, beginCopySeal, CADENCE_DAYS, CADENCES,
   canonicalPath, checkFileSystem, checkSecondCopySession, clearInitIntent, copyTargetKey, readInitIntent,
   verifySecondCopy, writeInitIntent, COPY_REGISTERED, COPY_SEALED, COPY_UNCONFIRMED, copyInitRefusal,
   copyRegisteredBody, copyRegisterStatus, copySealedBody, copyUnconfirmedBody, defaultRunner, diskRelation, emptyRegister,
@@ -15,7 +15,7 @@ export {
   readCopyRegister, recordSeal, registerFromEvents, replayCopyRegister, SecondCopyError, selectCopy, writeCopyRegister,
 } from './second-copy.ts';
 export type {
-  Cadence, CommandResult, CommandRunner, CopyCheck, CopyCheckpoint, CopyInitIntent, CopySync, CopyEvent, CopyHead, CopyInitResult, CopyRecord, CopyRegister,
+  Cadence, CommandResult, CommandRunner, CopyCheck, CopyCheckpoint, CopyInitIntent, CopySync, CopyEvent, CopyHead, CopyInitResult, CopyRecord, CopyRegister, IsoExportRecord,
   CopyStatus, CopyTargetState, DiskRelation, FileSystemProbe, FileSystemReport, InitOptions, RegisterState,
   RefusalOptions, RegisterStatus, SealResult, SecondCopyErrorCode, SessionOptions, SessionReport, TargetOptions,
 } from './second-copy.ts';

@@ -551,7 +551,9 @@ test('export-iso writes a keyless image by default and warns before an irreversi
   assert.ok(!readFileSync(iso).includes(Buffer.from('keyring.json')), 'no keyring entry in the primary tree');
   const exists = await runInline(dir, ['vault', 'export-iso', iso, '--vault', home]);
   assert.match(exists.stderr, /\[OUTPUT_EXISTS\]\n$/u);
-  const keyed = await runInline(dir, ['vault', 'export-iso', join(dir, 'with-key.iso'), '--vault', home, '--include-keyring-irreversible', '--json']);
+  // P-2d (A-57): the keyring export reads a credential, because it records the export as a `copy.exported` event.
+  const keyed = await runInline(dir, ['vault', 'export-iso', join(dir, 'with-key.iso'), '--vault', home,
+    '--include-keyring-irreversible', '--passphrase-stdin', '--json'], { stdin: `${PASSPHRASE}\n` });
   assert.equal(keyed.code, 0, keyed.stderr);
   assert.match(keyed.stderr, /^foundry: warning: --include-keyring-irreversible .*can never be destroyed/u);
   assert.equal(JSON.parse(keyed.stdout).keyringIncluded, true);
@@ -1003,3 +1005,6 @@ test('a resumable plain intent with another label: a folder seen and then remove
   assert.deepEqual(readFileSync(join(home, REGISTER_NAME)), register);
   assert.deepEqual(readFileSync(join(home, INIT_INTENT_NAME)), intent);
 });
+
+// P-2d (A-57): the ISO-export-with-keyring tests run in this file's process (CI lists no new test file).
+await import('./iso-export-cli.test.mjs');
