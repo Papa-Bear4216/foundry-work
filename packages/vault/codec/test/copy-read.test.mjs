@@ -73,6 +73,9 @@ function makeWritable(path) {
   chmodSync(path, 0o700);
   for (const entry of readdirSync(path, { withFileTypes: true })) {
     const full = join(path, entry.name);
+    // A link (the B2 junction into the copy) is left alone: chmod follows it, and 0o600 on its target folder would
+    // remove the search bit on Linux, so the cleanup could not enter the copy (EACCES). rm removes the link itself.
+    if (entry.isSymbolicLink()) continue;
     if (entry.isDirectory()) makeWritable(full);
     else chmodSync(full, 0o600);
   }
