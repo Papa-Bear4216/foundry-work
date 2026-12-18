@@ -555,7 +555,8 @@ terminal prompt, or from stdin with --passphrase-stdin / --recovery-key-stdin.
     + '  With both flags, stdin line 1 is the recovery key and line 2 the new passphrase.\n',
   'vault rekey': 'Usage: foundry vault rekey <profile>/<name> [--json] [--passphrase-stdin | --recovery-key-stdin]\n'
     + '       foundry vault rekey --all [--passphrase-stdin] [--recovery-key-stdin] [--json]\n'
-    + '  With a collection: copies its items to a new collection key, destroys the old key, and updates the index.\n'
+    + '  With a collection: copies the collection\'s retained items (not redacted ones) to a new collection key,\n'
+    + '  destroys the old key, and updates the index.\n'
     + '  Only the current passphrase or recovery key is read. If it stops with an error before the old key is\n'
     + '  destroyed, run the same command again to finish it. If it says the key is already rotated, run\n'
     + '  `foundry index rebuild` and do not run the rekey again. If the process was killed before that line could be\n'

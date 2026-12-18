@@ -1963,7 +1963,7 @@ interface RedactionStateValue {
 }
 
 const REDACT_RECOVERY_TEXT = 'recovery needed (run the same redact again to finish it)';
-const KEY_NOT_YET_TEXT = 'not yet (the encrypted original stays in the vault until `foundry vault rekey`, P-2c)';
+const KEY_NOT_YET_TEXT = 'not yet (a redaction destroys no key)';
 
 function redactYesNo(value: boolean | RecoveryValue | RebuildValue): string {
   return value === 'recovery-needed' ? REDACT_RECOVERY_TEXT : value === 'rebuild-needed' ? REBUILD_TEXT : value ? 'yes' : 'no';
