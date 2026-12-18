@@ -568,6 +568,59 @@ export function decodeKeyring(bytes: Buffer, credential: Unlock, expectedVaultId
   return unlockKeyring(readKeyring(bytes, expectedVaultId), credential);
 }
 
+/**
+ * P-4a (A-58, A2): the throwaway index keyring of a drill that reads a second copy in place. Same format (2), the
+ * same vault id, KDF block and both master wraps as `sourceBytes` (byte for byte), version 1, NO key entries, and a
+ * MAC under the same master key. So the credential (or a session) that opens the copy's keyring opens this one, and
+ * `stageIndexKey` / `retireIndexKey` work on it unchanged; it never holds a collection, profile or signing key.
+ * The credential is checked here (the MAC of `sourceBytes`): AUTH or MAC otherwise. No format change.
+ */
+export function encodeIndexKeyring(sourceBytes: Buffer, vaultId: string, credential: Unlock): Buffer {
+  const source = readKeyring(sourceBytes, vaultId);
+  const masterKey = unlockMaster(source, credential);
+  try {
+    return encodeBody({ format: FORMAT, vault_id: source.vault_id, version: 1, kdf: source.kdf, master: source.master, keys: [] },
+      masterKey);
+  } finally {
+    masterKey.fill(0);
+  }
+}
+
+/** P-4a (A-58, S3, A2): what a keyless comparison of a second copy's keyring with the working keyring shows. */
+export interface KeyringComparison {
+  copyVersion: number;
+  workingVersion: number;
+  /** Same KDF block and passphrase wrap: the passphrase that opens the working keyring opens the copy's. */
+  passphraseSlotSame: boolean;
+  /** Same recovery wrap: the recovery key that opens the working keyring opens the copy's. */
+  recoverySlotSame: boolean;
+  /**
+   * Profile and collection key ids destroyed (`wrapped: null`) in the working keyring but still wrapped in the copy's
+   * (sorted). Index keys are left out: every index rebuild retires one, and they encrypt no record.
+   */
+  destroyedHereStillWrapped: string[];
+}
+
+/** P-4a (A-58): keyless; reads both keyrings' schema and vault id only. No secret in, no secret out. */
+export function compareKeyrings(copyBytes: Buffer, workingBytes: Buffer, vaultId: string): KeyringComparison {
+  const copy = readKeyring(copyBytes, vaultId);
+  const working = readKeyring(workingBytes, vaultId);
+  const copyById = new Map(copy.keys.map(entry => [entry.key_id, entry]));
+  const destroyedHereStillWrapped = working.keys
+    .filter(entry => (entry.kind === 'profile' || entry.kind === 'collection') && entry.state === 'destroyed'
+      && copyById.get(entry.key_id)?.state === 'active')
+    .map(entry => entry.key_id)
+    .sort();
+  return {
+    copyVersion: copy.version,
+    workingVersion: working.version,
+    passphraseSlotSame: canonical(copy.kdf as unknown as Json) === canonical(working.kdf as unknown as Json)
+      && copy.master.by_passphrase === working.master.by_passphrase,
+    recoverySlotSame: copy.master.by_recovery === working.master.by_recovery,
+    destroyedHereStillWrapped,
+  };
+}
+
 export function unlockKeyring(keyring: Keyring, credential: Unlock) {
   const { vault_id: vaultId, keys } = keyring;
   const masterKey = unlockMaster(keyring, credential);

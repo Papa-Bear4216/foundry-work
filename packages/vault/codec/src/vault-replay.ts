@@ -2,10 +2,10 @@ import { Buffer } from 'node:buffer';
 import { createHash, createHmac } from 'node:crypto';
 import { closeSync, fstatSync, openSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { check, clearPlaintext, integer, sha256 } from './bytes.ts';
+import { check, clearPlaintext, hex, integer, sha256 } from './bytes.ts';
 import { collectionIdKey, decodeKeyring } from './keyring.ts';
 import type { Unlock } from './keyring.ts';
-import { streamOrdinal } from './manifest.ts';
+import { signingPublicKey, streamOrdinal } from './manifest.ts';
 import type { ManifestFile } from './manifest.ts';
 import { diskRecord, StreamScanner } from './record-file.ts';
 import type { UnlockedKeyring } from './record-file.ts';
@@ -54,6 +54,54 @@ export interface ReplayOptions {
  */
 export interface CaptureOptions {
   prefixes?: ReadonlyMap<string, number>;
+  /** P-4a (A-58): read a Mode B second copy in place, read-only. Off by default. */
+  secondCopy?: SecondCopyRead;
+}
+
+/**
+ * P-4a (A-58, S1, A4): what the keyless inspection (`verifySecondCopy(...).read`) verified, passed in so HEAD.json is
+ * never trusted. The capture accepts the second-copy root inventory (`COPY.json`, `SESSION.json`, a drive lock file),
+ * refuses an `open/` folder (INVENTORY), leaves out every segment folder from `exclude` on (an interrupted session's
+ * or a partial one, exactly as the inspection did), and must end EXACTLY at `head`: otherwise CHANGED. Nothing is
+ * written on the copy. Later passes over a sealed stream whose size or hash differs from the capture also fail
+ * CHANGED (the copy changed between passes).
+ */
+export interface SecondCopyRead {
+  head: { segment: number; hash: string };
+  exclude?: number;
+}
+
+/** P-4a (A-58, S2): counts only, from the capture of a second copy read in place. */
+export interface CopyReadReport {
+  segment: number;
+  hash: string;
+  lastEventSequence: number;
+  /** Records authenticated under a live key. */
+  recordsChecked: number;
+  /** Records under a key that is destroyed (`wrapped: null`) in the copy's keyring. */
+  recordsSkipped: number;
+  /** Active collection keys of the copy's keyring with no record on the copy (reported, never a failure). */
+  activeKeysWithoutRecords: number;
+}
+
+/**
+ * P-4a (A-58, S2): the copy's keyring holds exactly one active signing entry, and its seed gives the vault's signing
+ * public key (VAULT.json). SIGNING_KEY otherwise.
+ */
+export function checkSigningKey(unlocked: UnlockedKeyring, signingPublicKeyBase64: string): void {
+  const signing = unlocked.keyring.keys.filter(entry => entry.kind === 'signing' && entry.state === 'active');
+  check(signing.length === 1, 'SIGNING_KEY');
+  const seed = unlocked.keys.get(signing[0]!.key_id);
+  check(seed !== undefined && seed.length === 32 && signingPublicKey(seed).toString('base64') === signingPublicKeyBase64,
+    'SIGNING_KEY');
+}
+
+function checkSecondCopyRead(read: SecondCopyRead): void {
+  check(read !== null && typeof read === 'object' && read.head !== null && typeof read.head === 'object');
+  integer(read.head.segment);
+  hex(read.head.hash, 32);
+  if (read.head.segment === 0) check(read.head.hash === GENESIS.hash);
+  if (read.exclude !== undefined) integer(read.exclude, 1);
 }
 
 interface CapturedStream extends ManifestFile {
@@ -122,15 +170,26 @@ function clearKeys(unlocked: UnlockedKeyring): void {
  * hides withdrawn targets) or through the profiles withdrawn check (`isTargetWithdrawn`).
  */
 export function openVaultReplay(
-  directory: string, credential: Unlock, { anchor }: VerifyOptions = {}, { prefixes }: CaptureOptions = {},
+  directory: string, credential: Unlock, { anchor }: VerifyOptions = {}, { prefixes, secondCopy }: CaptureOptions = {},
 ) {
   directory = resolve(directory);
   const vault = metadata(directory);
-  checkRootInventory(directory);
-  const head = readHead(directory);
-  const next = join(directory, 'segments', segmentName(head.segment + 1));
-  const sealedAtStart = head.segment + Number(statIfPresent(next)?.isDirectory() ?? false);
+  let sealedAtStart: number;
+  if (secondCopy === undefined) {
+    checkRootInventory(directory);
+    const head = readHead(directory);
+    const next = join(directory, 'segments', segmentName(head.segment + 1));
+    sealedAtStart = head.segment + Number(statIfPresent(next)?.isDirectory() ?? false);
+  } else {
+    // P-4a (A-58): a second copy in place. HEAD.json is not read; the verified head is the bound.
+    checkSecondCopyRead(secondCopy);
+    checkRootInventory(directory, true);
+    check(!statIfPresent(join(directory, 'open')), 'INVENTORY');
+    sealedAtStart = secondCopy.head.segment;
+  }
   const openSegment = sealedAtStart + 1;
+  // P-4a: in second-copy mode a sealed stream that differs from the capture means the copy changed between passes.
+  const changed = (code: 'FILE_SIZE' | 'FILE_HASH') => (secondCopy === undefined ? code : 'CHANGED');
   const openPath = join(directory, 'open');
   const limits = openStreamLengths(openPath);
   const confirm = openStreamLengths(openPath);
@@ -154,15 +213,42 @@ export function openVaultReplay(
   };
   const chain: string[] = [GENESIS.hash];
   try {
-    const { position, previous, erased } = scanSealed(directory, vault, scanner, unlocked, anchor, undefined, captureFiles,
-      undefined, probe, at => { chain[at.segment] = at.hash; });
-    check(position.segment === sealedAtStart, 'HEAD');
-    checkVerifiedHead(directory, position, previous);
-    const open = scanOpen(openPath, position.lastEventSequence, scanner, unlocked, true, undefined, limits,
-      { segment: openSegment, prefixes: probe });
-    check(!statIfPresent(join(directory, 'segments', segmentName(openSegment))), 'HEAD');
-    checkVerifiedHead(directory, position, previous);
+    // P-4a (A-58, A3): in second-copy mode, every record's key id must be a collection key of the copy's keyring
+    // (checked before the record is decrypted); the ids seen give the active keys without records.
+    let inspect: ((segment: number, stream: string, record: { keyId: string }) => void) | undefined;
+    const seen = new Set<string>();
+    let records = 0;
+    if (secondCopy !== undefined) {
+      checkSigningKey(unlocked, vault.signing_public_key);
+      const known = new Set(unlocked.keyring.keys.filter(entry => entry.kind === 'collection').map(entry => entry.key_id));
+      inspect = (_segment, _stream, record) => {
+        check(known.has(record.keyId), 'KEY_MISSING');
+        seen.add(record.keyId);
+        records++;
+      };
+    }
+    const { position, previous, erased } = scanSealed(directory, vault, scanner, unlocked, anchor, inspect, captureFiles,
+      secondCopy?.exclude, probe, at => { chain[at.segment] = at.hash; });
+    let open: Pick<ReturnType<typeof scanOpen>, 'files' | 'incomplete' | 'last' | 'erased'>;
+    if (secondCopy === undefined) {
+      check(position.segment === sealedAtStart, 'HEAD');
+      checkVerifiedHead(directory, position, previous);
+      open = scanOpen(openPath, position.lastEventSequence, scanner, unlocked, true, undefined, limits,
+        { segment: openSegment, prefixes: probe });
+      check(!statIfPresent(join(directory, 'segments', segmentName(openSegment))), 'HEAD');
+      checkVerifiedHead(directory, position, previous);
+    } else {
+      // A4: the capture ends exactly at the verified head (a missing, added or different segment is a change).
+      check(position.segment === secondCopy.head.segment && position.hash === secondCopy.head.hash, 'CHANGED');
+      open = { files: [], incomplete: [], last: position.lastEventSequence, erased: 0 };
+    }
     captureFiles(openSegment, open.files);
+    const copyReport: CopyReadReport | undefined = secondCopy === undefined ? undefined : {
+      segment: position.segment, hash: position.hash, lastEventSequence: position.lastEventSequence,
+      recordsChecked: records - erased, recordsSkipped: erased,
+      activeKeysWithoutRecords: unlocked.keyring.keys
+        .filter(entry => entry.kind === 'collection' && entry.state === 'active' && !seen.has(entry.key_id)).length,
+    };
     const destroyed = new Set(unlocked.keyring.keys.filter(entry => entry.kind === 'collection'
       && entry.state === 'destroyed').map(entry => entry.key_id));
     const packBySegment = new Map(streams[2].map(stream => [`${stream.segment}/${stream.name}`, stream]));
@@ -251,13 +337,14 @@ export function openVaultReplay(
           const fd = openCapturedStream(directory, stream, openSegment);
           try {
             const size = fstatSync(fd).size;
-            check(stream.segment === openSegment ? size >= stream.bytes : size === stream.bytes, 'FILE_SIZE');
+            check(stream.segment === openSegment ? size >= stream.bytes : size === stream.bytes, changed('FILE_SIZE'));
             const verified = scanner.scan(fd, stream.bytes, stream.type, () => {});
             check(verified.shortAt === undefined, 'LENGTH');
             if (verified.sha256 !== stream.sha256) {
-              // Classify the damaged record before falling back to the snapshot hash error.
-              scanner.scan(fd, stream.bytes, stream.type, () => {}, unlocked);
-              check(false, 'FILE_HASH');
+              // Classify the damaged record before falling back to the snapshot hash error (not for a second copy:
+              // the capture verified these bytes, so any difference is a change).
+              if (secondCopy === undefined) scanner.scan(fd, stream.bytes, stream.type, () => {}, unlocked);
+              check(false, changed('FILE_HASH'));
             }
             const hash = createHash('sha256');
             let offset = 0;
@@ -306,10 +393,10 @@ export function openVaultReplay(
             }
             if (hash.digest('hex') !== stream.sha256) {
               // Preserve V-3's KEY/AUTH distinction even in a framing-only filtered pack.
-              if ((withdrawalsOnly || blobFilter !== undefined) && stream.type === 2) {
+              if (secondCopy === undefined && (withdrawalsOnly || blobFilter !== undefined) && stream.type === 2) {
                 scanner.scan(fd, stream.bytes, stream.type, () => {}, unlocked);
               }
-              check(false, 'FILE_HASH');
+              check(false, changed('FILE_HASH'));
             }
           } finally {
             closeSync(fd);
@@ -338,11 +425,11 @@ export function openVaultReplay(
         // V-3b review item 1: the same size rule as replay(). A sealed stream has exactly its captured length; the
         // open segment's stream may only have grown since the capture.
         const size = fstatSync(fd).size;
-        check(stream.segment === openSegment ? size >= stream.bytes : size === stream.bytes, 'FILE_SIZE');
+        check(stream.segment === openSegment ? size >= stream.bytes : size === stream.bytes, changed('FILE_SIZE'));
         const record = diskRecord(fd, offset, offset + encodedLength, Buffer.alloc(HEADER_BYTES));
         check(record && record.end === offset + encodedLength, 'LENGTH');
         check(record.type === 2);
-        check(sha256(record.header) === headerSha256, 'FILE_HASH');
+        check(sha256(record.header) === headerSha256, changed('FILE_HASH'));
         check(!closed, 'KEY');
         const key = unlocked.collectionEncryptionKey(record.keyId);
         try {
@@ -375,6 +462,8 @@ export function openVaultReplay(
       skipped,
       /** R31-1: the manifest hash at every sealed chain position (index = segment; 0 = genesis). */
       chain: chain as readonly string[],
+      // P-4a (A-58): present only in second-copy mode.
+      ...(copyReport === undefined ? {} : { copy: copyReport }),
       /** R31-1: SHA-256 of each requested prefix (`CaptureOptions.prefixes`) that ends on a record boundary. */
       prefixDigests: prefixDigests as ReadonlyMap<string, string>,
       replay(options?: ReplayOptions) {

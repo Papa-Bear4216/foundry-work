@@ -73,6 +73,7 @@ import {
 } from './vault-directory.ts';
 import type { VaultAnchor, VaultMetadata } from './vault-directory.ts';
 import { openVaultReplay } from './vault-replay.ts';
+import type { SecondCopyRead } from './vault-replay.ts';
 import { initializeVaultLocked, VaultWriter } from './vault-writer.ts';
 
 export type SecondCopyErrorCode =
@@ -1972,6 +1973,8 @@ interface Inspection {
   head: 'current' | 'behind';
   /** R21-1a (55): whether phase 1 found `HEAD.json`, and the SHA-256 of exactly the bytes it judged. */
   headFile: { present: boolean; sha256: string | undefined };
+  /** P-4a (A-58): the first segment folder left out of the scan (uncommitted or partial), if any. */
+  exclude: number | undefined;
 }
 
 /**
@@ -2014,6 +2017,7 @@ function inspectDrive(target: string, trust: DriveTrust): Inspection {
   let position: ChainPosition;
   let previous: ChainPosition;
   let headRead: HeadRead;
+  let exclude: number | undefined;
   // P-3c A2 (A-46): the first OS error from reading COPY.json or SESSION.json, thrown unchanged after step 3.
   let auxiliaryFault: { error: unknown } | undefined;
   const deferred = <T>(read: () => T): { value: T } | undefined => {
@@ -2065,8 +2069,9 @@ function inspectDrive(target: string, trust: DriveTrust): Inspection {
       partial = findPartialSegment(target, folders);
     }
     checkManifestSizes(target, folders.filter(number => !uncommitted.includes(number) && (bound === undefined || number < bound)));
+    exclude = bound ?? uncommitted[0] ?? partial;
     ({ position, previous } = scanSealed(target, meta, new StreamScanner(), undefined, anchor, undefined, undefined,
-      bound ?? uncommitted[0] ?? partial));
+      exclude));
     if (partial !== undefined) check(partial === position.segment + 1, 'INVENTORY');
   } catch (error) {
     if (error instanceof VaultFormatError) {
@@ -2109,7 +2114,7 @@ function inspectDrive(target: string, trust: DriveTrust): Inspection {
   }
   return {
     meta, copyId, folders, partial, session, uncommitted, position, previous, expected, head,
-    headFile: { present: headRead.present, sha256: headRead.sha256 },
+    headFile: { present: headRead.present, sha256: headRead.sha256 }, exclude,
   };
 }
 
@@ -2309,6 +2314,10 @@ export interface CopyCheck {
   hash: string;
   /** Segment folders of an interrupted session that were left out (they are not part of the copy yet). */
   uncommitted: number;
+  /** P-4a (A-58, S4): the last event sequence of the verified chain (from record headers; keyless). */
+  lastEventSequence: number;
+  /** P-4a (A-58, S1): what an in-place read of this copy is bound to (`CaptureOptions.secondCopy`). */
+  read: SecondCopyRead;
 }
 
 /**
@@ -2332,7 +2341,11 @@ export function verifySecondCopy(
     if (!statIfPresent(target)?.isDirectory()) throw new SecondCopyError('NOT_A_COPY');
     inspection = inspectDrive(target, { workingVault, working, recorded: trust.recorded, copyId: trust.copyId });
   }
-  return { segment: inspection.position.segment, hash: inspection.position.hash, uncommitted: inspection.uncommitted.length };
+  const { segment, hash, lastEventSequence } = inspection.position;
+  return {
+    segment, hash, uncommitted: inspection.uncommitted.length, lastEventSequence,
+    read: { head: { segment, hash }, ...(inspection.exclude === undefined ? {} : { exclude: inspection.exclude }) },
+  };
 }
 
 /**

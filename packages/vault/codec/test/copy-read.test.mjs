@@ -1,0 +1,373 @@
+// TEST ONLY: P-4a (A-58) in-place read of a Mode B second copy. Every vault, key and text is synthetic.
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import {
+  chmodSync, existsSync, mkdirSync, mkdtempDisposableSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import {
+  checkSigningKey, compareKeyrings, decodeKeyring, encodeKeyring, initializeVault, openVaultReplay, rekeyAll,
+  resetPassphrase, retireIndexKey, stageIndexKey, VaultWriter, writeIndexKeyring,
+} from '../src/index.ts';
+import { destroyKeyringEntries, readKeyring } from '../src/keyring.ts';
+import { signingPublicKey } from '../src/manifest.ts';
+import { formatRecoveryKey } from '../src/recovery.ts';
+import { initSecondCopy, openSecondCopySession, verifySecondCopy } from '../src/second-copy.ts';
+
+const VAULT_ID = 'c4'.repeat(16);
+const OTHER_VAULT_ID = 'd5'.repeat(16);
+const COPY_ID = 'a1'.repeat(16);
+const DATE = '2026-01-01T00:00:00Z';
+const PASSPHRASE = 'TEST ONLY copy-read synthetic passphrase';
+const key = value => Buffer.alloc(32, value);
+const RECOVERY = key(175);
+const credential = { recoveryKey: RECOVERY };
+const ids = { profile: '11'.repeat(16), live: '22'.repeat(16), erase: '33'.repeat(16), system: '44'.repeat(16), signing: '55'.repeat(16) };
+const ntfs = () => ({ type: 'ntfs', method: 'injected' });
+const active = (key_id, kind, parent, value, extra = {}) =>
+  ({ key_id, kind, parent, key: key(value), state: 'active', created_at: DATE, ...extra });
+
+/** A keyring like the index fixture's: one profile, three collections, one signing key (master key 6). */
+function keyringBytes({ vaultId = VAULT_ID, signing = 5, omit = [] } = {}) {
+  const entries = [
+    active(ids.profile, 'profile', 'master', 1, { label: 'TEST ONLY profile' }),
+    active(ids.live, 'collection', ids.profile, 2, { label: 'test-live' }),
+    active(ids.erase, 'collection', ids.profile, 3, { label: 'test-erase' }),
+    active(ids.system, 'collection', ids.profile, 4, { label: 'system' }),
+    active(ids.signing, 'signing', 'master', signing),
+  ].filter(entry => !omit.includes(entry.key_id));
+  return encodeKeyring({ vaultId, version: 1, masterKey: key(6), entries }, PASSPHRASE, RECOVERY);
+}
+
+function wipe(unlocked) {
+  unlocked.masterKey.fill(0);
+  for (const bytes of unlocked.keys.values()) bytes.fill(0);
+}
+
+/** Every entry below `root` with its type and, for files, the SHA-256 of its bytes (lock files included). */
+function tree(root) {
+  const out = [];
+  const walk = relative => {
+    for (const entry of readdirSync(join(root, relative), { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : 1))) {
+      const path = join(relative, entry.name);
+      if (entry.isDirectory()) {
+        out.push(`${path}/`);
+        walk(path);
+      } else {
+        out.push(`${path} ${createHash('sha256').update(readFileSync(join(root, path))).digest('hex')}`);
+      }
+    }
+  };
+  walk('');
+  return out;
+}
+
+function makeWritable(path) {
+  if (!existsSync(path)) return;
+  chmodSync(path, 0o700);
+  for (const entry of readdirSync(path, { withFileTypes: true })) {
+    const full = join(path, entry.name);
+    if (entry.isDirectory()) makeWritable(full);
+    else chmodSync(full, 0o600);
+  }
+}
+
+function setup(t, vaultId = VAULT_ID) {
+  const temp = mkdtempDisposableSync(join(tmpdir(), 'foundry-copy-read-'));
+  t.after(() => { makeWritable(temp.path); temp.remove(); });
+  const working = join(temp.path, 'working');
+  mkdirSync(join(working, 'keyring'), { recursive: true });
+  const keyring = join(working, 'keyring', 'keyring.json');
+  writeFileSync(keyring, keyringBytes({ vaultId }));
+  initializeVault(working, { vaultId, createdAt: DATE, signingPublicKey: signingPublicKey(key(5)) });
+  const drive = join(temp.path, 'drive');
+  const unlock = () => decodeKeyring(readFileSync(keyring), credential, vaultId);
+  let sealed = 0;
+  return {
+    root: temp.path, working, drive, keyring, vaultId,
+    append(items, close = false) {
+      const unlocked = unlock();
+      const writer = VaultWriter.open(working, unlocked);
+      try {
+        const result = writer.appendBatch(items);
+        if (close) writer.closeSegment();
+        return result;
+      } finally {
+        writer.release();
+        wipe(unlocked);
+      }
+    },
+    seal() {
+      if (sealed++ === 0) initSecondCopy(working, drive, { probe: ntfs, copyId: COPY_ID });
+      const session = openSecondCopySession(working, drive, { probe: ntfs, copyId: COPY_ID });
+      const unlocked = unlock();
+      try {
+        return session.seal(unlocked);
+      } finally {
+        wipe(unlocked);
+        session.release();
+      }
+    },
+    /** The real erase step 2 primitive: the listed keys `wrapped: null`, both master wraps unchanged. */
+    destroy(...keyIds) {
+      const bytes = readFileSync(keyring);
+      const unlocked = decodeKeyring(bytes, credential, vaultId);
+      try {
+        writeFileSync(keyring, destroyKeyringEntries(readKeyring(bytes, vaultId), unlocked.masterKey, keyIds));
+      } finally {
+        wipe(unlocked);
+      }
+    },
+    /** Replace the copy's keyring bytes (the drive's keyring is never checked keylessly). */
+    driveKeyring(bytes) {
+      const path = join(drive, 'keyring', 'keyring.json');
+      chmodSync(path, 0o600);
+      writeFileSync(path, bytes);
+    },
+  };
+}
+
+const event = (marker, keyId = ids.live) => ({ type: 'event', keyId, event: { kind: 'vault.created', body: { marker } } });
+const blob = (text, keyId = ids.live) => ({ type: 'blob', keyId, plaintext: Buffer.from(text) });
+const segmentDir = (root, n) => join(root, 'segments', String(n).padStart(6, '0'));
+
+/** Two sealed segments on the drive: 3 events and 2 blobs under `live`, 1 event under `erase`. */
+function twoSegments(vault) {
+  vault.append([event('TEST ONLY one'), blob('TEST ONLY blob one')], true);
+  vault.append([event('TEST ONLY two'), blob('TEST ONLY blob two'), event('TEST ONLY three'), event('TEST ONLY four', ids.erase)]);
+  return vault.seal();
+}
+
+function readAll(directory, read) {
+  const source = openVaultReplay(directory, credential, {}, { secondCopy: read });
+  try {
+    const items = [...source.replay()];
+    return { items, copy: source.copy, boundary: source.boundary };
+  } finally {
+    source.close();
+  }
+}
+
+test('in place: verifySecondCopy gives the read bounds, the capture ends at that head, counts, and writes nothing', t => {
+  const vault = setup(t);
+  const sealed = twoSegments(vault);
+  const before = tree(vault.drive);
+  const byAnchor = verifySecondCopy(vault.drive, { anchor: sealed.anchor });
+  const byWorking = verifySecondCopy(vault.drive, { workingVault: vault.working, recorded: sealed.head, copyId: COPY_ID });
+  assert.equal(byAnchor.lastEventSequence, 4);
+  assert.deepEqual(byAnchor.read, { head: { segment: 2, hash: sealed.head.hash } });
+  assert.deepEqual(byWorking.read, byAnchor.read);
+  assert.equal(byWorking.lastEventSequence, 4);
+  const { items, copy, boundary } = readAll(vault.drive, byAnchor.read);
+  assert.deepEqual(items.map(item => item.type), ['event', 'event', 'event', 'event', 'blob', 'blob']);
+  assert.deepEqual(copy, {
+    segment: 2, hash: sealed.head.hash, lastEventSequence: 4, recordsChecked: 6, recordsSkipped: 0,
+    activeKeysWithoutRecords: 1,
+  });
+  assert.equal(boundary.lastEventSequence, 4);
+  assert.deepEqual(boundary.openStreams, []);
+  assert.deepEqual(tree(vault.drive), before, 'nothing written on the copy');
+  // Default behaviour unchanged: a second copy is refused without the option, a working vault has no report.
+  assert.throws(() => openVaultReplay(vault.drive, credential), { code: 'INVENTORY' });
+  const working = openVaultReplay(vault.working, credential);
+  try {
+    assert.equal(working.copy, undefined);
+  } finally {
+    working.close();
+  }
+  assert.deepEqual(tree(vault.drive), before);
+});
+
+test('in place: a capture that ends past, short of or off the given head fails CHANGED; the copy is unchanged', t => {
+  const vault = setup(t);
+  vault.append([event('TEST ONLY one')], true);
+  const first = vault.seal();
+  vault.append([event('TEST ONLY two')], true);
+  const second = vault.seal();
+  assert.equal(second.head.segment, 2);
+  const before = tree(vault.drive);
+  for (const head of [first.head, { segment: 3, hash: 'ab'.repeat(32) }, { segment: 2, hash: first.head.hash }]) {
+    assert.throws(() => openVaultReplay(vault.drive, credential, {}, { secondCopy: { head } }), { code: 'CHANGED' });
+  }
+  assert.throws(() => openVaultReplay(vault.drive, credential, {}, { secondCopy: { head: { segment: -1, hash: 'x' } } }),
+    { code: 'SCHEMA' });
+  assert.deepEqual(tree(vault.drive), before);
+});
+
+test('in place: segment folders from the inspection bound on are left out exactly as the inspection left them', t => {
+  const vault = setup(t);
+  const sealed = twoSegments(vault);
+  makeWritable(vault.drive);
+  // A partial folder (an interrupted copy that wrote no manifest yet).
+  mkdirSync(segmentDir(vault.drive, 3));
+  writeFileSync(join(segmentDir(vault.drive, 3), 'events-0001.fvr'), 'TEST ONLY partial');
+  const before = tree(vault.drive);
+  const checked = verifySecondCopy(vault.drive, { anchor: sealed.anchor });
+  assert.deepEqual(checked.read, { head: { segment: 2, hash: sealed.head.hash }, exclude: 3 });
+  assert.equal(readAll(vault.drive, checked.read).copy.segment, 2);
+  // Without the bound the capture reads the partial folder and fails.
+  assert.throws(() => openVaultReplay(vault.drive, credential, {}, { secondCopy: { head: checked.read.head } }),
+    { code: 'INVENTORY' });
+  assert.deepEqual(tree(vault.drive), before);
+});
+
+test('in place: a copy that changes between the capture and a later pass fails CHANGED', t => {
+  const vault = setup(t);
+  const sealed = twoSegments(vault);
+  const source = openVaultReplay(vault.drive, credential, {}, { secondCopy: { head: sealed.head } });
+  try {
+    makeWritable(vault.drive);
+    const path = join(segmentDir(vault.drive, 1), 'pack-0001.fvr');
+    const bytes = readFileSync(path);
+    bytes[bytes.length - 1] ^= 1;
+    writeFileSync(path, bytes);
+    assert.throws(() => [...source.replay()], { code: 'CHANGED' });
+  } finally {
+    source.close();
+  }
+});
+
+test('A3: records under a key destroyed in the copy keyring are skipped and counted; a missing key id fails KEY_MISSING', t => {
+  const vault = setup(t);
+  vault.append([event('TEST ONLY one'), blob('TEST ONLY blob one')], true);
+  vault.append([event('TEST ONLY erased one', ids.erase), blob('TEST ONLY erased blob', ids.erase)]);
+  vault.destroy(ids.erase);
+  const sealed = vault.seal();
+  const { items, copy } = readAll(vault.drive, { head: sealed.head });
+  assert.equal(items.filter(item => item.type === 'skipped').length, 2);
+  assert.equal(copy.recordsSkipped, 2);
+  assert.equal(copy.recordsChecked, 2);
+  // `erase` is destroyed (never "without records"); `system` is active with no record.
+  assert.equal(copy.activeKeysWithoutRecords, 1);
+  // The copy's keyring without the `erase` entry at all: a record under an unknown key id is a named failure.
+  const before = tree(vault.drive);
+  vault.driveKeyring(keyringBytes({ omit: [ids.erase] }));
+  const changed = tree(vault.drive);
+  assert.notDeepEqual(changed, before);
+  assert.throws(() => openVaultReplay(vault.drive, credential, {}, { secondCopy: { head: sealed.head } }), { code: 'KEY_MISSING' });
+  assert.deepEqual(tree(vault.drive), changed, 'the failed read wrote nothing');
+});
+
+test('S2: the copy keyring signing seed must give the vault signing key (SIGNING_KEY)', t => {
+  const vault = setup(t);
+  const sealed = twoSegments(vault);
+  const unlocked = decodeKeyring(readFileSync(vault.keyring), credential, VAULT_ID);
+  try {
+    const publicKey = signingPublicKey(key(5)).toString('base64');
+    assert.doesNotThrow(() => checkSigningKey(unlocked, publicKey));
+    assert.throws(() => checkSigningKey(unlocked, signingPublicKey(key(9)).toString('base64')), { code: 'SIGNING_KEY' });
+  } finally {
+    wipe(unlocked);
+  }
+  vault.driveKeyring(keyringBytes({ signing: 9 }));
+  assert.throws(() => openVaultReplay(vault.drive, credential, {}, { secondCopy: { head: sealed.head } }), { code: 'SIGNING_KEY' });
+});
+
+test('A2: the keyless keyring comparison (same, reset passphrase, rekey --all, erase sealed before its end, index keys)', t => {
+  const vault = setup(t);
+  const original = readFileSync(vault.keyring);
+  const same = compareKeyrings(original, original, VAULT_ID);
+  assert.deepEqual(same, {
+    copyVersion: 1, workingVersion: 1, passphraseSlotSame: true, recoverySlotSame: true, destroyedHereStillWrapped: [],
+  });
+  // An index key staged and retired on the working device is not an erasure.
+  stageIndexKey(vault.keyring, VAULT_ID, credential, 'ee'.repeat(16)).fill(0);
+  const staged = readFileSync(vault.keyring);
+  retireIndexKey(vault.keyring, VAULT_ID, credential, 'ee'.repeat(16));
+  assert.deepEqual(compareKeyrings(staged, readFileSync(vault.keyring), VAULT_ID).destroyedHereStillWrapped, []);
+  // A collection erased on the working device after the copy's last seal (the copy still wraps its key).
+  vault.destroy(ids.erase);
+  const erased = compareKeyrings(original, readFileSync(vault.keyring), VAULT_ID);
+  assert.deepEqual([erased.passphraseSlotSame, erased.recoverySlotSame, erased.destroyedHereStillWrapped],
+    [true, true, [ids.erase]]);
+  // reset-passphrase: the passphrase slot differs, the recovery slot is the same.
+  resetPassphrase(vault.keyring, VAULT_ID, formatRecoveryKey(RECOVERY), { passphrase: 'TEST ONLY new passphrase' });
+  const reset = compareKeyrings(original, readFileSync(vault.keyring), VAULT_ID);
+  assert.deepEqual([reset.passphraseSlotSame, reset.recoverySlotSame], [false, true]);
+  assert.ok(reset.workingVersion > reset.copyVersion);
+  // rekey --all: both slots differ.
+  const afterReset = readFileSync(vault.keyring);
+  rekeyAll(vault.keyring, VAULT_ID, { recoveryKey: formatRecoveryKey(RECOVERY) }, { passphrase: 'TEST ONLY rekeyed', recoveryKey: key(176), erased: {} });
+  const rekeyed = compareKeyrings(afterReset, readFileSync(vault.keyring), VAULT_ID);
+  assert.deepEqual([rekeyed.passphraseSlotSame, rekeyed.recoverySlotSame], [false, false]);
+  // Another vault's keyring is refused (keyless vault-id check).
+  assert.throws(() => compareKeyrings(original, keyringBytes({ vaultId: OTHER_VAULT_ID }), VAULT_ID), { code: 'KEY' });
+});
+
+test('A2: the throwaway index keyring holds no key, opens with the same credential, and refuses to overwrite', t => {
+  const vault = setup(t);
+  const sealed = twoSegments(vault);
+  const source = join(vault.drive, 'keyring', 'keyring.json');
+  const before = tree(vault.drive);
+  const staging = join(vault.root, 'staging');
+  mkdirSync(staging);
+  const path = join(staging, 'index-keyring.json');
+  assert.throws(() => writeIndexKeyring(source, path, VAULT_ID, { recoveryKey: key(1) }), { code: 'AUTH' });
+  assert.equal(existsSync(path), false);
+  writeIndexKeyring(source, path, VAULT_ID, credential);
+  const ring = JSON.parse(readFileSync(path));
+  assert.deepEqual([ring.vault_id, ring.version, ring.keys], [VAULT_ID, 1, []]);
+  const compared = compareKeyrings(readFileSync(path), readFileSync(source), VAULT_ID);
+  assert.deepEqual([compared.passphraseSlotSame, compared.recoverySlotSame], [true, true]);
+  const unlocked = decodeKeyring(readFileSync(path), credential, VAULT_ID);
+  assert.equal(unlocked.keys.size, 0);
+  wipe(unlocked);
+  stageIndexKey(path, VAULT_ID, credential, 'ef'.repeat(16)).fill(0);
+  assert.deepEqual(JSON.parse(readFileSync(path)).keys.map(entry => entry.kind), ['index']);
+  assert.throws(() => writeIndexKeyring(source, path, VAULT_ID, credential), /already exists/u);
+  assert.deepEqual(tree(vault.drive), before, 'the copy keyring was only read');
+  assert.equal(sealed.head.segment, 2);
+});
+
+test('S9 keyless refusals on a real sealed copy: swapped segments, flipped bits, another vault, a missing last segment', t => {
+  const fresh = () => {
+    const vault = setup(t);
+    vault.append([event('TEST ONLY one'), blob('TEST ONLY blob one')], true);
+    vault.append([event('TEST ONLY two'), blob('TEST ONLY blob two')], true);
+    const sealed = vault.seal();
+    makeWritable(vault.drive);
+    return { vault, sealed };
+  };
+  const working = (vault, sealed) => ({ workingVault: vault.working, recorded: sealed.head, copyId: COPY_ID });
+
+  const swapped = fresh();
+  renameSync(segmentDir(swapped.vault.drive, 1), join(swapped.vault.drive, 'segments', 'swap'));
+  renameSync(segmentDir(swapped.vault.drive, 2), segmentDir(swapped.vault.drive, 1));
+  renameSync(join(swapped.vault.drive, 'segments', 'swap'), segmentDir(swapped.vault.drive, 2));
+  assert.throws(() => verifySecondCopy(swapped.vault.drive, { anchor: swapped.sealed.anchor }),
+    { code: 'COPY_VERIFY_FAILED', reason: 'CHAIN' });
+
+  const stream = fresh();
+  const streamPath = join(segmentDir(stream.vault.drive, 1), 'pack-0001.fvr');
+  const streamBytes = readFileSync(streamPath);
+  streamBytes[streamBytes.length - 1] ^= 1;
+  writeFileSync(streamPath, streamBytes);
+  for (const trust of [{ anchor: stream.sealed.anchor }, working(stream.vault, stream.sealed)]) {
+    assert.throws(() => verifySecondCopy(stream.vault.drive, trust),
+      error => error.code === 'COPY_VERIFY_FAILED' && ['FILE_HASH', 'LENGTH', 'VERSION', 'SCHEMA'].includes(error.reason));
+  }
+
+  const manifest = fresh();
+  const manifestPath = join(segmentDir(manifest.vault.drive, 2), 'MANIFEST.json');
+  const text = readFileSync(manifestPath, 'utf8');
+  const at = text.indexOf('"prev_manifest_sha256":"') + '"prev_manifest_sha256":"'.length;
+  writeFileSync(manifestPath, text.slice(0, at) + (text[at] === '0' ? '1' : '0') + text.slice(at + 1));
+  assert.throws(() => verifySecondCopy(manifest.vault.drive, { anchor: manifest.sealed.anchor }),
+    { code: 'COPY_VERIFY_FAILED', reason: 'SIGNATURE' });
+
+  const mine = fresh();
+  const other = setup(t, OTHER_VAULT_ID);
+  other.append([event('TEST ONLY other')], true);
+  const otherSealed = other.seal();
+  assert.throws(() => verifySecondCopy(other.drive, working(mine.vault, mine.sealed)), { code: 'VAULT_MISMATCH' });
+  assert.throws(() => verifySecondCopy(other.drive, { anchor: mine.sealed.anchor }), { code: 'ANCHOR' });
+  assert.throws(() => verifySecondCopy(mine.vault.drive, { anchor: otherSealed.anchor }), { code: 'ANCHOR' });
+
+  const lost = fresh();
+  rmSync(segmentDir(lost.vault.drive, 2), { recursive: true });
+  assert.throws(() => verifySecondCopy(lost.vault.drive, { anchor: lost.sealed.anchor }), { code: 'ANCHOR' });
+  assert.throws(() => verifySecondCopy(lost.vault.drive, working(lost.vault, lost.sealed)),
+    { code: 'ROLLBACK_DETECTED', reason: 'drive-older-than-recorded' });
+});

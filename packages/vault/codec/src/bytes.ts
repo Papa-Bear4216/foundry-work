@@ -3,7 +3,11 @@ import { createCipheriv, createDecipheriv, createHash, hkdfSync } from 'node:cry
 
 export type ErrorCode = 'VERSION' | 'SCHEMA' | 'CANONICAL' | 'LENGTH' | 'AUTH' | 'SIGNATURE'
   | 'CHAIN' | 'FILE' | 'SEQUENCE' | 'KEY' | 'ERASED' | 'KDF' | 'MAC'
-  | 'INVENTORY' | 'FILE_SIZE' | 'FILE_HASH' | 'HEAD' | 'ANCHOR' | 'ERASE_NOT_ALLOWED';
+  | 'INVENTORY' | 'FILE_SIZE' | 'FILE_HASH' | 'HEAD' | 'ANCHOR' | 'ERASE_NOT_ALLOWED'
+  // P-4a (A-58): a second copy read in place only. CHANGED: the copy is not the chain the keyless inspection verified
+  // (or it changed between passes); KEY_MISSING: a record under a key id the copy's keyring does not hold as a
+  // collection key; SIGNING_KEY: the copy's keyring signing seed does not match VAULT.json.
+  | 'CHANGED' | 'KEY_MISSING' | 'SIGNING_KEY';
 
 export class VaultFormatError extends Error {
   readonly code: ErrorCode;
