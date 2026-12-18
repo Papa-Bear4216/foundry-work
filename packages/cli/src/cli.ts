@@ -511,7 +511,10 @@ export async function runCli(argv: readonly string[], options: RunOptions = {}):
     const anchorOnly = run.command === 'vault verify-copy' && run.anchor !== undefined;
     // Fixed text for file-system errors here: the path may hold a secret pasted into --vault or FOUNDRY_HOME.
     if (!anchorOnly) withFixedFileErrors(() => checkHome(run, home));
-    if (run.command === 'vault seal' || run.command === 'vault session') {
+    // P-2d fix r1 (M7): the keyring export's output checks run here too, so a bad destination is refused before any
+    // credential is read.
+    const keyringExport = run.command === 'vault export-iso' && run.includeKeyring === true;
+    if (run.command === 'vault seal' || run.command === 'vault session' || keyringExport) {
       // R19-7: the keyless, read-only drive check runs before the working-home lock and before any probe file.
       const checked = { ...request, preflight: true };
       const code = options.inline ? await executeCommand(checked, io, options.testHooks) : await runInWorker(checked, options.testHooks ?? {}, io, handle, lock !== undefined);

@@ -6,7 +6,8 @@
  */
 export * from './index.ts';
 export {
-  addCopyRecord, addIsoExport, COPY_EXPORTED, copyExportedBody, assertCadence, assertCopyLabel, assertSealFitsRegister, beginCopySeal, CADENCE_DAYS, CADENCES,
+  addCopyRecord, addIsoExport, assertExportFitsRegister, COPY_EXPORTED, copyExportedBody, assertCadence,
+  assertCopyLabel, assertSealFitsRegister, beginCopySeal, CADENCE_DAYS, CADENCES,
   canonicalPath, checkFileSystem, checkSecondCopySession, clearInitIntent, copyTargetKey, readInitIntent,
   verifySecondCopy, writeInitIntent, COPY_REGISTERED, COPY_SEALED, COPY_UNCONFIRMED, copyInitRefusal,
   copyRegisteredBody, copyRegisterStatus, copySealedBody, copyUnconfirmedBody, defaultRunner, diskRelation, emptyRegister,

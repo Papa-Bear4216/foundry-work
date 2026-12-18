@@ -750,6 +750,21 @@ export function addIsoExport(register: CopyRegister, record: IsoExportRecord): C
   return { ...register, iso_exports: [...existing.map(entry => ({ ...entry })), { ...record }] };
 }
 
+/**
+ * P-2d fix r1 (B1, A-57): before the replay flag and the event, check that both register states the export writes fit
+ * within `MAX_REGISTER_BYTES`: the flagged register (`needs_replay: true`) and the completed register with the new
+ * export. Otherwise `REGISTER` (`too-large`) before any write, as `assertSealFitsRegister` does for a seal.
+ */
+export function assertExportFitsRegister(register: CopyRegister, record: IsoExportRecord): void {
+  const flagged: CopyRegister = { ...register, needs_replay: true };
+  const completed: CopyRegister = { ...addIsoExport(register, record), needs_replay: false };
+  validateRegister(JSON.parse(JSON.stringify(completed)), register.vault_id);
+  if (Buffer.from(canonical(flagged as unknown as Json)).length > MAX_REGISTER_BYTES
+    || Buffer.from(canonical(completed as unknown as Json)).length > MAX_REGISTER_BYTES) {
+    throw new SecondCopyError('REGISTER', 'too-large');
+  }
+}
+
 /** P-2d (A-57): the export record of a `copy.exported` event, or undefined for a malformed one (it is skipped). */
 function isoExportOf(event: CopyEvent): IsoExportRecord | undefined {
   try {
@@ -934,7 +949,8 @@ export function registerFromEvents(vaultId: string, events: Iterable<CopyEvent>,
   }
   // P-2d (A-57): an export is never removed. An export in `base` whose event is not in `events` (older working data
   // restored under this register) is kept, so it stays in M; this can only over-count, the safe side.
-  for (const entry of base?.iso_exports ?? []) {
+  // Fix r1 (m8): only a base register of this same vault.
+  for (const entry of base?.vault_id === vaultId ? base.iso_exports ?? [] : []) {
     if (!exports.has(entry.export_id)) exports.set(entry.export_id, { ...entry });
   }
   const pendingObj: Record<string, string> = {};
@@ -1001,13 +1017,22 @@ export interface RegisterStatus {
    * P-2d (A-57): ISO exports with the keyring, listed apart from `copies`. They are never due or overdue and cannot be
    * sealed: each keeps the keyring it was exported with.
    */
-  isoExports: { exportId: string; exportedAt: string; keyringVersion: number }[];
+  isoExports: {
+    exportId: string; exportedAt: string; keyringVersion: number;
+    /**
+     * Fix r1 (B5): true when the export's keyring digest equals the working keyring's (it holds the current keys and
+     * counts in N), false when it holds old keys (M only); null when the working keyring digest is not known.
+     */
+    holdsCurrentKeys: boolean | null;
+  }[];
 }
 
 const DAY_MS = 86_400_000;
 
 /** Seal age, due and overdue state per copy (Product 8: a persistent banner past 14 days unsealed). */
-export function copyRegisterStatus(register: CopyRegister, now: Date, currentKeyringVersion?: number): RegisterStatus {
+export function copyRegisterStatus(
+  register: CopyRegister, now: Date, currentKeyringVersion?: number, currentKeyringSha256?: string,
+): RegisterStatus {
   const interval = CADENCE_DAYS[register.cadence];
   const copies = register.copies.map(copy => {
     const since = new Date(copy.head?.sealed_at ?? copy.created_at).valueOf();
@@ -1038,6 +1063,7 @@ export function copyRegisterStatus(register: CopyRegister, now: Date, currentKey
     banner, needsReplay: register.needs_replay,
     isoExports: (register.iso_exports ?? []).map(entry => ({
       exportId: entry.export_id, exportedAt: entry.exported_at, keyringVersion: entry.keyring_version,
+      holdsCurrentKeys: currentKeyringSha256 === undefined ? null : entry.keyring_sha256 === currentKeyringSha256,
     })),
   };
 }
