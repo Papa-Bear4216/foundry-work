@@ -85,7 +85,8 @@ export interface CommandRequest {
   statusScratch?: string | null;
   /**
    * `vault seal` / `vault session` only (R19-7): run the keyless, read-only drive check that comes before the
-   * working-home lock and the secrets, instead of the command body.
+   * working-home lock and the secrets, instead of the command body. P-2d fix r1 (M7): also `vault export-iso
+   * --include-keyring-irreversible`, whose output checks come before the lock and the credential.
    */
   preflight?: boolean;
   secrets: CommandSecrets;
@@ -153,6 +154,10 @@ export interface TestHooks {
   reminderEnv?: Readonly<Record<string, string | undefined>>;
   /** P-3: `vault copy init` stops after the register write and before the folder is written (a pulled drive). */
   failCopyInitAfterRegister?: boolean;
+  /** P-2d, inline only: fail `vault export-iso --include-keyring-irreversible` after the event, before the image. */
+  failExportAfterEvent?: boolean;
+  /** P-2d fix r1 (m9), inline only: runs right after the `copy.exported` append, before the register update. */
+  exportAfterEvent?: () => void;
   /** P-3b, inline only: runs inside `copy init` after the codec's first inspection, before the drive lock (A-45). */
   copyInitAfterInspection?: () => void;
   /** P-3c, inline only: runs inside `copy init` after the CLI's own inspection, just before `copyInitRefusal` (B1). */
@@ -704,17 +709,26 @@ async function rekeyCommand(ctx: Context): Promise<void> {
 }
 
 function countRekeyCopies(
-  ctx: Context, copies: readonly { label: string; keyringSha256: string | null }[],
-): { confirmed: number; total: number } {
+  ctx: Context, copies: readonly { label: string; keyringSha256: string | null; isoExport?: boolean }[],
+): { confirmed: number; total: number; isoOld: number } {
   const digest = createHash('sha256').update(readKeyring(ctx)).digest('hex');
   const confirmed = copies.filter(copy => copy.keyringSha256 === digest).length;
-  return { confirmed, total: copies.length };
+  // P-2d (A-57): ISO exports with the keyring that do not hold the new keyring keep the old keys forever.
+  const isoOld = copies.filter(copy => copy.isoExport === true && copy.keyringSha256 !== digest).length;
+  return { confirmed, total: copies.length, isoOld };
 }
 
-function rekeyCopyLine(copies: { confirmed: number; total: number } | undefined): string {
+function rekeyCopyLine(copies: { confirmed: number; total: number; isoOld: number } | undefined): string {
   if (copies === undefined) return 'second copies: not counted\n';
-  return `${copies.confirmed} of ${copies.total} second copies hold the new keys. The others keep the old keys `
-    + 'until their next `foundry vault seal`.\n';
+  const head = `${copies.confirmed} of ${copies.total} second copies hold the new keys. `;
+  const later = 'until their next `foundry vault seal`.\n';
+  if (copies.isoOld === 0) return `${head}The others keep the old keys ${later}`;
+  // P-2d (A-57): ISO exports with the keyring keep the old keys forever.
+  const iso = copies.isoOld === 1
+    ? '1 ISO export with the keyring still holds the old keys forever (it cannot be resealed).'
+    : `${copies.isoOld} ISO exports with the keyring still hold the old keys forever (they cannot be resealed).`;
+  const drives = copies.total - copies.confirmed - copies.isoOld;
+  return `${head}${iso}${drives === 0 ? '\n' : ` The other copies keep the old keys ${later}`}`;
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1810,10 +1824,21 @@ function erasureCopiesOf(vault: VaultModule, ctx: Context, session: UnlockSessio
     // R27-1: a copy is matched by the digest of the keyring its last seal wrote (absent in an older register: null).
     // R28-1: any copy with an in-flight seal in `pending_seals` is unconfirmed until its matching receipt lands.
     const pending = register.pending_seals ?? {};
-    return register.copies.map(copy => ({
-      label: copy.label,
-      keyringSha256: Object.hasOwn(pending, copy.copy_id) ? null : (copy.keyring?.sha256 ?? null),
+    // P-2d (A-57): an ISO export with the keyring is in M forever, and in N only while the working keyring still has
+    // the digest recorded at the export (any later key destruction or rekey publishes other keyring bytes).
+    // Fix r1 (M6): the copy type travels in the label as a token no drive label can hold (`printErasureState` maps it
+    // back to the display name), so a drive labelled like an export's display name is still shown as a drive copy.
+    const exports = (register.iso_exports ?? []).map(entry => ({
+      label: `${ISO_EXPORT_TOKEN}${isoExportName(entry.export_id)}`, keyringSha256: entry.keyring_sha256, isoExport: true,
     }));
+    return [
+      ...register.copies.map(copy => ({
+        label: copy.label,
+        keyringSha256: Object.hasOwn(pending, copy.copy_id) ? null : (copy.keyring?.sha256 ?? null),
+        isoExport: false,
+      })),
+      ...exports,
+    ];
   } catch (error) {
     // R27-2: a file-system error at the register read/replay boundary (an error with a string fs `code`, e.g.
     // EACCES, EPERM, EIO) gives "copies not counted"; the erase never fails for an unreadable register. Anything
@@ -1848,16 +1873,29 @@ function yesNo(value: boolean | RecoveryValue | RebuildValue): string {
   return value === 'recovery-needed' ? RECOVERY_TEXT : value === 'rebuild-needed' ? REBUILD_TEXT : value ? 'yes' : 'no';
 }
 
+/** P-2d fix r1 (M6): marks an ISO export's label inside the CLI; a drive label (letters, digits, `._-`) never has it. */
+const ISO_EXPORT_TOKEN = '\u0001iso-export\u0001';
+
+/** The display name of an erasure copy label (an ISO export's token removed). */
+function copyDisplayName(label: string): string {
+  return label.startsWith(ISO_EXPORT_TOKEN) ? label.slice(ISO_EXPORT_TOKEN.length) : label;
+}
+
 function keyLine(keyDestroyed: ErasureStateValue['keyDestroyed']): string {
   if (keyDestroyed === 'recovery-needed') return `Key destroyed: ${RECOVERY_TEXT}`;
   if ('copiesCounted' in keyDestroyed) {
     return `Key destroyed: in the working keyring: ${keyDestroyed.onWorkingKeyring ? 'yes' : 'no'}; second copies not `
       + 'counted (the second-copy register could not be read)';
   }
-  const holding = keyDestroyed.stillHolding.length === 0 ? ''
-    : `; not confirmed: ${keyDestroyed.stillHolding.join(', ')} (a copy is confirmed after a \`foundry vault seal\``
+  // P-2d (A-57): an ISO export with the keyring is never confirmed by a seal: it still holds the old key.
+  const drives = keyDestroyed.stillHolding.filter(label => !label.startsWith(ISO_EXPORT_TOKEN));
+  const exports = keyDestroyed.stillHolding.filter(label => label.startsWith(ISO_EXPORT_TOKEN)).map(copyDisplayName);
+  const holding = drives.length === 0 ? ''
+    : `; not confirmed: ${drives.join(', ')} (a copy is confirmed after a \`foundry vault seal\``
       + ' that follows the erasure and every later key change)';
-  return `Key destroyed: on ${keyDestroyed.onCopies} of ${keyDestroyed.ofCopies} copies${holding}`;
+  const old = exports.length === 0 ? ''
+    : `; still holds the old key: ${exports.join(', ')} (an ISO export with the keyring cannot be resealed)`;
+  return `Key destroyed: on ${keyDestroyed.onCopies} of ${keyDestroyed.ofCopies} copies${holding}${old}`;
 }
 
 /** The three states, on three lines (text) or as three fields (`--json`). */
@@ -1868,7 +1906,7 @@ function printErasureState(ctx: Context, state: ErasureStateValue, limits: boole
       hidden,
       removedFromIndex,
       keyDestroyed: typeof keyDestroyed === 'string' || 'copiesCounted' in keyDestroyed ? keyDestroyed
-        : { ...keyDestroyed, stillHolding: [...keyDestroyed.stillHolding] },
+        : { ...keyDestroyed, stillHolding: keyDestroyed.stillHolding.map(copyDisplayName) },
       // R26-7: an erase (not `erase status`) also carries the disclosure sentence, as its own field.
       ...(limits ? { disclosure: ERASE_CONSENT_NOTE } : {}),
     });
@@ -2135,6 +2173,11 @@ function diskWarning(ctx: Context, relation: string): void {
 
 type VaultModule = typeof import('vault/second-copy');
 type CopyRegisterValue = ReturnType<VaultModule['readCopyRegister']>;
+
+/** P-2d (A-57): the name shown for an ISO export with the keyring. */
+function isoExportName(exportId: string): string {
+  return `iso-${exportId.slice(0, 8)}`;
+}
 
 /**
  * Keyed commands: the register, rebuilt from a read-only replay of the `copy.*` events when it is missing, damaged
@@ -2599,7 +2642,14 @@ async function statusCommand(ctx: Context): Promise<void> {
   stall(ctx.hooks);
   // Keyless: a missing or damaged register cannot be replayed here, so it is reported as "rebuild needed" (R18-2).
   const { register } = vault.loadCopyRegister(registerPath(ctx), id);
-  const status = vault.copyRegisterStatus(register, nowOf(ctx), keyringVersionOf(ctx));
+  // Fix r1 (B5): one hash of the working keyring file (no key needed) tells which ISO export holds the current keys.
+  let keyringSha256: string | undefined;
+  try {
+    keyringSha256 = createHash('sha256').update(readKeyring(ctx)).digest('hex');
+  } catch {
+    keyringSha256 = undefined;
+  }
+  const status = vault.copyRegisterStatus(register, nowOf(ctx), keyringVersionOf(ctx), keyringSha256);
   if (ctx.request.json) {
     ctx.out({ ...status, lastCheck: register.last_check });
     return;
@@ -2610,7 +2660,14 @@ async function statusCommand(ctx: Context): Promise<void> {
     return `${copy.label}  ${sealed}  ${copy.daysUnsealed} day(s) ago${copy.overdue ? '  OVERDUE' : copy.due ? '  due' : ''}${keyring}\n`;
   });
   const check = register.last_check === null ? '' : `Last reminder check: ${register.last_check.checked_at} (keyless check: ${register.last_check.verify}).\n`;
-  ctx.out(`Cadence: ${status.cadence}.\n${lines.join('')}${check}${status.banner ? `${status.banner}\n` : ''}`);
+  // P-2d (A-57): ISO exports with the keyring, apart from the copies: never due, never sealable.
+  const keyState = (holds: boolean | null) => holds === null ? 'keys not checked'
+    : holds ? 'holds the current keys' : 'holds a different keyring (older keys may be on it)';
+  const exports = status.isoExports.length === 0 ? ''
+    : 'ISO exports with the keyring (they cannot be resealed; after a later erase or rekey each still holds the old key):\n'
+      + status.isoExports.map(entry => `${isoExportName(entry.exportId)}  exported ${entry.exportedAt}  keyring version `
+        + `${entry.keyringVersion}  ${keyState(entry.holdsCurrentKeys)}\n`).join('');
+  ctx.out(`Cadence: ${status.cadence}.\n${lines.join('')}${exports}${check}${status.banner ? `${status.banner}\n` : ''}`);
 }
 
 async function reminderCommand(ctx: Context): Promise<void> {
@@ -2636,6 +2693,47 @@ async function reminderCommand(ctx: Context): Promise<void> {
   }
 }
 
+/**
+ * P-2d fix r1 (B3, M7): the destination of `vault export-iso --include-keyring-irreversible`. The existing checks
+ * (folder exists, not inside the vault, not an existing file) plus: not inside the Foundry home folder (the register,
+ * lock and index files live there; a fresh home has no register yet, so `OUTPUT_EXISTS` alone would not catch it).
+ * It runs in the preflight, before the lock and before any credential is read, and again in the body under the lock.
+ */
+async function keyringExportOutput(ctx: Context): Promise<string> {
+  const vault = await import('vault/second-copy');
+  const { realpathSync } = await import('node:fs');
+  const output = await checkNewOutput(ctx.request.output!, [ctx.paths.vault]);
+  const home = withFixedFileErrors(() => realpathSync.native(ctx.request.home));
+  if (vault.pathInside(home, output)) {
+    throw usage('with --include-keyring-irreversible the image must be written outside the Foundry folder');
+  }
+  return output;
+}
+
+/** P-2d fix r1 (M7): the keyring export's output preflight (keyless, read-only), before the lock and the credential. */
+async function exportIsoPreflight(ctx: Context): Promise<void> {
+  await keyringExportOutput(ctx);
+}
+
+/**
+ * P-2d fix r1 (B2): what the image holds of the open segment, from the sealed head and open-segment file count before
+ * this export's own event (`before`) and the export result after it (`after`). Appending the event can seal a
+ * segment (vault writer: before the append when the event does not fit, after it when the segment is full):
+ * - no seal: the image holds the sealed chain of before; every open file (others' and the event's) is missing;
+ * - a seal before the append: the earlier open files are on the image; only the event's file is open;
+ * - a seal after the append: the event itself is on the image and nothing is open.
+ */
+export function keyringExportOpenState(
+  before: { segment: number; openFiles: number }, after: { segment: number; openFiles: number },
+): { openFilesNotExported: number; ownRecordOnImage: boolean; otherOpenFilesNotExported: boolean } {
+  const sealed = after.segment > before.segment;
+  return {
+    openFilesNotExported: after.openFiles,
+    ownRecordOnImage: sealed && after.openFiles === 0,
+    otherOpenFilesNotExported: !sealed && before.openFiles > 0,
+  };
+}
+
 async function exportIsoCommand(ctx: Context): Promise<void> {
   const vault = await import('vault/second-copy');
   const includeKeyring = ctx.request.includeKeyring === true;
@@ -2643,9 +2741,12 @@ async function exportIsoCommand(ctx: Context): Promise<void> {
     ctx.io.err('foundry: warning: --include-keyring-irreversible puts the keyring on the image. A key on a write-once disc '
       + 'can never be destroyed: erasing a person or collection later cannot reach that disc.\n');
   }
-  const output = await checkNewOutput(ctx.request.output!, [ctx.paths.vault]);
+  const output = includeKeyring ? await keyringExportOutput(ctx) : await checkNewOutput(ctx.request.output!, [ctx.paths.vault]);
   stall(ctx.hooks);
-  const result = vault.exportVaultIso(ctx.paths.vault, output, { includeKeyring });
+  // Without the flag: keyless and unchanged. With it (P-2d, A-57): keyed, and recorded before the image is written.
+  const recorded = includeKeyring ? await recordedKeyringExport(ctx, vault, output) : undefined;
+  const result = recorded?.result ?? vault.exportVaultIso(ctx.paths.vault, output, { includeKeyring });
+  const open = recorded?.open;
   if (ctx.request.json) {
     ctx.out({
       ok: true, segment: result.head.segment, manifestSha256: result.head.hash, segments: result.segments, files: result.files,
@@ -2653,14 +2754,108 @@ async function exportIsoCommand(ctx: Context): Promise<void> {
       anchor: vault.anchorPayload(result.anchor),
       // The single-session finalisation instruction is part of the machine-readable result too (finding 33).
       nextSteps: [FINALISE_DISC],
+      ...(recorded === undefined || open === undefined ? {} : {
+        isoExport: isoExportName(recorded.exportId), ownRecordOnImage: open.ownRecordOnImage,
+        otherOpenFilesNotExported: open.otherOpenFilesNotExported,
+      }),
     });
     return;
   }
+  // Without the flag every open file is someone else's; with it, the hint is only for files other than this export's
+  // own record (fix r1, B2), and the count is always what the image leaves out.
+  const others = open === undefined ? result.openFiles > 0 : open.otherOpenFilesNotExported;
   ctx.out(`Image written: ${result.segments} sealed segment(s), ${result.files} file(s), ${result.imageBytes} byte(s); `
     + `keyring ${result.keyringIncluded ? 'INCLUDED' : 'not included'}.\n`
-    + (result.openFiles > 0 ? `${result.openFiles} file(s) of the open segment are not on the image; run \`foundry vault seal\` first to include them.\n` : '')
+    + (recorded === undefined || open === undefined ? ''
+      : `Recorded as ISO export ${isoExportName(recorded.exportId)}: after a later erase or rekey it still holds the old `
+        + 'key, because it cannot be resealed. '
+        + (open.ownRecordOnImage
+          ? 'Its own record was sealed onto this image (its segment became full).\n'
+          : 'Its own record is in the open segment, so it is not on this image.\n'))
+    // Without the flag: the text of before P-2d, byte for byte (fix r3, r3-2). With it (fix r2, m3): the count on its
+    // own line whenever it is non-zero; the seal hint only for other records.
+    + (open === undefined
+      ? (others ? `${result.openFiles} file(s) of the open segment are not on the image; run \`foundry vault seal\` first to include them.\n` : '')
+      : (result.openFiles > 0 ? `${result.openFiles} file(s) of the open segment are not on the image.\n` : '')
+        + (others ? 'Run `foundry vault seal` first to include them.\n' : ''))
     + `${FINALISE_DISC}\n\n`
     + `${vault.anchorText(result.anchor)}\n`);
+}
+
+/**
+ * P-2d (A-57): `vault export-iso --include-keyring-irreversible`. A fresh credential (no key cache) and, all under the
+ * home lock that every keyring publisher also takes: refuse an older keyring (R34-1); finish an interrupted write;
+ * check that both register states fit with the prospective keyring version (fix r1 B1, fix r2 B1: before any write);
+ * `me/system`'s key (it may publish the keyring, so before the digest); decode and hash the keyring, verify the vault,
+ * and check the register size again with the real record: every refusal before any record; register flagged, one `copy.exported` event,
+ * register updated (R18-2, the `copy init` order); then the image; then the keyring is hashed once more and must be
+ * unchanged. A failure after the event leaves the export recorded and counted (the safe side); a rerun adds a second
+ * record.
+ */
+async function recordedKeyringExport(
+  ctx: Context, vault: VaultModule, output: string,
+): Promise<{
+  result: ReturnType<VaultModule['exportVaultIso']>; exportId: string; open: ReturnType<typeof keyringExportOpenState>;
+}> {
+  return keyed(ctx, async (session, id) => {
+    await refuseOlderKeyring(ctx, session);
+    // The vault writer finishes an interrupted earlier write first, so the register and the keyless check below see a
+    // finished vault (the `copy init` order: recovery, then the system key).
+    await recoverVaultWriter(ctx, session, id);
+    const path = registerPath(ctx);
+    let register = await keyedRegister(ctx, session, id);
+    // Fix r2 (B1): the register size refusal comes before any write, also before `systemKeyId`, which can publish the
+    // keyring (one version up) to create `me/system`'s key. The prospective record uses that version; the digest is
+    // fixed-length hex, so its value does not change the size.
+    const before = vault.decodeKeyring(readKeyring(ctx), { session }, id);
+    let prospectiveVersion: number;
+    try {
+      prospectiveVersion = before.keyring.version
+        + (vault.collectionKeyId(before, PROFILE, 'system') === undefined ? 1 : 0);
+    } finally {
+      before.masterKey.fill(0);
+      for (const key of before.keys.values()) key.fill(0);
+      before.labels.clear();
+    }
+    const exportId = vault.newCopyId();
+    const exportedAt = nowOf(ctx).toISOString().replace(/\.\d{3}Z$/u, 'Z');
+    vault.assertExportFitsRegister(register, {
+      export_id: exportId, exported_at: exportedAt, keyring_sha256: '0'.repeat(64), keyring_version: prospectiveVersion,
+    });
+    const keyId = await systemKeyId(ctx, session, id);
+    const keyringBytes = readKeyring(ctx);
+    const unlocked = vault.decodeKeyring(keyringBytes, { session }, id);
+    let keyringVersion: number;
+    try {
+      keyringVersion = unlocked.keyring.version;
+    } finally {
+      unlocked.masterKey.fill(0);
+      for (const key of unlocked.keys.values()) key.fill(0);
+      unlocked.labels.clear();
+    }
+    const keyringSha256 = createHash('sha256').update(keyringBytes).digest('hex');
+    const verified = withHomeSystemErrors(() => vault.verifyVault(ctx.paths.vault));
+    const record = { export_id: exportId, exported_at: exportedAt, keyring_sha256: keyringSha256, keyring_version: keyringVersion };
+    // The same check with the real record, in case the keyring version differs from the prospective one.
+    vault.assertExportFitsRegister(register, record);
+    vault.writeCopyRegister(path, { ...register, needs_replay: true });
+    appendCopyEventSync(vault, ctx, session, id, keyId, vault.COPY_EXPORTED, record.exported_at,
+      vault.copyExportedBody(record.export_id, keyringSha256, keyringVersion));
+    ctx.hooks.exportAfterEvent?.();
+    register = vault.addIsoExport(register, record);
+    vault.writeCopyRegister(path, { ...register, needs_replay: false });
+    if (ctx.hooks.failExportAfterEvent) throw Object.assign(new Error('TEST ONLY disc image write failed'), { code: 'EIO', syscall: 'write' });
+    const result = vault.exportVaultIso(ctx.paths.vault, output, { includeKeyring: true });
+    if (createHash('sha256').update(readKeyring(ctx)).digest('hex') !== keyringSha256) {
+      throw new CliError('KEYRING_CHANGED', 'the keyring changed during the export; the image may hold another keyring '
+        + 'than the one recorded');
+    }
+    const open = keyringExportOpenState(
+      { segment: verified.position.segment, openFiles: verified.open.files },
+      { segment: result.head.segment, openFiles: result.openFiles },
+    );
+    return { result, exportId: record.export_id, open };
+  });
 }
 
 function schedulerEnvironment(ctx: Context, env: Readonly<Record<string, string | undefined>>, home: () => string) {
@@ -2820,7 +3015,8 @@ export async function executeCommand(request: CommandRequest, io: CommandIo, hoo
     // R19-6: also for a request built without the argument parser (the programmatic API).
     if (SECOND_COPY_COMMANDS.includes(request.command)) checkPathOperands([request.target, request.output, request.anchorSvg]);
     const body = request.preflight && (request.command === 'vault seal' || request.command === 'vault session')
-      ? sealPreflight : BODIES[request.command];
+      ? sealPreflight
+      : request.preflight && request.command === 'vault export-iso' ? exportIsoPreflight : BODIES[request.command];
     await body(ctx);
     return 0;
   } catch (thrown) {

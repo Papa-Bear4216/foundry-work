@@ -125,6 +125,10 @@ async function promptNew(terminal: PromptIo, track: (pending: Cancellable) => vo
  */
 async function readSecrets(run: Run, fd: number, terminal: PromptIo, secrets: CommandSecrets,
   track: (read: StdinRead) => void, trackPrompt: (pending: Cancellable) => void): Promise<CommandRequest['credential']> {
+  // P-2d (A-57): an ISO export with the keyring records an event, so it reads the current credential.
+  if (run.command === 'vault export-iso' && run.includeKeyring === true) {
+    return readCurrentCredential(run, fd, terminal, secrets, track, trackPrompt);
+  }
   switch (run.command) {
     case 'vault verify':
     // P-3: keyless second-copy commands (only `vault copy init`, `vault seal` and `vault session` read a key).
@@ -507,7 +511,10 @@ export async function runCli(argv: readonly string[], options: RunOptions = {}):
     const anchorOnly = run.command === 'vault verify-copy' && run.anchor !== undefined;
     // Fixed text for file-system errors here: the path may hold a secret pasted into --vault or FOUNDRY_HOME.
     if (!anchorOnly) withFixedFileErrors(() => checkHome(run, home));
-    if (run.command === 'vault seal' || run.command === 'vault session') {
+    // P-2d fix r1 (M7): the keyring export's output checks run here too, so a bad destination is refused before any
+    // credential is read.
+    const keyringExport = run.command === 'vault export-iso' && run.includeKeyring === true;
+    if (run.command === 'vault seal' || run.command === 'vault session' || keyringExport) {
       // R19-7: the keyless, read-only drive check runs before the working-home lock and before any probe file.
       const checked = { ...request, preflight: true };
       const code = options.inline ? await executeCommand(checked, io, options.testHooks) : await runInWorker(checked, options.testHooks ?? {}, io, handle, lock !== undefined);
@@ -529,7 +536,8 @@ export async function runCli(argv: readonly string[], options: RunOptions = {}):
     const credential = await readSecrets(run, stdinFd, terminal, secrets, read => { pendingRead = read; }, trackPrompt);
     pendingRead = undefined;
     pendingPrompt = undefined;
-    request.credential = isKeyed(run.command) || run.command === 'vault rekey' ? credential : undefined;
+    request.credential = isKeyed(run.command, { includeKeyring: run.includeKeyring === true }) || run.command === 'vault rekey'
+      ? credential : undefined;
     if (finished) return 2;
     return options.inline ? executeCommand(request, io, options.testHooks) : runInWorker(request, options.testHooks ?? {}, io, handle, lock !== undefined);
   };

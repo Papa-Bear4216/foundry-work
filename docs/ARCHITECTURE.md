@@ -492,7 +492,9 @@ must be kept in step across copies.
   a sample record for every active key.
 - The keyring is **not** written to write-once media by default. A key burned to a disc
   can never be destroyed, which would defeat erasure. A user who values durability over
-  erasure can opt in; the wizard explains the trade.
+  erasure can opt in; the wizard explains the trade. Such an export reads a key and is
+  recorded in the copy register, and after every later key destruction or rekey it counts
+  as a copy that still holds the old key (A-57).
 
 ### 5.5 Working index encryption (Decided: SQLCipher, option A)
 
