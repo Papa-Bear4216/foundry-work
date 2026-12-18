@@ -555,7 +555,8 @@ terminal prompt, or from stdin with --passphrase-stdin / --recovery-key-stdin.
     + '  With both flags, stdin line 1 is the recovery key and line 2 the new passphrase.\n',
   'vault rekey': 'Usage: foundry vault rekey <profile>/<name> [--json] [--passphrase-stdin | --recovery-key-stdin]\n'
     + '       foundry vault rekey --all [--passphrase-stdin] [--recovery-key-stdin] [--json]\n'
-    + '  With a collection: copies its items to a new collection key, destroys the old key, and updates the index.\n'
+    + '  With a collection: copies the collection\'s retained items (not redacted ones) to a new collection key,\n'
+    + '  destroys the old key, and updates the index.\n'
     + '  Only the current passphrase or recovery key is read. If it stops with an error before the old key is\n'
     + '  destroyed, run the same command again to finish it. If it says the key is already rotated, run\n'
     + '  `foundry index rebuild` and do not run the rekey again. If the process was killed before that line could be\n'
@@ -600,9 +601,11 @@ terminal prompt, or from stdin with --passphrase-stdin / --recovery-key-stdin.
     + '  Hides the item at once and records a keyed fingerprint (tombstone) of its bytes, so the same bytes are not\n'
     + '  imported again under any name or collection. Identical bytes elsewhere in the vault are hidden too. Then the\n'
     + '  index is rebuilt. A consent record or a custom collection name can be redacted only after its profile or\n'
-    + '  collection was erased. The output shows three states: hidden, removed from the index, and key destroyed\n'
-    + '  (not yet: the original stays readable in the vault until `foundry vault rekey <collection>`, and on each\n'
-    + '  second copy until that copy\'s next `foundry vault seal` after the rekey; the ciphertext stays on disk).\n'
+    + '  collection was erased. The output shows three states: hidden, removed from the index, and key destroyed.\n'
+    + '  For an imported item the key is not destroyed yet: its original bytes stay readable in the vault until\n'
+    + '  `foundry vault rekey <collection>`, and on each second copy until that copy\'s next `foundry vault seal` after\n'
+    + '  the rekey; the ciphertext stays on disk. A redacted consent record or collection name stays readable in the\n'
+    + '  vault: it is under the owner\'s system key, which no rekey destroys.\n'
     + '  Refused while a collection rekey is unfinished. If the command stops, run it again.\n',
   'redact status': 'Usage: foundry redact status <seq> [--json] [--passphrase-stdin | --recovery-key-stdin]\n'
     + '  Shows hidden, removed from the index, and key destroyed, without changing anything.\n',
