@@ -250,6 +250,38 @@ test('(P-2d 3) replay: copy.exported is idempotent, skips a malformed body, neve
   assert.deepEqual(register.iso_exports, [{ export_id: exportId, exported_at: '2026-02-01T00:00:00Z', keyring_sha256: digest, keyring_version: 3 }]);
   // No export event: the key is omitted, so a register without exports is unchanged.
   assert.ok(!Object.hasOwn(registerFromEvents(vaultId, events.slice(0, 1)), 'iso_exports'));
+  // An export in the base register whose event is gone (older working data restored) is kept: it stays in M.
+  const restored = registerFromEvents(vaultId, events.slice(0, 1), register);
+  assert.deepEqual(restored.iso_exports, register.iso_exports);
+});
+
+test('(P-2d) refusals come before any record: an existing output and an output inside the vault write no event', async t => {
+  const h = await home(t);
+  const taken = await runInline(h.dir, ['vault', 'export-iso', join(h.dir, 'taken.iso'), '--vault', h.home, '--json']);
+  assert.equal(taken.code, 0, taken.stderr);
+  const exists = await keyedExport(h, 'taken.iso');
+  assert.match(exists.stderr, /\[OUTPUT_EXISTS\]\n$/u);
+  assert.equal(exists.kdf, 0, 'refused before the credential is used');
+  const inside = await runInline(h.dir, ['vault', 'export-iso', join(h.home, 'vault', 'x.iso'), '--vault', h.home,
+    '--include-keyring-irreversible', '--passphrase-stdin'], STDIN);
+  assert.match(inside.stderr, /\[OUTPUT_UNSUITABLE\]\n$/u);
+  assert.equal(exportEvents(h.home).length, 0);
+  assert.ok(!existsSync(join(h.home, REGISTER_NAME)));
+});
+
+test('(P-2d) the open-segment count leaves out the export\'s own event (a rerun could never include it)', async t => {
+  // A fresh vault: nothing in the open segment until the export appends its own event (and creates me/system's key).
+  const dir = scratch(t, 'foundry-iso-');
+  const { home: fresh } = await initVault(dir);
+  const plain = await runInline(dir, ['vault', 'export-iso', join(dir, 'plain.iso'), '--vault', fresh, '--json']);
+  assert.equal(plain.code, 0, plain.stderr);
+  assert.equal(JSON.parse(plain.stdout).openFilesNotExported, 0);
+  const text = await runInline(dir, ['vault', 'export-iso', join(dir, 'text.iso'), '--vault', fresh,
+    '--include-keyring-irreversible', '--passphrase-stdin'], STDIN);
+  assert.equal(text.code, 0, text.stderr);
+  assert.match(text.stdout, /^Recorded as ISO export iso-[0-9a-f]{8}: /mu);
+  assert.doesNotMatch(text.stdout, /open segment are not on the image/u);
+  assert.equal(exportEvents(fresh).length, 1, 'the event is in the open segment, not on the image');
 });
 
 test('(P-2d 4) a failure after the event and before the image: the export is still counted; a rerun adds a second record', async t => {

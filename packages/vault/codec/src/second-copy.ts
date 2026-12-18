@@ -932,6 +932,11 @@ export function registerFromEvents(vaultId: string, events: Iterable<CopyEvent>,
     }
     eventPending.set(cid, baseSid);
   }
+  // P-2d (A-57): an export is never removed. An export in `base` whose event is not in `events` (older working data
+  // restored under this register) is kept, so it stays in M; this can only over-count, the safe side.
+  for (const entry of base?.iso_exports ?? []) {
+    if (!exports.has(entry.export_id)) exports.set(entry.export_id, { ...entry });
+  }
   const pendingObj: Record<string, string> = {};
   for (const [cid, sid] of eventPending) {
     const rec = copies.get(cid);

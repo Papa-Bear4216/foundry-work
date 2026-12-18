@@ -2712,7 +2712,8 @@ async function exportIsoCommand(ctx: Context): Promise<void> {
  * home lock that every keyring publisher also takes: refuse an older keyring (R34-1); `me/system`'s key (it may
  * publish the keyring, so before the digest); decode and hash the keyring and verify the vault (every refusal before
  * any record); register flagged, one `copy.exported` event, register updated (R18-2, the `copy init` order); then the
- * image; then the keyring is hashed once more and must be unchanged. A failure after the event leaves the export
+ * image; then the keyring is hashed once more and must be unchanged. `openFiles` counts the open segment before the
+ * event. A failure after the event leaves the export
  * recorded and counted (the safe side); a rerun adds a second record.
  */
 async function recordedKeyringExport(
@@ -2734,7 +2735,9 @@ async function recordedKeyringExport(
       unlocked.labels.clear();
     }
     const keyringSha256 = createHash('sha256').update(keyringBytes).digest('hex');
-    withHomeSystemErrors(() => vault.verifyVault(ctx.paths.vault));
+    // The open-segment count is taken here, before this command's own event joins the open segment: that event is
+    // never on the image, and a hint to seal first could never be met by a rerun (it writes a new event).
+    const openFiles = withHomeSystemErrors(() => vault.verifyVault(ctx.paths.vault)).open.files;
     const path = registerPath(ctx);
     let register = await keyedRegister(ctx, session, id);
     const exportId = vault.newCopyId();
@@ -2752,7 +2755,7 @@ async function recordedKeyringExport(
       throw new CliError('KEYRING_CHANGED', 'the keyring changed during the export; the image may hold another keyring '
         + 'than the one recorded');
     }
-    return { result, exportId };
+    return { result: { ...result, openFiles }, exportId };
   });
 }
 
