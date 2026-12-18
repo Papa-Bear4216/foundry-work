@@ -223,13 +223,23 @@ test('fix r1 B1, B2: an index folder inside the copy, also through a junction, i
 
 test('fix r1 B3: a full keyring copy as the index keyring is refused before any catalog, retirement or staging', t => {
   const fixture = setup(t);
+  // A first good rebuild: a catalog and a published generation exist, so a retirement or recovery could follow.
+  rebuildIndex(fixture.options);
+  const catalog = join(fixture.options.directory, 'generations.sqlite');
+  const catalogBytes = readFileSync(catalog);
+  const throwawayBytes = readFileSync(fixture.indexKeyring);
   const full = join(fixture.staging, 'full-keyring.json');
   copyFileSync(join(fixture.drive, 'keyring', 'keyring.json'), full);
   const bytes = readFileSync(full);
   const options = { ...fixture.options, secondCopy: { ...fixture.options.secondCopy, indexKeyring: full } };
   assert.throws(() => rebuildIndex(options), { code: 'CONFIG' });
   assert.deepEqual(readFileSync(full), bytes, 'no index key was staged into it');
-  assert.equal(existsSync(join(fixture.options.directory, 'generations.sqlite')), false, 'no catalog was created');
+  assert.deepEqual(readFileSync(catalog), catalogBytes, 'the catalog is unchanged');
+  assert.deepEqual(readFileSync(fixture.indexKeyring), throwawayBytes, 'nothing was retired');
+  // A fresh staging folder: no catalog is created either.
+  const fresh = { ...options, directory: join(fixture.staging, 'fresh-index') };
+  assert.throws(() => rebuildIndex(fresh), { code: 'CONFIG' });
+  assert.equal(existsSync(join(fresh.directory, 'generations.sqlite')), false);
 });
 
 test('fix r1 B4: the plain adapter is refused before any staging file is created', t => {
