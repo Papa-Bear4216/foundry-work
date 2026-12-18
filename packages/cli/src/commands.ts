@@ -2662,7 +2662,7 @@ async function statusCommand(ctx: Context): Promise<void> {
   const check = register.last_check === null ? '' : `Last reminder check: ${register.last_check.checked_at} (keyless check: ${register.last_check.verify}).\n`;
   // P-2d (A-57): ISO exports with the keyring, apart from the copies: never due, never sealable.
   const keyState = (holds: boolean | null) => holds === null ? 'keys not checked'
-    : holds ? 'holds the current keys' : 'holds OLD keys (an erased or rekeyed key is still on it)';
+    : holds ? 'holds the current keys' : 'holds a different keyring (older keys may be on it)';
   const exports = status.isoExports.length === 0 ? ''
     : 'ISO exports with the keyring (they cannot be resealed; after a later erase or rekey each still holds the old key):\n'
       + status.isoExports.map(entry => `${isoExportName(entry.exportId)}  exported ${entry.exportedAt}  keyring version `
@@ -2772,16 +2772,19 @@ async function exportIsoCommand(ctx: Context): Promise<void> {
         + (open.ownRecordOnImage
           ? 'Its own record was sealed onto this image (its segment became full).\n'
           : 'Its own record is in the open segment, so it is not on this image.\n'))
-    + (others ? `${result.openFiles} file(s) of the open segment are not on the image; run \`foundry vault seal\` first to include them.\n` : '')
+    // Fix r2 (m3): the count on its own line whenever it is non-zero; the seal hint only for other records.
+    + (result.openFiles > 0 ? `${result.openFiles} file(s) of the open segment are not on the image.\n` : '')
+    + (others ? 'Run `foundry vault seal` first to include them.\n' : '')
     + `${FINALISE_DISC}\n\n`
     + `${vault.anchorText(result.anchor)}\n`);
 }
 
 /**
  * P-2d (A-57): `vault export-iso --include-keyring-irreversible`. A fresh credential (no key cache) and, all under the
- * home lock that every keyring publisher also takes: refuse an older keyring (R34-1); `me/system`'s key (it may
- * publish the keyring, so before the digest); decode and hash the keyring, verify the vault, and check that both
- * register states fit (fix r1, B1): every refusal before any record; register flagged, one `copy.exported` event,
+ * home lock that every keyring publisher also takes: refuse an older keyring (R34-1); finish an interrupted write;
+ * check that both register states fit with the prospective keyring version (fix r1 B1, fix r2 B1: before any write);
+ * `me/system`'s key (it may publish the keyring, so before the digest); decode and hash the keyring, verify the vault,
+ * and check the register size again with the real record: every refusal before any record; register flagged, one `copy.exported` event,
  * register updated (R18-2, the `copy init` order); then the image; then the keyring is hashed once more and must be
  * unchanged. A failure after the event leaves the export recorded and counted (the safe side); a rerun adds a second
  * record.
@@ -2793,9 +2796,30 @@ async function recordedKeyringExport(
 }> {
   return keyed(ctx, async (session, id) => {
     await refuseOlderKeyring(ctx, session);
-    const keyId = await systemKeyId(ctx, session, id);
-    // The vault writer finishes an interrupted earlier write first, so the keyless check below sees a finished vault.
+    // The vault writer finishes an interrupted earlier write first, so the register and the keyless check below see a
+    // finished vault (the `copy init` order: recovery, then the system key).
     await recoverVaultWriter(ctx, session, id);
+    const path = registerPath(ctx);
+    let register = await keyedRegister(ctx, session, id);
+    // Fix r2 (B1): the register size refusal comes before any write, also before `systemKeyId`, which can publish the
+    // keyring (one version up) to create `me/system`'s key. The prospective record uses that version; the digest is
+    // fixed-length hex, so its value does not change the size.
+    const before = vault.decodeKeyring(readKeyring(ctx), { session }, id);
+    let prospectiveVersion: number;
+    try {
+      prospectiveVersion = before.keyring.version
+        + (vault.collectionKeyId(before, PROFILE, 'system') === undefined ? 1 : 0);
+    } finally {
+      before.masterKey.fill(0);
+      for (const key of before.keys.values()) key.fill(0);
+      before.labels.clear();
+    }
+    const exportId = vault.newCopyId();
+    const exportedAt = nowOf(ctx).toISOString().replace(/\.\d{3}Z$/u, 'Z');
+    vault.assertExportFitsRegister(register, {
+      export_id: exportId, exported_at: exportedAt, keyring_sha256: '0'.repeat(64), keyring_version: prospectiveVersion,
+    });
+    const keyId = await systemKeyId(ctx, session, id);
     const keyringBytes = readKeyring(ctx);
     const unlocked = vault.decodeKeyring(keyringBytes, { session }, id);
     let keyringVersion: number;
@@ -2808,12 +2832,8 @@ async function recordedKeyringExport(
     }
     const keyringSha256 = createHash('sha256').update(keyringBytes).digest('hex');
     const verified = withHomeSystemErrors(() => vault.verifyVault(ctx.paths.vault));
-    const path = registerPath(ctx);
-    let register = await keyedRegister(ctx, session, id);
-    const record = {
-      export_id: vault.newCopyId(), exported_at: nowOf(ctx).toISOString().replace(/\.\d{3}Z$/u, 'Z'),
-      keyring_sha256: keyringSha256, keyring_version: keyringVersion,
-    };
+    const record = { export_id: exportId, exported_at: exportedAt, keyring_sha256: keyringSha256, keyring_version: keyringVersion };
+    // The same check with the real record, in case the keyring version differs from the prospective one.
     vault.assertExportFitsRegister(register, record);
     vault.writeCopyRegister(path, { ...register, needs_replay: true });
     appendCopyEventSync(vault, ctx, session, id, keyId, vault.COPY_EXPORTED, record.exported_at,

@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { existsSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { decodeKeyring, decodeVaultMetadata, ensureCollectionKeys, openVaultReplay, VaultWriter } from 'vault';
+import { collectionKeyId, decodeKeyring, decodeVaultMetadata, ensureCollectionKeys, openVaultReplay, VaultWriter } from 'vault';
 import {
   addIsoExport, assertExportFitsRegister, COPY_EXPORTED, emptyRegister, MAX_REGISTER_BYTES, registerFromEvents,
   writeCopyRegister,
@@ -172,7 +172,7 @@ test('(P-2d 1) export with the keyring: credential, one event, listed apart in v
   const both = JSON.parse((await runInline(h.dir, ['vault', 'status', '--vault', h.home, '--json'])).stdout).isoExports;
   assert.deepEqual(both.map(entry => entry.holdsCurrentKeys), [false, true]);
   const bothText = (await runInline(h.dir, ['vault', 'status', '--vault', h.home])).stdout;
-  assert.match(bothText, new RegExp(`^${json.isoExport}  .*  holds OLD keys \\(an erased or rekeyed key is still on it\\)$`, 'mu'));
+  assert.match(bothText, new RegExp(`^${json.isoExport}  .*  holds a different keyring \\(older keys may be on it\\)$`, 'mu'));
   assert.match(bothText, new RegExp(`^${laterName}  .*  holds the current keys$`, 'mu'));
 
   // A collection rekey: both exports keep the old keys, and the copy line says so.
@@ -316,7 +316,9 @@ test('(P-2d fix r1 B2) the reported open count is what the image leaves out; the
     '--include-keyring-irreversible', '--passphrase-stdin'], STDIN);
   assert.equal(own.code, 0, own.stderr);
   assert.match(own.stdout, /^Recorded as ISO export iso-[0-9a-f]{8}: .* Its own record is in the open segment, so it is not on this image\.$/mu);
-  assert.doesNotMatch(own.stdout, /run `foundry vault seal` first/u);
+  // Fix r2 (m3): the count is on its own line; the hint is not there (only the export's own record is missing).
+  assert.match(own.stdout, /^1 file\(s\) of the open segment are not on the image\.$/mu);
+  assert.doesNotMatch(own.stdout, /foundry vault seal/u);
   const ownJson = await runInline(dir, ['vault', 'export-iso', join(dir, 'own.json.iso'), '--vault', fresh,
     '--include-keyring-irreversible', '--passphrase-stdin', '--json'], STDIN);
   const parsed = JSON.parse(ownJson.stdout);
@@ -328,7 +330,36 @@ test('(P-2d fix r1 B2) the reported open count is what the image leaves out; the
   assert.equal(parsed.openFilesNotExported, plain.openFilesNotExported, 'the same open files the image leaves out');
   const text = await runInline(dir, ['vault', 'export-iso', join(dir, 'text.iso'), '--vault', fresh,
     '--include-keyring-irreversible', '--passphrase-stdin'], STDIN);
-  assert.match(text.stdout, /^\d+ file\(s\) of the open segment are not on the image; run `foundry vault seal` first/mu);
+  assert.match(text.stdout, /^\d+ file\(s\) of the open segment are not on the image\.\nRun `foundry vault seal` first to include them\.$/mu);
+});
+
+test('(P-2d fix r2 m3) a first export from an empty open segment reports its own record as the one open file', async t => {
+  const dir = scratch(t, 'foundry-iso-');
+  const { home: fresh } = await initVault(dir);
+  const first = await runInline(dir, ['vault', 'export-iso', join(dir, 'first.iso'), '--vault', fresh,
+    '--include-keyring-irreversible', '--passphrase-stdin', '--json'], STDIN);
+  assert.equal(first.code, 0, first.stderr);
+  const parsed = JSON.parse(first.stdout);
+  assert.equal(parsed.openFilesNotExported, 1);
+  assert.equal(parsed.ownRecordOnImage, false);
+  assert.equal(parsed.otherOpenFilesNotExported, false);
+});
+
+test('(P-2d fix r2 m4) after vault reset-passphrase the export is shown as holding a different keyring', async t => {
+  const dir = scratch(t, 'foundry-iso-');
+  const { home: h, recoveryKey } = await initVault(dir);
+  const exported = await runInline(dir, ['vault', 'export-iso', join(dir, 'disc.iso'), '--vault', h,
+    '--include-keyring-irreversible', '--passphrase-stdin', '--json'], STDIN);
+  assert.equal(exported.code, 0, exported.stderr);
+  const name = JSON.parse(exported.stdout).isoExport;
+  const reset = await runInline(dir, ['vault', 'reset-passphrase', '--vault', h, '--recovery-key-stdin', '--passphrase-stdin'],
+    { stdin: `${recoveryKey}\nTEST ONLY iso new passphrase\n` });
+  assert.equal(reset.code, 0, reset.stderr);
+  const json = JSON.parse((await runInline(dir, ['vault', 'status', '--vault', h, '--json'])).stdout);
+  assert.deepEqual(json.isoExports.map(entry => entry.holdsCurrentKeys), [false]);
+  const text = (await runInline(dir, ['vault', 'status', '--vault', h])).stdout;
+  assert.match(text, new RegExp(`^${name}  .*  holds a different keyring \\(older keys may be on it\\)$`, 'mu'));
+  assert.doesNotMatch(text, /erase or rekey occurred|erased or rekeyed key is still on it/u);
 });
 
 test('(P-2d fix r1 M6) a drive copy labelled like an export is shown as a drive copy', async t => {
@@ -390,8 +421,20 @@ test('(P-2d fix r1 B1) both register states must fit: exactly at the limit is ac
     { name: 'SecondCopyError', code: 'REGISTER' });
 });
 
-test('(P-2d fix r1 B1) a register near the limit: the export is refused before the flag, the event and the image', async t => {
-  const h = await home(t);
+test('(P-2d fix r1 B1, fix r2 B1) a register near the limit: refused before the system key, the flag, the event and the image', async t => {
+  // A fresh vault (no `profile add`): `me/system` has no key yet.
+  const dir = scratch(t, 'foundry-iso-');
+  const h = { dir, home: (await initVault(dir)).home };
+  const keyringPath = join(h.home, 'vault', 'keyring', 'keyring.json');
+  const keyringBefore = readFileSync(keyringPath);
+  // Fix r2 (B1): `me/system` has no key yet, so a later step would publish the keyring to create it.
+  const unlocked = decodeKeyring(keyringBefore, { passphrase: PASSPHRASE }, vaultIdOf(h.home));
+  try {
+    assert.equal(collectionKeyId(unlocked, 'me', 'system'), undefined);
+  } finally {
+    unlocked.masterKey.fill(0);
+    for (const key of unlocked.keys.values()) key.fill(0);
+  }
   const record = { export_id: 'ef'.repeat(16), exported_at: '2026-02-01T00:00:00Z', keyring_sha256: '12'.repeat(32), keyring_version: 7 };
   // Readable (the register alone fits), but not with one more export.
   const big = registerSized(vaultIdOf(h.home), record, MAX_REGISTER_BYTES + 10);
@@ -402,6 +445,7 @@ test('(P-2d fix r1 B1) a register near the limit: the export is refused before t
   assert.notEqual(refused.code, 0);
   assert.match(refused.stderr, /\[REGISTER\]\n$/u);
   assert.deepEqual(readFileSync(join(h.home, REGISTER_NAME)), before, 'the register is untouched (not flagged)');
+  assert.deepEqual(readFileSync(keyringPath), keyringBefore, 'the keyring is untouched (no system key published)');
   assert.equal(exportEvents(h.home).length, 0);
   assert.ok(!existsSync(join(h.dir, 'disc.iso')));
 });
