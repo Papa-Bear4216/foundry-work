@@ -8,7 +8,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import {
-  checkSigningKey, compareKeyrings, decodeKeyring, encodeKeyring, initializeVault, openVaultReplay, rekeyAll,
+  beginCollectionRekey, checkSigningKey, compareKeyrings, decodeKeyring, encodeKeyring, ensureCollectionKeys,
+  finishCollectionRekey, initializeVault, openVaultReplay, rekeyAll,
   resetPassphrase, retireIndexKey, stageIndexKey, VaultWriter, writeIndexKeyring,
 } from '../src/index.ts';
 import { destroyKeyringEntries, readKeyring } from '../src/keyring.ts';
@@ -74,13 +75,13 @@ function makeWritable(path) {
   }
 }
 
-function setup(t, vaultId = VAULT_ID) {
+function setup(t, vaultId = VAULT_ID, ringBytes = keyringBytes({ vaultId })) {
   const temp = mkdtempDisposableSync(join(tmpdir(), 'foundry-copy-read-'));
   t.after(() => { makeWritable(temp.path); temp.remove(); });
   const working = join(temp.path, 'working');
   mkdirSync(join(working, 'keyring'), { recursive: true });
   const keyring = join(working, 'keyring', 'keyring.json');
-  writeFileSync(keyring, keyringBytes({ vaultId }));
+  writeFileSync(keyring, ringBytes);
   initializeVault(working, { vaultId, createdAt: DATE, signingPublicKey: signingPublicKey(key(5)) });
   const drive = join(temp.path, 'drive');
   const unlock = () => decodeKeyring(readFileSync(keyring), credential, vaultId);
@@ -370,4 +371,31 @@ test('S9 keyless refusals on a real sealed copy: swapped segments, flipped bits,
   assert.throws(() => verifySecondCopy(lost.vault.drive, { anchor: lost.sealed.anchor }), { code: 'ANCHOR' });
   assert.throws(() => verifySecondCopy(lost.vault.drive, working(lost.vault, lost.sealed)),
     { code: 'ROLLBACK_DETECTED', reason: 'drive-older-than-recorded' });
+});
+
+test('A2: a collection rekey sealed between begin and finish: the old generation is destroyed here, still wrapped there', t => {
+  const signingOnly = encodeKeyring({ vaultId: VAULT_ID, version: 1, masterKey: key(6),
+    entries: [active(ids.signing, 'signing', 'master', 5)] }, PASSPHRASE, RECOVERY);
+  const vault = setup(t, VAULT_ID, signingOnly);
+  const made = ensureCollectionKeys(vault.keyring, VAULT_ID, credential, 'test', ['test/mail']);
+  const g0 = made.keyIds.get('test/mail');
+  vault.append([event('TEST ONLY under g0', g0), blob('TEST ONLY blob under g0', g0)], true);
+  const begun = beginCollectionRekey(vault.keyring, VAULT_ID, credential, 'test', 'test/mail');
+  assert.deepEqual([begun.oldKeyIds, begun.resumed], [[g0], false]);
+  const g1 = begun.newKeyId;
+  vault.append([event('TEST ONLY copied forward', g1), blob('TEST ONLY blob copied forward', g1)]);
+  const sealed = vault.seal();
+  const finished = finishCollectionRekey(vault.keyring, VAULT_ID, credential, 'test', 'test/mail');
+  assert.equal(finished.destroyed, 1);
+  const copyKeyring = readFileSync(join(vault.drive, 'keyring', 'keyring.json'));
+  const compared = compareKeyrings(copyKeyring, readFileSync(vault.keyring), VAULT_ID);
+  assert.deepEqual(compared.destroyedHereStillWrapped, [g0]);
+  assert.deepEqual([compared.passphraseSlotSame, compared.recoverySlotSame], [true, true]);
+  assert.ok(compared.workingVersion > compared.copyVersion);
+  // The copy still reads in place: records under the old and the new generation are both checked, none skipped.
+  const before = tree(vault.drive);
+  const { copy } = readAll(vault.drive, verifySecondCopy(vault.drive, { anchor: sealed.anchor }).read);
+  // The one active key without records is the profile's marker collection (ensureCollectionKeys creates it).
+  assert.deepEqual([copy.recordsChecked, copy.recordsSkipped, copy.activeKeysWithoutRecords], [4, 0, 1]);
+  assert.deepEqual(tree(vault.drive), before);
 });
