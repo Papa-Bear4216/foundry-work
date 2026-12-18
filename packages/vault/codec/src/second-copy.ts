@@ -68,7 +68,7 @@ import type { UnlockedKeyring } from './record-file.ts';
 import {
   checkRootInventory, COPY_IDENTITY, COPY_IDENTITY_PENDING, COPY_SESSION, COPY_SESSION_PENDING, HEAD, HEAD_PENDING,
   headMatches, LOCK, makeReadOnly,
-  MANIFEST, MANIFEST_PENDING, metadata, parseHead, publishHead, readHead, scanOpen, scanSealed, scanStreams,
+  MANIFEST, MANIFEST_PENDING, metadata, parseHead, publishHead, readDocument, readHead, scanOpen, scanSealed, scanStreams,
   segmentName, SIGNATURE, statIfPresent, streamNames, VAULT_METADATA, writePending,
 } from './vault-directory.ts';
 import type { VaultAnchor, VaultMetadata } from './vault-directory.ts';
@@ -2314,9 +2314,13 @@ export interface CopyCheck {
   hash: string;
   /** Segment folders of an interrupted session that were left out (they are not part of the copy yet). */
   uncommitted: number;
-  /** P-4a (A-58, S4): the last event sequence of the verified chain (from record headers; keyless). */
+}
+
+/** P-4a (A-58; fix r1 B9: a separate result, so `verifySecondCopy` keeps its exact old shape). */
+export interface CopyReadCheck extends CopyCheck {
+  /** S4: the last event sequence of the verified chain (from record headers; keyless). */
   lastEventSequence: number;
-  /** P-4a (A-58, S1): what an in-place read of this copy is bound to (`CaptureOptions.secondCopy`). */
+  /** S1: what an in-place read of this copy is bound to (with the keyring snapshot: `CaptureOptions.secondCopy`). */
   read: SecondCopyRead;
 }
 
@@ -2329,6 +2333,20 @@ export function verifySecondCopy(
   target: string,
   trust: { workingVault: string; recorded: { segment: number; hash: string }; copyId: string } | { anchor: VaultAnchor },
 ): CopyCheck {
+  const { segment, hash, uncommitted } = inspectSecondCopyRead(target, trust);
+  return { segment, hash, uncommitted };
+}
+
+/**
+ * P-4a (A-58, S1, S4): `verifySecondCopy`'s inspection (the same trust arms, keyless, read-only), plus the verified
+ * chain's last event sequence and the bounds an in-place read is held to: the verified head and the first segment
+ * folder the inspection left out (an interrupted session's or a partial one). HEAD.json is never trusted: a head that
+ * is behind the verified chain is accepted, and the read ends at the verified head.
+ */
+export function inspectSecondCopyRead(
+  target: string,
+  trust: { workingVault: string; recorded: { segment: number; hash: string }; copyId: string } | { anchor: VaultAnchor },
+): CopyReadCheck {
   target = resolve(target);
   let inspection: Inspection;
   if ('anchor' in trust) {
@@ -2346,6 +2364,20 @@ export function verifySecondCopy(
     segment, hash, uncommitted: inspection.uncommitted.length, lastEventSequence,
     read: { head: { segment, hash }, ...(inspection.exclude === undefined ? {} : { exclude: inspection.exclude }) },
   };
+}
+
+/** Fix r1 (B6): the most bytes `readSecondCopyKeyring` reads (a keyring is far smaller; a larger file is INVENTORY). */
+export const MAX_COPY_KEYRING_BYTES = 16 * 1024 * 1024;
+
+/**
+ * P-4a fix r1 (B6): read the copy's `keyring/keyring.json` ONCE, bounded, as a regular file. Every later decision of
+ * an in-place read (the keyring comparison, the throwaway index keyring, unlock, replay, skip counting, projection)
+ * uses these bytes, and a restore writes exactly them; the file is never read again. Not parsed here.
+ */
+export function readSecondCopyKeyring(target: string): Buffer {
+  const folder = join(resolve(target), 'keyring');
+  check(statIfPresent(folder)?.isDirectory(), 'INVENTORY');
+  return readDocument(join(folder, 'keyring.json'), 'INVENTORY', MAX_COPY_KEYRING_BYTES);
 }
 
 /**

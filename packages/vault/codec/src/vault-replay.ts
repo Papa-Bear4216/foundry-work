@@ -2,7 +2,7 @@ import { Buffer } from 'node:buffer';
 import { createHash, createHmac } from 'node:crypto';
 import { closeSync, fstatSync, openSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { check, clearPlaintext, hex, integer, sha256 } from './bytes.ts';
+import { check, clearPlaintext, hex, integer, sha256, VaultFormatError } from './bytes.ts';
 import { collectionIdKey, decodeKeyring } from './keyring.ts';
 import type { Unlock } from './keyring.ts';
 import { signingPublicKey, streamOrdinal } from './manifest.ts';
@@ -55,7 +55,16 @@ export interface ReplayOptions {
 export interface CaptureOptions {
   prefixes?: ReadonlyMap<string, number>;
   /** P-4a (A-58): read a Mode B second copy in place, read-only. Off by default. */
-  secondCopy?: SecondCopyRead;
+  secondCopy?: SecondCopyCapture;
+}
+
+/**
+ * P-4a fix r1 (B6): the read bounds plus the ONE snapshot of the copy's keyring bytes (`readSecondCopyKeyring`). The
+ * capture unlocks, checks key ids, counts skips and replays with this snapshot only (copied on entry); the copy's
+ * keyring file is never read. Its SHA-256 is in the report, so a restore can write exactly these bytes.
+ */
+export interface SecondCopyCapture extends SecondCopyRead {
+  keyring: Buffer;
 }
 
 /**
@@ -82,6 +91,8 @@ export interface CopyReadReport {
   recordsSkipped: number;
   /** Active collection keys of the copy's keyring with no record on the copy (reported, never a failure). */
   activeKeysWithoutRecords: number;
+  /** Fix r1 (B6): SHA-256 (hex) of the keyring snapshot every decision of this read used. */
+  keyringSha256: string;
 }
 
 /**
@@ -96,8 +107,9 @@ export function checkSigningKey(unlocked: UnlockedKeyring, signingPublicKeyBase6
     'SIGNING_KEY');
 }
 
-function checkSecondCopyRead(read: SecondCopyRead): void {
+function checkSecondCopyRead(read: SecondCopyCapture): void {
   check(read !== null && typeof read === 'object' && read.head !== null && typeof read.head === 'object');
+  check(read.keyring instanceof Uint8Array);
   integer(read.head.segment);
   hex(read.head.hash, 32);
   if (read.head.segment === 0) check(read.head.hash === GENESIS.hash);
@@ -196,7 +208,10 @@ export function openVaultReplay(
   check(limits.size === confirm.size && [...limits].every(([name, bytes]) => confirm.get(name) === bytes), 'FILE_SIZE');
   const keyringPath = join(directory, 'keyring', 'keyring.json');
   check(statIfPresent(join(directory, 'keyring'))?.isDirectory() && statIfPresent(keyringPath)?.isFile(), 'INVENTORY');
-  const unlocked = decodeKeyring(readFileSync(keyringPath), credential, vault.vault_id);
+  // Fix r1 (B6, B8): in second-copy mode, the caller's snapshot (copied here, never re-read); a malformed snapshot
+  // fails with a fixed code and no input bytes in the message.
+  const keyringBytes = secondCopy === undefined ? readFileSync(keyringPath) : Buffer.from(secondCopy.keyring);
+  const unlocked = decodeKeyring(keyringBytes, credential, vault.vault_id);
   const streams: Record<1 | 2, CapturedStream[]> = { 1: [], 2: [] };
   const scanner = new StreamScanner();
   const captureFiles = (segment: number, files: ManifestFile[]) => {
@@ -248,6 +263,7 @@ export function openVaultReplay(
       recordsChecked: records - erased, recordsSkipped: erased,
       activeKeysWithoutRecords: unlocked.keyring.keys
         .filter(entry => entry.kind === 'collection' && entry.state === 'active' && !seen.has(entry.key_id)).length,
+      keyringSha256: sha256(keyringBytes),
     };
     const destroyed = new Set(unlocked.keyring.keys.filter(entry => entry.kind === 'collection'
       && entry.state === 'destroyed').map(entry => entry.key_id));
@@ -325,6 +341,23 @@ export function openVaultReplay(
       iterator.throw = (error: unknown) => step(() => generator.throw(error));
       iterator[Symbol.iterator] = () => iterator;
       return iterator;
+    }
+
+    /**
+     * Fix r1 (B7): in second-copy mode, a read fault in a pass after the capture (a missing segment or stream, framing,
+     * AEAD, size or hash) means the copy changed: one mapping to CHANGED here, at the pass boundary. A closed source
+     * stays KEY. A3's named key failures come from the capture, which read these bytes first.
+     */
+    function* changedOnFault<T, R>(pass: () => Generator<T, R, undefined>): Generator<T, R, undefined> {
+      if (secondCopy === undefined) return yield* pass();
+      try {
+        return yield* pass();
+      } catch (error) {
+        const fault = error instanceof VaultFormatError ? error.code !== 'KEY' || !closed
+          : typeof (error as { syscall?: unknown } | null)?.syscall === 'string';
+        if (fault && !(error instanceof VaultFormatError && error.code === 'CHANGED')) throw new VaultFormatError('CHANGED');
+        throw error;
+      }
     }
 
     function* replay({ withdrawalsOnly = false, blobFilter }: ReplayOptions = {}): Generator<VaultReplayItem, { skipped: number }, undefined> {
@@ -420,6 +453,14 @@ export function openVaultReplay(
       const stream = packBySegment.get(`${segment}/${name}`);
       check(stream, 'INVENTORY');
       check(encodedLength <= stream.bytes - offset, 'LENGTH');
+      // Fix r1 (B7): the arguments are the caller's (their errors stay); from here on every fault is a read fault.
+      if (secondCopy === undefined) yield* readBlob(stream, offset, encodedLength, headerSha256);
+      else yield* changedOnFault(() => readBlob(stream, offset, encodedLength, headerSha256));
+    }
+
+    function* readBlob(
+      stream: CapturedStream, offset: number, encodedLength: number, headerSha256: string,
+    ): Generator<Buffer, void, undefined> {
       const fd = openCapturedStream(directory, stream, openSegment);
       try {
         // V-3b review item 1: the same size rule as replay(). A sealed stream has exactly its captured length; the
@@ -467,7 +508,8 @@ export function openVaultReplay(
       /** R31-1: SHA-256 of each requested prefix (`CaptureOptions.prefixes`) that ends on a record boundary. */
       prefixDigests: prefixDigests as ReadonlyMap<string, string>,
       replay(options?: ReplayOptions) {
-        return track(replay(options));
+        // Fix r1 (B7): only a second-copy read gets the CHANGED mapping; the default path is unchanged.
+        return track(secondCopy === undefined ? replay(options) : changedOnFault(() => replay(options)));
       },
       streamBlob(location: ReplayLocation) {
         return track(streamBlob(location));

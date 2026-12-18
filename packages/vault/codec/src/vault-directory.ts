@@ -59,7 +59,7 @@ export function statIfPresent(path: string): ReturnType<typeof lstatSync> | unde
   }
 }
 
-function readDocument(path: string, code: 'HEAD' | 'INVENTORY' | 'SIGNATURE' = 'INVENTORY', limit = Infinity): Buffer {
+export function readDocument(path: string, code: 'HEAD' | 'INVENTORY' | 'SIGNATURE' = 'INVENTORY', limit = Infinity): Buffer {
   check(statIfPresent(path)?.isFile(), code);
   return streamFile(path, (fd, size) => {
     check(size <= limit, code);

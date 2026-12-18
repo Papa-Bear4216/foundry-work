@@ -1,12 +1,15 @@
 // TEST ONLY: P-4a (A-58) the throwaway index of a Mode B second copy read in place. Every vault, key and text is synthetic.
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempDisposableSync, readdirSync, readFileSync } from 'node:fs';
+import {
+  chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempDisposableSync, readdirSync, readFileSync, symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { decodeKeyring, writeIndexKeyring } from 'vault';
-import { initSecondCopy, openSecondCopySession, verifySecondCopy } from 'vault/second-copy';
+import { initSecondCopy, inspectSecondCopyRead, openSecondCopySession, readSecondCopyKeyring } from 'vault/second-copy';
 import {
   assertKeyringNotOlder, openItemKeyLookup, readProvenIndexGeneration, rebuildIndex, rebuildIndexUnlessCurrent, searchIndex,
   updateIndex,
@@ -83,13 +86,15 @@ function setup(t, { erase = false } = {}) {
   const staging = join(temp.path, 'staging');
   mkdirSync(staging);
   const indexKeyring = join(staging, 'index-keyring.json');
-  writeIndexKeyring(join(drive, 'keyring', 'keyring.json'), indexKeyring, vault.vaultId, vault.credential);
-  const checked = verifySecondCopy(drive, { anchor: sealed.anchor });
+  // Fix r1 (B6): ONE snapshot of the copy's keyring; the throwaway keyring and the rebuild use it.
+  const snapshot = readSecondCopyKeyring(drive);
+  writeIndexKeyring(drive, snapshot, indexKeyring, vault.vaultId, vault.credential);
+  const checked = inspectSecondCopyRead(drive, { anchor: sealed.anchor });
   const options = {
     directory: join(staging, 'index'), vaultDirectory: drive, credential: vault.credential,
-    secondCopy: { read: checked.read, indexKeyring },
+    secondCopy: { read: checked.read, keyring: snapshot, indexKeyring },
   };
-  return { temp, vault, drive, staging, indexKeyring, sealed, checked, options };
+  return { temp, vault, drive, staging, indexKeyring, sealed, checked, snapshot, options };
 }
 
 function indexKeyringKinds(fixture) {
@@ -103,25 +108,39 @@ function indexKeyringKinds(fixture) {
   }
 }
 
+/** Run `work` with TMP, TEMP and TMPDIR pointing at `folder` (fix r1 M10), then restore them. */
+function withTemp(folder, work) {
+  const saved = Object.fromEntries(['TMP', 'TEMP', 'TMPDIR'].map(name => [name, process.env[name]]));
+  for (const name of Object.keys(saved)) process.env[name] = folder;
+  try {
+    assert.equal(tmpdir(), folder);
+    return work();
+  } finally {
+    for (const [name, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  }
+}
+
 test('in place: the copy stays byte-identical, the throwaway keyring holds index keys only, no plaintext anywhere', t => {
   const fixture = setup(t);
-  const tempBefore = new Set(readdirSync(tmpdir()));
+  const isolated = join(fixture.temp.path, 'isolated-temp');
+  mkdirSync(isolated);
   const before = tree(fixture.drive);
-  const result = rebuildIndex(fixture.options);
+  const result = withTemp(isolated, () => rebuildIndex(fixture.options));
   assert.equal(result.lastEventSeq, 2);
   assert.equal(result.skipped, 0);
   assert.deepEqual(result.copy, {
     segment: 2, hash: fixture.sealed.head.hash, lastEventSequence: 2, recordsChecked: 4, recordsSkipped: 0,
-    activeKeysWithoutRecords: 2,
+    activeKeysWithoutRecords: 2, keyringSha256: createHash('sha256').update(fixture.snapshot).digest('hex'),
   });
   assert.deepEqual(tree(fixture.drive), before, 'nothing written on the copy');
   assert.deepEqual(indexKeyringKinds(fixture), { kinds: ['index:active'], unwrapped: 1 });
   assert.ok(existsSync(join(fixture.options.directory, 'generations.sqlite')));
-  // S10: the marker is in no staging file and in no new entry of the OS temporary folder.
+  // S10, M10: the marker is in no staging file and in nothing under the isolated temporary folder (recursive).
   assert.equal(holds(fixture.staging, MARKER), false);
-  for (const name of readdirSync(tmpdir())) {
-    if (!tempBefore.has(name)) assert.equal(holds(join(tmpdir(), name), MARKER), false, name);
-  }
+  assert.equal(holds(isolated, MARKER), false);
   // The working vault's keyring and index keys were never used: its keyring still has no index entry.
   assert.deepEqual(JSON.parse(readFileSync(fixture.vault.keyring)).keys.filter(entry => entry.kind === 'index'), []);
 });
@@ -133,9 +152,15 @@ test('in place: a failed and an interrupted rebuild leave the copy byte-identica
     read: { head: { segment: 2, hash: 'ab'.repeat(32) } } } };
   assert.throws(() => rebuildIndex(wrongHead), { code: 'CHANGED' });
   assert.deepEqual(tree(fixture.drive), before);
+  // M10: the hook fires after an event or blob batch has committed (the `events` / `blobs` checkpoints).
   const stop = new Error('TEST ONLY stop mid-rebuild');
-  const interrupted = { ...fixture.options, projection: { checkpoint: () => { throw stop; } } };
+  const phases = [];
+  const interrupted = { ...fixture.options, projection: { checkpoint: phase => {
+    phases.push(phase);
+    if (phase === 'events' || phase === 'blobs') throw stop;
+  } } };
   assert.throws(() => rebuildIndex(interrupted), error => error === stop);
+  assert.ok(phases.at(-1) === 'events' || phases.at(-1) === 'blobs', phases.join(' '));
   assert.deepEqual(tree(fixture.drive), before);
   const result = rebuildIndex(fixture.options);
   assert.equal(result.copy.recordsChecked, 4);
@@ -173,4 +198,53 @@ test('the secondCopy option is for rebuildIndex only, and its index keyring must
     indexKeyring: join(fixture.staging, 'absent.json') } };
   assert.throws(() => rebuildIndex(missing), { code: 'CONFIG' });
   assert.deepEqual(tree(fixture.drive), before);
+});
+
+test('fix r1 B1, B2: an index folder inside the copy, also through a junction, is refused before anything is created', t => {
+  const fixture = setup(t);
+  const before = tree(fixture.drive);
+  const inside = { ...fixture.options, directory: join(fixture.drive, 'index') };
+  assert.throws(() => rebuildIndex(inside), { code: 'CONFIG' });
+  const link = join(fixture.temp.path, 'link-into-copy');
+  try {
+    symlinkSync(fixture.drive, link, process.platform === 'win32' ? 'junction' : 'dir');
+  } catch (error) {
+    t.diagnostic(`link not created (${error.code}); the junction case is skipped on this platform`);
+    assert.deepEqual(tree(fixture.drive), before);
+    return;
+  }
+  const throughLink = { ...fixture.options, directory: join(link, 'index') };
+  assert.throws(() => rebuildIndex(throughLink), { code: 'CONFIG' });
+  const keyringThroughLink = { ...fixture.options,
+    secondCopy: { ...fixture.options.secondCopy, indexKeyring: join(link, 'keyring', 'keyring.json') } };
+  assert.throws(() => rebuildIndex(keyringThroughLink), { code: 'CONFIG' });
+  assert.deepEqual(tree(fixture.drive), before);
+});
+
+test('fix r1 B3: a full keyring copy as the index keyring is refused before any catalog, retirement or staging', t => {
+  const fixture = setup(t);
+  const full = join(fixture.staging, 'full-keyring.json');
+  copyFileSync(join(fixture.drive, 'keyring', 'keyring.json'), full);
+  const bytes = readFileSync(full);
+  const options = { ...fixture.options, secondCopy: { ...fixture.options.secondCopy, indexKeyring: full } };
+  assert.throws(() => rebuildIndex(options), { code: 'CONFIG' });
+  assert.deepEqual(readFileSync(full), bytes, 'no index key was staged into it');
+  assert.equal(existsSync(join(fixture.options.directory, 'generations.sqlite')), false, 'no catalog was created');
+});
+
+test('fix r1 B4: the plain adapter is refused before any staging file is created', t => {
+  const fixture = setup(t);
+  const options = { ...fixture.options, policy: { adapter: 'plain', allowPlain: true, checkDiskEncryption: () => true } };
+  assert.throws(() => rebuildIndex(options), { code: 'CONFIG' });
+  assert.equal(existsSync(fixture.options.directory), false);
+});
+
+test('fix r1 B6: the rebuild uses the keyring snapshot; swapping the copy keyring file after it has no effect', t => {
+  const fixture = setup(t);
+  const path = join(fixture.drive, 'keyring', 'keyring.json');
+  chmodSync(path, 0o600);
+  writeFileSync(path, '{"TEST ONLY":"not a keyring"}');
+  const result = rebuildIndex(fixture.options);
+  assert.deepEqual([result.copy.recordsChecked, result.copy.keyringSha256],
+    [4, createHash('sha256').update(fixture.snapshot).digest('hex')]);
 });
