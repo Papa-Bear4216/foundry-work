@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import { Buffer } from 'node:buffer';
 import { spawn } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import { request as httpRequest } from 'node:http';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import process from 'node:process';
@@ -12,54 +13,105 @@ import { startWizard } from '../dist/server.js';
 
 const REAL_CLI = fileURLToPath(new URL('../../cli/bin/foundry.mjs', import.meta.url));
 const FAKE_CLI = fileURLToPath(new URL('./fixtures/fake-cli.mjs', import.meta.url));
+const SERVER_URL = new URL('../dist/server.js', import.meta.url).href;
 
-function rawHttp(port, { method = 'GET', path = '/', headers = {} } = {}) {
+function rawHttp(port, { method = 'GET', path = '/', headers = {}, body = '' } = {}) {
   return new Promise((resolveReq, rejectReq) => {
     const req = httpRequest({ host: '127.0.0.1', port, method, path, headers }, res => {
-      res.resume();
-      res.on('end', () => resolveReq({ status: res.statusCode, headers: res.headers }));
+      const chunks = [];
+      res.on('data', c => chunks.push(c));
+      res.on('end', () => resolveReq({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks).toString('utf8') }));
     });
     req.on('error', rejectReq);
+    if (body) req.write(body);
     req.end();
   });
 }
 
+/**
+ * The Origin a browser puts on a same-origin no-cors POST (a string `sendBeacon`), by the page's referrer policy
+ * (Fetch, "append a request Origin header"). Only the policies the wizard can serve are modelled.
+ */
+function beaconOrigin(policy, pageOrigin) {
+  if (policy === 'no-referrer') return 'null';
+  if (policy === 'same-origin') return pageOrigin;
+  throw new Error(`unmodelled referrer policy ${policy}`);
+}
+
+const newPage = () => randomBytes(16).toString('hex');
+
+/** Token exchange, then the page itself: returns the Origin a browser would send under the page's served policy. */
 async function signIn(handle) {
   const parsed = new URL(handle.url);
   const port = Number(parsed.port);
   const host = `127.0.0.1:${port}`;
-  const origin = `http://127.0.0.1:${port}`;
   const res = await rawHttp(port, { path: `/?token=${parsed.searchParams.get('token')}`, headers: { Host: host } });
   const cookie = (res.headers['set-cookie']?.[0] ?? '').split(';')[0];
-  return { port, host, origin, cookie };
+  const page = await rawHttp(port, { path: '/', headers: { Host: host, Cookie: cookie } });
+  assert.equal(page.status, 200);
+  const origin = beaconOrigin(page.headers['referrer-policy'], `http://127.0.0.1:${port}`);
+  const post = (path, id) => rawHttp(port, { method: 'POST', path, headers: { Host: host, Origin: origin, Cookie: cookie }, body: id });
+  return { port, host, origin, cookie, post };
 }
 
-describe('Wizard lifecycle (B3, W3)', () => {
-  it('closes on /api/close beacon, cancels close on reload, and wipes passphrase', async () => {
+const settled = (promise, ms) => Promise.race([promise.then(() => true), new Promise(r => setTimeout(() => r(false), ms))]);
+
+describe('Wizard lifecycle (B3, W3; fix r1 B2, B3, M11)', () => {
+  it('close is terminal per page: the beacon wipes at once, a late heartbeat is refused, only a new page cancels', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'foundry-wiz-life-'));
-    const handle = await startWizard({ cliEntry: REAL_CLI, vault: dir, closeGraceMs: 80 });
+    const handle = await startWizard({ cliEntry: REAL_CLI, vault: dir, closeGraceMs: 300 });
     try {
       handle.passphrase.set(Buffer.from('life-secret', 'utf8'));
       const internal = handle.passphrase.viewForTest();
-      const { port, host, origin, cookie } = await signIn(handle);
+      const { port, host, cookie, post } = await signIn(handle);
+      const pageA = newPage();
+      assert.equal((await post('/api/heartbeat', pageA)).status, 204);
 
-      // Close beacon, then reload within grace period -> cancels stop
-      await rawHttp(port, { method: 'POST', path: '/api/close', headers: { Host: host, Origin: origin, Cookie: cookie } });
-      await new Promise(r => setTimeout(r, 25));
-      const reload = await rawHttp(port, { method: 'GET', path: '/', headers: { Host: host, Cookie: cookie } });
-      assert.equal(reload.status, 200);
-      await new Promise(r => setTimeout(r, 90));
-      assert.equal(handle.passphrase.has(), true, 'reload must cancel close and keep passphrase');
-
-      // Now close without reload
-      await rawHttp(port, { method: 'POST', path: '/api/close', headers: { Host: host, Origin: origin, Cookie: cookie } });
-      const reason = await handle.closed;
-      assert.equal(reason, 'closed');
-      assert.equal(handle.passphrase.has(), false);
+      // The beacon: accepted with the Origin the served policy gives, and the passphrase is wiped AT ONCE.
+      assert.equal((await post('/api/close', pageA)).status, 204);
+      assert.equal(handle.passphrase.has(), false, 'the beacon wipes the passphrase at once');
       assert.equal(internal.every(b => b === 0), true);
+
+      // A late heartbeat of the closed page: refused, and the stop goes on.
+      assert.equal((await post('/api/heartbeat', pageA)).status, 410);
+      assert.equal((await post('/api/step/1', pageA)).status, 410, 'a closed page cannot start a step');
+      // The reload's GET does not cancel the stop either; the reloaded page's first POST (a new id) does.
+      assert.equal((await rawHttp(port, { path: '/', headers: { Host: host, Cookie: cookie } })).status, 200);
+      const pageB = newPage();
+      assert.equal((await post('/api/heartbeat', pageB)).status, 204);
+      assert.equal(await settled(handle.closed, 450), false, 'a new page inside the grace period cancels the stop');
+      assert.equal(handle.passphrase.has(), false, 'the reloaded page must ask for the passphrase again');
+      assert.equal((await post('/api/heartbeat', pageA)).status, 410, 'the closed page stays closed');
+
+      // The new page closes: the wizard stops.
+      assert.equal((await post('/api/close', pageB)).status, 204);
+      assert.equal(await handle.closed, 'closed');
     } finally {
       await handle.close('closed');
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('late heartbeats of the closed page never cancel the stop; bad page ids are refused', async () => {
+    const handle = await startWizard({ cliEntry: FAKE_CLI, closeGraceMs: 200 });
+    try {
+      const { post } = await signIn(handle);
+      const page = newPage();
+      for (const bad of ['', 'x'.repeat(32), page.toUpperCase(), `${page}0`]) {
+        assert.equal((await post('/api/heartbeat', bad)).status, 400, `page id ${JSON.stringify(bad)} is refused`);
+      }
+      assert.equal((await post('/api/heartbeat', page)).status, 204);
+      assert.equal((await post('/api/close', page)).status, 204);
+      const started = Date.now();
+      let refused = 0;
+      while (Date.now() - started < 150) {
+        refused += (await post('/api/heartbeat', page)).status === 410 ? 1 : 0;
+        await new Promise(r => setTimeout(r, 15));
+      }
+      assert.ok(refused > 0);
+      assert.equal(await handle.closed, 'closed');
+    } finally {
+      await handle.close('closed');
     }
   });
 
@@ -71,11 +123,11 @@ describe('Wizard lifecycle (B3, W3)', () => {
     try {
       handle.passphrase.set(Buffer.from('hb-secret', 'utf8'));
       const internal = handle.passphrase.viewForTest();
-      const { port, host, origin, cookie } = await signIn(handle);
+      const { post } = await signIn(handle);
 
       // Send heartbeats; passphrase idle timer must still wipe after 90ms
       await new Promise(r => setTimeout(r, 50));
-      await rawHttp(port, { method: 'POST', path: '/api/heartbeat', headers: { Host: host, Origin: origin, Cookie: cookie } });
+      assert.equal((await post('/api/heartbeat', newPage())).status, 204);
       await new Promise(r => setTimeout(r, 65));
       assert.equal(handle.passphrase.has(), false, 'heartbeat must not reset passphrase idle timer');
       assert.equal(internal.every(b => b === 0), true);
@@ -111,7 +163,7 @@ describe('Wizard lifecycle (B3, W3)', () => {
     }
   });
 
-  it('stops on wall-clock timeout and SIGINT kills running children', async () => {
+  it('stops on wall-clock timeout; Ctrl+C kills a running child AND its helper process', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'foundry-wiz-wall-'));
     const handle = await startWizard({ cliEntry: REAL_CLI, vault: dir, wallClockMs: 80, closeGraceMs: 20 });
     try {
@@ -122,17 +174,17 @@ describe('Wizard lifecycle (B3, W3)', () => {
       rmSync(dir, { recursive: true, force: true });
     }
 
-    // SIGINT in a separate process with handleSignals: true, while a wizard child (a fake CLI) sleeps.
+    // SIGINT in a separate process with handleSignals: true, while a wizard child (a fake CLI) runs a helper of its own.
     const pidDir = mkdtempSync(join(tmpdir(), 'foundry-wiz-sigint-'));
     const pidFile = join(pidDir, 'child.pid');
     const child = spawn(process.execPath, [
       '--input-type=module', '-e',
       `import { existsSync, readFileSync } from 'node:fs';
-       import { startWizard } from ${JSON.stringify(new URL('../dist/server.js', import.meta.url).href)};
+       import { startWizard } from ${JSON.stringify(SERVER_URL)};
        const h = await startWizard({ cliEntry: ${JSON.stringify(FAKE_CLI)}, handleSignals: true, closeGraceMs: 20,
-         env: { ...process.env, FAKE_CLI_MODE: 'sleep', FAKE_CLI_MS: '60000', FAKE_CLI_PID_FILE: ${JSON.stringify(pidFile)} } });
+         env: { ...process.env, FAKE_CLI_MODE: 'tree', FAKE_CLI_MS: '60000', FAKE_CLI_PID_FILE: ${JSON.stringify(pidFile)} } });
        void h.children.run({ command: 'check' });
-       while (!existsSync(${JSON.stringify(pidFile)}) || readFileSync(${JSON.stringify(pidFile)}, 'utf8') === '') {
+       while (!existsSync(${JSON.stringify(pidFile)}) || !readFileSync(${JSON.stringify(pidFile)}, 'utf8').includes(' ')) {
          await new Promise(r => setTimeout(r, 20));
        }
        process.stdout.write('READY\\n');
@@ -143,7 +195,7 @@ describe('Wizard lifecycle (B3, W3)', () => {
 
     let out = '';
     await new Promise((resolveReady, rejectReady) => {
-      const t = setTimeout(() => rejectReady(new Error('wizard child did not become ready')), 5000);
+      const t = setTimeout(() => rejectReady(new Error('wizard child did not become ready')), 10_000);
       child.stdout.on('data', chunk => {
         out += chunk.toString('utf8');
         if (out.includes('READY')) {
@@ -156,13 +208,58 @@ describe('Wizard lifecycle (B3, W3)', () => {
     const code = await new Promise(resolveExit => child.on('close', resolveExit));
     assert.equal(code, 0);
     assert.match(out, /REASON:interrupted/u);
-    const grandchild = Number(readFileSync(pidFile, 'utf8'));
-    const deadline = Date.now() + 10_000;
-    let alive = true;
-    while (alive && Date.now() < deadline) {
-      try { process.kill(grandchild, 0); await new Promise(r => setTimeout(r, 20)); } catch { alive = false; }
+    const pids = readFileSync(pidFile, 'utf8').split(' ').map(Number);
+    assert.equal(pids.length, 2);
+    for (const pid of pids) {
+      const deadline = Date.now() + 10_000;
+      let alive = true;
+      while (alive && Date.now() < deadline) {
+        try { process.kill(pid, 0); await new Promise(r => setTimeout(r, 20)); } catch { alive = false; }
+      }
+      assert.equal(alive, false, `Ctrl+C must end process ${pid === pids[0] ? 'child' : 'grandchild'} too`);
     }
-    assert.equal(alive, false, 'Ctrl+C must kill the running child');
     rmSync(pidDir, { recursive: true, force: true });
+  });
+
+  it('a direct process.exit() still wipes the held passphrase and kills the child tree (M11)', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'foundry-wiz-exit-'));
+    try {
+      const resultFile = join(dir, 'result.txt');
+      const pidFile = join(dir, 'child.pid');
+      const child = spawn(process.execPath, [
+        '--input-type=module', '-e',
+        `import { Buffer } from 'node:buffer';
+         import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+         import { startWizard } from ${JSON.stringify(SERVER_URL)};
+         const h = await startWizard({ cliEntry: ${JSON.stringify(FAKE_CLI)},
+           env: { ...process.env, FAKE_CLI_MODE: 'tree', FAKE_CLI_MS: '60000', FAKE_CLI_PID_FILE: ${JSON.stringify(pidFile)} } });
+         h.passphrase.set(Buffer.from('TEST ONLY synthetic exit secret', 'utf8'));
+         const view = h.passphrase.viewForTest();
+         void h.children.run({ command: 'check' });
+         while (!existsSync(${JSON.stringify(pidFile)}) || !readFileSync(${JSON.stringify(pidFile)}, 'utf8').includes(' ')) {
+           await new Promise(r => setTimeout(r, 20));
+         }
+         // Registered after startWizard, so it runs after the wizard's own exit handler.
+         process.on('exit', () => {
+           writeFileSync(${JSON.stringify(resultFile)}, view.length > 0 && view.every(b => b === 0) ? 'ZEROED' : 'HELD');
+         });
+         process.exit(0);`,
+      ], { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true });
+      let stderr = '';
+      child.stderr.on('data', c => { stderr += c.toString('utf8'); });
+      const code = await new Promise(resolveExit => child.on('close', resolveExit));
+      assert.equal(code, 0, stderr);
+      assert.equal(readFileSync(resultFile, 'utf8'), 'ZEROED');
+      for (const pid of readFileSync(pidFile, 'utf8').split(' ').map(Number)) {
+        const deadline = Date.now() + 10_000;
+        let alive = true;
+        while (alive && Date.now() < deadline) {
+          try { process.kill(pid, 0); await new Promise(r => setTimeout(r, 20)); } catch { alive = false; }
+        }
+        assert.equal(alive, false, `process ${pid} outlived the wizard`);
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

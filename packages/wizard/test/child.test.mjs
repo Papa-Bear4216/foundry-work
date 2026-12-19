@@ -1,13 +1,14 @@
 import assert from 'node:assert/strict';
 import { Buffer } from 'node:buffer';
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import process from 'node:process';
 import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { childArguments, ChildRunner } from '../dist/child.js';
+import { childArguments, ChildRunner, taskkillPath } from '../dist/child.js';
 
 const REAL_CLI = fileURLToPath(new URL('../../cli/bin/foundry.mjs', import.meta.url));
 const FAKE_CLI = fileURLToPath(new URL('./fixtures/fake-cli.mjs', import.meta.url));
@@ -94,12 +95,20 @@ describe('ChildRunner & childArguments (W1, B2, A-59)', () => {
   });
 
   it('sends a secret only on stdin and zeroes the handed-over copy', async () => {
-    const runner = new ChildRunner(FAKE_CLI, { ...process.env, FAKE_CLI_MODE: 'echo-stdin-len' });
+    // The fixture compares the sha256 of the EXACT stdin bytes; only the digest is in its environment.
+    const expected = createHash('sha256').update(PASSPHRASE, 'utf8').digest('hex');
+    const runner = new ChildRunner(FAKE_CLI, { ...process.env, FAKE_CLI_MODE: 'stdin-sha256', FAKE_CLI_STDIN_SHA256: expected });
     const secret = Buffer.from(PASSPHRASE, 'utf8');
     const res = await runner.run({ command: 'check', secret: { kind: 'passphrase', bytes: secret } });
     assert.equal(res.code, 0);
     assert.equal(secret.every(b => b === 0), true, 'the secret copy is zeroed');
-    assert.equal(res.json.stdinLen, Buffer.byteLength(PASSPHRASE), 'the secret arrived on stdin');
+    assert.equal(res.json.stdinMatch, true, 'the child got exactly the secret bytes on stdin');
+    assert.equal(res.json.stdinLen, Buffer.byteLength(PASSPHRASE));
+    // Negative control: equally long other bytes do not match.
+    const other = Buffer.from('x'.repeat(Buffer.byteLength(PASSPHRASE)), 'utf8');
+    const wrong = await runner.run({ command: 'check', secret: { kind: 'passphrase', bytes: other } });
+    assert.equal(wrong.json.stdinMatch, false);
+    assert.equal(wrong.json.stdinLen, Buffer.byteLength(PASSPHRASE));
     assert.deepEqual(res.json.argv, ['check', '--json', '--passphrase-stdin'], 'the secret is not in the arguments');
     assert.equal(JSON.stringify(res).includes(PASSPHRASE), false, 'the secret is not in the result');
   });
@@ -131,5 +140,31 @@ describe('ChildRunner & childArguments (W1, B2, A-59)', () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it('killAll() ends the child AND a helper process it started (B3 process tree)', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'foundry-wiz-tree-'));
+    try {
+      const pidFile = join(dir, 'child.pid');
+      const runner = new ChildRunner(FAKE_CLI, { ...process.env, FAKE_CLI_MODE: 'tree', FAKE_CLI_MS: '60000', FAKE_CLI_PID_FILE: pidFile });
+      const running = runner.run({ command: 'check' });
+      await waitFor(() => existsSync(pidFile) && readFileSync(pidFile, 'utf8').includes(' '));
+      const [pid, helper] = readFileSync(pidFile, 'utf8').split(' ').map(Number);
+      assert.equal(alive(pid), true);
+      assert.equal(alive(helper), true);
+      runner.killAll();
+      const res = await running;
+      assert.equal(res.killed, true);
+      await waitFor(() => !alive(pid) && !alive(helper));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('taskkill comes from a validated SystemRoot only', () => {
+    assert.equal(taskkillPath({ SystemRoot: 'C:\\Windows' }), 'C:\\Windows\\System32\\taskkill.exe');
+    assert.equal(taskkillPath({ SystemRoot: 'C:\\Win"dows' }), 'taskkill.exe');
+    assert.equal(taskkillPath({ SystemRoot: '\\\\server\\share' }), 'taskkill.exe');
+    assert.equal(taskkillPath({}), 'taskkill.exe');
   });
 });

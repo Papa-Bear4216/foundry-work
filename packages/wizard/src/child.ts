@@ -10,12 +10,17 @@
  *   JSON value; of its stderr only the last line is kept (the CLI's error line, which never holds a secret).
  * - Every running child is tracked, so the server can refuse to stop on a heartbeat timeout while one runs, and kill
  *   all of them when it stops.
+ * - Stopping owns the WHOLE process tree of each child (fix r1 B3): the CLI child may run helpers of its own (PowerShell
+ *   for `foundry check`, its worker). Windows: `taskkill /PID <pid> /T /F` (System32 path, fixed arguments, no shell),
+ *   run BEFORE anything else so the tree walk still finds the helpers. Linux: each child starts in its own process
+ *   group (`detached: true`, not unref'd) and the group is signalled: SIGTERM, then SIGKILL after a short wait; the
+ *   synchronous process `exit` path sends SIGKILL at once.
  *
  * B2: the allowed commands are the step commands only. No erase, redact, collection rekey or copy removal can be run
  * from here; the one destructive exception (`vault rekey --all`, the recovery path of W4) is added with P-5b.
  */
 import { Buffer } from 'node:buffer';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
 import process from 'node:process';
 
@@ -24,6 +29,41 @@ export const WIZARD_COMMANDS = ['check', 'vault status'] as const;
 export type WizardCommand = (typeof WIZARD_COMMANDS)[number];
 
 const MAX_STDOUT_BYTES = 4 * 1024 * 1024;
+/** Linux: after SIGTERM to a child's process group, SIGKILL follows after this long. */
+const GROUP_KILL_GRACE_MS = 2000;
+const TASKKILL_TIMEOUT_MS = 10_000;
+
+/** `taskkill.exe` under a validated `SystemRoot` (the same rule as the PowerShell path of `foundry check`). */
+export function taskkillPath(env: Readonly<Record<string, string | undefined>>): string {
+  const root = env.SystemRoot ?? env.SYSTEMROOT;
+  return root !== undefined && /^[A-Za-z]:\\[^"<>|?*\u0000-\u001f]*$/u.test(root)
+    ? `${root}\\System32\\taskkill.exe` : 'taskkill.exe';
+}
+
+/**
+ * Kill a child and every process it started. Windows: `taskkill /T /F` (a pid that is already gone is not an error).
+ * Other systems: the child leads its own process group (spawned `detached`), so the group gets `signal`.
+ * Synchronous, so the process `exit` handler can use it. Never throws.
+ */
+export function killProcessTree(pid: number, signal: 'SIGTERM' | 'SIGKILL',
+  env: Readonly<Record<string, string | undefined>> = process.env, platform: string = process.platform): void {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return;
+  if (platform === 'win32') {
+    try {
+      spawnSync(taskkillPath(env), ['/PID', String(pid), '/T', '/F'], {
+        shell: false, windowsHide: true, stdio: 'ignore', timeout: TASKKILL_TIMEOUT_MS,
+      });
+    } catch {
+      // Best effort: the tree may already be gone.
+    }
+    return;
+  }
+  try {
+    process.kill(-pid, signal);
+  } catch {
+    // ESRCH: the whole group has already ended.
+  }
+}
 const MAX_STDERR_BYTES = 64 * 1024;
 
 export interface ChildRequest {
@@ -100,8 +140,10 @@ export class ChildRunner {
     return new Promise<ChildResult>(resolveRun => {
       let child: ChildProcess;
       try {
+        // Not unref'd: the wizard waits for its children. `detached` only off Windows (there it means a new console).
         child = spawn(process.execPath, args, {
           shell: false, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'], env: this.#env,
+          ...(process.platform === 'win32' ? {} : { detached: true }),
         });
       } catch {
         secret?.bytes.fill(0);
@@ -156,12 +198,22 @@ export class ChildRunner {
     });
   }
 
-  /** Stop: refuse new runs and kill every running child. Safe to call more than once. */
-  killAll(): void {
+  /**
+   * Stop: refuse new runs and kill every running child WITH its descendants (B3). `force` (the synchronous process
+   * `exit` path) sends SIGKILL at once; otherwise the group gets SIGTERM and, after a short wait, SIGKILL. Windows always
+   * uses `taskkill /T /F`. Safe to call more than once.
+   */
+  killAll(force = false): void {
     this.#stopped = true;
     for (const child of this.#running) {
+      const pid = child.pid;
+      if (pid === undefined) continue;
+      killProcessTree(pid, force ? 'SIGKILL' : 'SIGTERM', this.#env);
+      if (!force && process.platform !== 'win32') {
+        setTimeout(() => killProcessTree(pid, 'SIGKILL', this.#env), GROUP_KILL_GRACE_MS).unref();
+      }
       try {
-        child.kill();
+        child.kill(force ? 'SIGKILL' : 'SIGTERM');
       } catch {
         // Best effort: the child may already be gone.
       }

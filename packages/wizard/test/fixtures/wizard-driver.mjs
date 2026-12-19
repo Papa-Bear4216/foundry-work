@@ -4,10 +4,11 @@
 // measured peak, so the number is an upper bound for the wizard server alone. On failure it writes DRIVER_FAILED to
 // stderr; the wizard then ends at its --timeout.
 import { Buffer } from 'node:buffer';
+import { randomBytes } from 'node:crypto';
 import { request } from 'node:http';
 import process from 'node:process';
 
-function http(port, method, path, headers) {
+function http(port, method, path, headers, body = '') {
   return new Promise((resolveReq, rejectReq) => {
     const req = request({ host: '127.0.0.1', port, method, path, headers, agent: false }, res => {
       const chunks = [];
@@ -15,6 +16,7 @@ function http(port, method, path, headers) {
       res.on('end', () => resolveReq({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks).toString('utf8') }));
     });
     req.on('error', rejectReq);
+    if (body) req.write(body);
     req.end();
   });
 }
@@ -31,12 +33,13 @@ async function drive(url) {
     const res = await http(port, 'GET', path, { Host: host, Cookie: cookie });
     if (res.status !== 200) throw new Error(`${path} ${res.status}`);
   }
-  const post = path => http(port, 'POST', path, { Host: host, Origin: origin, Cookie: cookie });
+  const page = randomBytes(16).toString('hex'); // the page-instance id (fix r1 B2)
+  const post = path => http(port, 'POST', path, { Host: host, Origin: origin, Cookie: cookie }, page);
   if ((await post('/api/heartbeat')).status !== 204) throw new Error('heartbeat');
   const step1 = await post('/api/step/1');
   if (step1.status !== 200 || JSON.parse(step1.body).ok !== true) throw new Error('step 1');
   if ((await post('/api/heartbeat')).status !== 204) throw new Error('heartbeat 2');
-  await post('/api/close');
+  if ((await post('/api/close')).status !== 204) throw new Error('close');
   process.stderr.write('DRIVER_DONE\n');
 }
 

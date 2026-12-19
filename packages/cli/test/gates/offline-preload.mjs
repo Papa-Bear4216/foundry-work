@@ -30,19 +30,56 @@ function blocker(api) {
 const require = createRequire(import.meta.url);
 const allowLoopback = process.env.CLI_OFFLINE_ALLOW_LOOPBACK === '1';
 
-function isLoopbackListenArgs(args) {
-  if (args.length === 0) return false;
-  const first = args[0];
-  if (typeof first === 'object' && first !== null) {
-    return first.host === '127.0.0.1'
-      && first.path === undefined
-      && first.fd === undefined
-      && first.handle === undefined;
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', '::1']);
+const LISTEN_KEYS = new Set(['port', 'host', 'exclusive', 'backlog', 'ipv6Only']);
+
+function validPort(value) {
+  const port = typeof value === 'string' && /^[0-9]+$/u.test(value) ? Number(value) : value;
+  return Number.isInteger(port) && port >= 0 && port <= 65535 ? port : undefined;
+}
+
+/**
+ * Loopback allowance (fix r1 B4): Node's `listen` can take the socket from `_handle`, `handle` or `fd` of its options
+ * (or of a Server or handle passed as the first argument), so checking the outer `host` is not enough. Only two forms
+ * pass, and a FRESH object built from allowlisted keys is what reaches the real `listen`:
+ *   listen({ port, host: '127.0.0.1' | '::1', exclusive?, backlog?, ipv6Only? }, callback?)
+ *   listen(port, '127.0.0.1' | '::1', [backlog], callback?)
+ * Every other form (a handle, a Server, an fd, a pipe path, any other key, a wildcard or missing host) is blocked.
+ * Returns the arguments to forward, or undefined to block.
+ */
+function loopbackListenArgs(server, args) {
+  if (server !== null && typeof server === 'object' && server._handle) return undefined;
+  if (args.length === 0) return undefined;
+  const last = args.at(-1);
+  const callback = typeof last === 'function' ? last : undefined;
+  const rest = callback === undefined ? args : args.slice(0, -1);
+  const first = rest[0];
+  let options;
+  if (first !== null && typeof first === 'object') {
+    if (rest.length !== 1 || Array.isArray(first)) return undefined;
+    const proto = Object.getPrototypeOf(first);
+    if (proto !== Object.prototype && proto !== null) return undefined; // a Server, a handle, a socket
+    const keys = Reflect.ownKeys(first);
+    if (keys.some(key => typeof key !== 'string' || !LISTEN_KEYS.has(key))) return undefined;
+    const port = validPort(first.port);
+    if (port === undefined || !LOOPBACK_HOSTS.has(first.host)) return undefined;
+    options = { port, host: first.host };
+    if (first.exclusive !== undefined) options.exclusive = first.exclusive === true;
+    if (first.ipv6Only !== undefined) options.ipv6Only = first.ipv6Only === true;
+    if (first.backlog !== undefined) {
+      if (!Number.isInteger(first.backlog)) return undefined;
+      options.backlog = first.backlog;
+    }
+  } else {
+    const port = validPort(first);
+    if (port === undefined || !LOOPBACK_HOSTS.has(rest[1]) || rest.length > 3) return undefined;
+    options = { port, host: rest[1] };
+    if (rest.length === 3) {
+      if (!Number.isInteger(rest[2])) return undefined;
+      options.backlog = rest[2];
+    }
   }
-  if (typeof first === 'number' || (typeof first === 'string' && /^[0-9]+$/u.test(first))) {
-    return args[1] === '127.0.0.1';
-  }
-  return false;
+  return callback === undefined ? [options] : [options, callback];
 }
 
 const moduleFns = {
@@ -67,8 +104,9 @@ if (allowLoopback) {
   const netMod = require('node:net');
   const origNetListen = netMod.Server.prototype.listen;
   netMod.Server.prototype.listen = function guardedLoopbackListen(...args) {
-    if (!isLoopbackListenArgs(args)) block('net.Server.listen:non-loopback');
-    return origNetListen.apply(this, args);
+    const forward = loopbackListenArgs(this, args);
+    if (forward === undefined) block('net.Server.listen:non-loopback');
+    return origNetListen.apply(this, forward);
   };
   // With net.Socket left in place for the server's own connections, an outbound connect is guarded too: only
   // 127.0.0.1 is allowed.
@@ -85,8 +123,9 @@ if (allowLoopback) {
   if (Object.hasOwn(httpMod.Server.prototype, 'listen')) {
     const origHttpListen = httpMod.Server.prototype.listen;
     httpMod.Server.prototype.listen = function guardedHttpLoopbackListen(...args) {
-      if (!isLoopbackListenArgs(args)) block('http.Server.listen:non-loopback');
-      return origHttpListen.apply(this, args);
+      const forward = loopbackListenArgs(this, args);
+      if (forward === undefined) block('http.Server.listen:non-loopback');
+      return origHttpListen.apply(this, forward);
     };
   }
   const dnsMod = require('node:dns');

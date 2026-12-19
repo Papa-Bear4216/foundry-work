@@ -1,15 +1,18 @@
 import assert from 'node:assert/strict';
+import { randomBytes } from 'node:crypto';
 import { request as httpRequest } from 'node:http';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { connect } from 'node:net';
 import { networkInterfaces, tmpdir } from 'node:os';
 import { join } from 'node:path';
+import process from 'node:process';
 import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { openerCommand } from '../dist/open.js';
 import { startWizard } from '../dist/server.js';
 
 const REAL_CLI = fileURLToPath(new URL('../../cli/bin/foundry.mjs', import.meta.url));
+const PAGE = randomBytes(16).toString('hex');
 
 function rawHttp(port, { method = 'GET', path = '/', headers = {}, body = '' } = {}) {
   return new Promise((resolveReq, rejectReq) => {
@@ -52,8 +55,11 @@ describe('Wizard HTTP security & opener (W2, B1, B2)', () => {
       const exchange = await rawHttp(port, { method: 'GET', path: tokenPath, headers: { Host: host } });
       assert.equal(exchange.status, 303);
       assert.equal(exchange.headers.location, '/');
+      // The token URL is never sent on as a Referer (B1: no-referrer stays on the redirect).
+      assert.equal(exchange.headers['referrer-policy'], 'no-referrer');
       const setCookie = exchange.headers['set-cookie']?.[0] ?? '';
-      assert.match(setCookie, /^foundry_wizard=[0-9a-f]{64}; HttpOnly; SameSite=Strict; Path=\/$/u);
+      // M10: the cookie name holds the port, so a second wizard in the same browser has its own cookie.
+      assert.match(setCookie, new RegExp(`^foundry_wizard_${port}=[0-9a-f]{64}; HttpOnly; SameSite=Strict; Path=/$`, 'u'));
       assert.equal(exchange.headers['access-control-allow-origin'], undefined);
       assert.equal(exchange.headers['cache-control'], 'no-store');
       assert.equal(exchange.headers['x-frame-options'], 'DENY');
@@ -62,31 +68,37 @@ describe('Wizard HTTP security & opener (W2, B1, B2)', () => {
       // Token reuse refused
       const reuse = await rawHttp(port, { method: 'GET', path: tokenPath, headers: { Host: host } });
       assert.equal(reuse.status, 403);
+      assert.equal(reuse.headers['referrer-policy'], 'no-referrer');
 
       // Missing / forged cookie refused
       const noCookie = await rawHttp(port, { method: 'GET', path: '/', headers: { Host: host } });
       assert.equal(noCookie.status, 403);
       const badCookie = await rawHttp(port, {
         method: 'POST', path: '/api/heartbeat',
-        headers: { Host: host, Origin: origin, Cookie: 'foundry_wizard=0000' },
+        headers: { Host: host, Origin: origin, Cookie: `foundry_wizard_${port}=0000` }, body: PAGE,
       });
       assert.equal(badCookie.status, 403);
 
       // Wrong or missing Origin on POST refused
       const noOrigin = await rawHttp(port, {
-        method: 'POST', path: '/api/heartbeat', headers: { Host: host, Cookie: cookie },
+        method: 'POST', path: '/api/heartbeat', headers: { Host: host, Cookie: cookie }, body: PAGE,
       });
       assert.equal(noOrigin.status, 403);
       const badOrigin = await rawHttp(port, {
         method: 'POST', path: '/api/heartbeat',
-        headers: { Host: host, Origin: 'http://evil.example', Cookie: cookie },
+        headers: { Host: host, Origin: 'http://evil.example', Cookie: cookie }, body: PAGE,
       });
       assert.equal(badOrigin.status, 403);
+      // What a no-cors beacon sends under `no-referrer` (B1): refused. The page itself is served `same-origin`.
+      const nullOrigin = await rawHttp(port, {
+        method: 'POST', path: '/api/close', headers: { Host: host, Origin: 'null', Cookie: cookie }, body: PAGE,
+      });
+      assert.equal(nullOrigin.status, 403);
 
       // Unknown paths 404
       for (const [m, p] of [['GET', '/etc/passwd'], ['GET', '/?foo=bar'], ['POST', '/api/erase'], ['POST', '/api/step/2']]) {
         const res = await rawHttp(port, {
-          method: m, path: p, headers: { Host: host, Origin: origin, Cookie: cookie },
+          method: m, path: p, headers: { Host: host, Origin: origin, Cookie: cookie }, body: m === 'POST' ? PAGE : '',
         });
         assert.equal(res.status, 404, `${m} ${p} should 404`);
       }
@@ -105,13 +117,16 @@ describe('Wizard HTTP security & opener (W2, B1, B2)', () => {
         const res = await rawHttp(port, { method: 'GET', path: p, headers: { Host: host, Cookie: cookie } });
         assert.equal(res.status, 200, `GET ${p} should 200`);
         assert.equal(res.headers['access-control-allow-origin'], undefined);
+        // B1: the page and its files are same-origin, so the page's own POSTs (the beacon too) carry the real Origin.
+        assert.equal(res.headers['referrer-policy'], 'same-origin', `GET ${p} referrer policy`);
       }
 
       // Step 1 check
       const step1 = await rawHttp(port, {
         method: 'POST', path: '/api/step/1',
-        headers: { Host: host, Origin: origin, Cookie: cookie },
+        headers: { Host: host, Origin: origin, Cookie: cookie }, body: PAGE,
       });
+      assert.equal(step1.headers['referrer-policy'], 'no-referrer');
       assert.equal(step1.status, 200);
       const step1Json = JSON.parse(step1.body);
       assert.equal(step1Json.ok, true);
@@ -126,9 +141,19 @@ describe('Wizard HTTP security & opener (W2, B1, B2)', () => {
   it('is unreachable on a non-loopback address and never puts the held secret in a response', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'foundry-wiz-sec2-'));
     const marker = 'TEST-ONLY-WIZARD-SECRET-MARKER';
+    // Capture everything this process logs while the wizard runs (M12): the secret must appear in no log line.
+    const logged = [];
+    const originalOut = process.stdout.write;
+    const originalErr = process.stderr.write;
+    const consoleNames = ['log', 'info', 'warn', 'error', 'debug'];
+    const originalConsole = consoleNames.map(name => console[name]);
+    process.stdout.write = function captureOut(chunk, ...rest) { logged.push(String(chunk)); return originalOut.call(this, chunk, ...rest); };
+    process.stderr.write = function captureErr(chunk, ...rest) { logged.push(String(chunk)); return originalErr.call(this, chunk, ...rest); };
+    for (const name of consoleNames) console[name] = (...args) => { logged.push(args.map(String).join(' ')); };
     const handle = await startWizard({ cliEntry: REAL_CLI, vault: dir, closeGraceMs: 20 });
     try {
       handle.passphrase.set(Buffer.from(marker, 'utf8'));
+      const held = handle.passphrase.viewForTest();
       const parsed = new URL(handle.url);
       const port = Number(parsed.port);
 
@@ -156,14 +181,53 @@ describe('Wizard HTTP security & opener (W2, B1, B2)', () => {
       for (const [method, path] of [['GET', '/'], ['GET', '/wizard.js'], ['GET', '/wizard.css'], ['GET', '/nope'],
         ['POST', '/api/heartbeat'], ['POST', '/api/step/1'], ['POST', '/api/unknown']]) {
         record(await rawHttp(port, { method, path, headers: { Host: host, Origin: origin, Cookie: cookie }, body: marker }));
+        record(await rawHttp(port, { method, path, headers: { Host: host, Origin: origin, Cookie: cookie }, body: PAGE }));
       }
       record(await rawHttp(port, { method: 'POST', path: '/api/heartbeat', headers: { Host: host, Origin: 'http://x', Cookie: cookie }, body: marker }));
       assert.equal(handle.passphrase.has(), true);
+      // The close response too; the close wipes the held Buffer at once.
+      const close = record(await rawHttp(port, { method: 'POST', path: '/api/close', headers: { Host: host, Origin: origin, Cookie: cookie }, body: PAGE }));
+      assert.equal(close.status, 204);
+      assert.equal(handle.passphrase.has(), false);
+      assert.equal(held.every(b => b === 0), true);
+      assert.equal(await handle.closed, 'closed');
       assert.equal(seen.some(text => text.includes(marker)), false, 'no response may hold the secret');
+      assert.equal(logged.some(text => text.includes(marker)), false, 'no log line may hold the secret');
       assert.equal(handle.url.includes(marker), false);
     } finally {
+      process.stdout.write = originalOut;
+      process.stderr.write = originalErr;
+      consoleNames.forEach((name, i) => { console[name] = originalConsole[i]; });
       await handle.close('closed');
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('two wizards in one browser keep separate cookies (M10)', async () => {
+    const first = await startWizard({ cliEntry: REAL_CLI, closeGraceMs: 20 });
+    const second = await startWizard({ cliEntry: REAL_CLI, closeGraceMs: 20 });
+    try {
+      const names = [];
+      const jars = [];
+      for (const handle of [first, second]) {
+        const parsed = new URL(handle.url);
+        const host = `127.0.0.1:${parsed.port}`;
+        const ex = await rawHttp(Number(parsed.port), { path: `/?token=${parsed.searchParams.get('token')}`, headers: { Host: host } });
+        const pair = (ex.headers['set-cookie']?.[0] ?? '').split(';')[0];
+        names.push(pair.split('=')[0]);
+        jars.push(pair);
+      }
+      assert.notEqual(names[0], names[1]);
+      // One browser jar holds both cookies (cookies ignore the port): each wizard still finds its own.
+      const jar = jars.join('; ');
+      for (const handle of [first, second]) {
+        const port = Number(new URL(handle.url).port);
+        const page = await rawHttp(port, { path: '/', headers: { Host: `127.0.0.1:${port}`, Cookie: jar } });
+        assert.equal(page.status, 200);
+      }
+    } finally {
+      await first.close('closed');
+      await second.close('closed');
     }
   });
 

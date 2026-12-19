@@ -4,8 +4,24 @@
 const HEARTBEAT_MS = 30000;
 let stopped = false;
 
+// One random id per page instance (B2). It is the body of every POST; the server ends a closed instance for good.
+function newPageId() {
+  return Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('');
+}
+let pageId = newPageId();
+
 function post(path) {
-  return fetch(path, { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'text/plain' }, body: '' });
+  return fetch(path, { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'text/plain' }, body: pageId });
+}
+
+function beat() {
+  if (!stopped) post('/api/heartbeat').catch(() => {});
+}
+
+function sendClose() {
+  // A string body: the beacon is a no-cors POST. The page is served with Referrer-Policy same-origin, so it carries
+  // the real Origin (B1).
+  navigator.sendBeacon('/api/close', pageId);
 }
 
 function gib(bytes) {
@@ -63,6 +79,10 @@ async function runCheck() {
   status.textContent = 'Checking. This takes a few seconds.';
   try {
     const response = await post('/api/step/1');
+    if (response.status === 410) {
+      status.textContent = 'This page was closed. Reload it to go on.';
+      return;
+    }
     const result = await response.json();
     if (result.ok) {
       status.textContent = 'Done.';
@@ -79,7 +99,7 @@ async function runCheck() {
 
 function finish() {
   stopped = true;
-  navigator.sendBeacon('/api/close', '');
+  sendClose();
   document.getElementById('closed-note').hidden = false;
   document.getElementById('finish').disabled = true;
 }
@@ -90,10 +110,21 @@ document.addEventListener('DOMContentLoaded', () => {
   }
   document.getElementById('run-check').addEventListener('click', () => { void runCheck(); });
   document.getElementById('finish').addEventListener('click', finish);
-  setInterval(() => { if (!stopped) post('/api/heartbeat').catch(() => {}); }, HEARTBEAT_MS);
+  // At once: a reload must reach the server inside its few-second grace period to cancel the stop.
+  beat();
+  setInterval(beat, HEARTBEAT_MS);
 });
 
-// Page close (B3): the beacon asks the server to stop. A reload comes back within the server's grace period.
+// Page close (B3): the beacon asks the server to stop and ends this page instance. A reload is a new instance and
+// comes back within the server's grace period.
 window.addEventListener('pagehide', () => {
-  if (!stopped) navigator.sendBeacon('/api/close', '');
+  if (!stopped) sendClose();
+});
+
+// Back from the browser's page cache: the old instance was closed by its beacon, so this is a new one.
+window.addEventListener('pageshow', event => {
+  if (event.persisted && !stopped) {
+    pageId = newPageId();
+    beat();
+  }
 });

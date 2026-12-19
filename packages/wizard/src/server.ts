@@ -5,7 +5,12 @@
  * - Binds 127.0.0.1 only, on a random port chosen by the operating system.
  * - A one-time token in the printed address (`/?token=<64 hex>`) is exchanged ONCE for a session cookie (HttpOnly,
  *   SameSite=Strict, random, compared in constant time). After the exchange the token is forgotten: a second use gets
- *   403. Only one session exists.
+ *   403. Only one session exists. The cookie NAME holds the port (`foundry_wizard_<port>`): cookies are shared across
+ *   ports, so a second wizard in the same browser cannot overwrite the first one's cookie (fix r1 M10).
+ * - Referrer policy (fix r1 B1): the token redirect and every error or API response send `no-referrer`, so the token
+ *   never leaves in a Referer header. The page and its two files are served with `same-origin`: the page's own POSTs,
+ *   the close beacon included, then carry the real `Origin` (under `no-referrer` a no-cors beacon sends `Origin: null`,
+ *   which the Origin check refuses).
  * - Every request: the `Host` header must be exactly `127.0.0.1:<port>` (DNS rebinding). Every POST: the `Origin`
  *   header must be exactly `http://127.0.0.1:<port>`. No CORS header is ever sent. Every request except the token
  *   exchange needs the session cookie.
@@ -13,14 +18,20 @@
  *   check. Every other path gets 404. No endpoint reaches a destructive command (`child.ts` refuses those too).
  * - Secrets only ever arrive in POST bodies (none in P-5a) and never appear in a URL, log line, response or file.
  *
- * Lifecycle (B3):
- * - The page sends `navigator.sendBeacon('/api/close')` on `pagehide`. The server stops after a short grace period,
- *   unless the page comes back first (a reload sends a request within the grace period and cancels the stop).
+ * Lifecycle (B3; fix r1 B2):
+ * - Every page load makes a random page-instance id (32 hex) and sends it as the body of every POST: heartbeats, steps
+ *   and the close beacon. The page sends one heartbeat as soon as it loads.
+ * - The page sends `navigator.sendBeacon('/api/close', <id>)` on `pagehide`. Close is TERMINAL for that page: the
+ *   server wipes the held passphrase at once, marks the instance closed and stops after a short grace period. Every
+ *   later request from a closed instance (a late heartbeat already in flight) gets 410 and changes nothing. Only a
+ *   request from a NEW instance (a reload: an id first seen after the beacon) inside the grace period cancels the stop,
+ *   and that page must ask for the passphrase again. A GET never cancels the stop.
  * - A heartbeat timeout of several minutes is only a backstop (background tabs throttle timers). The server NEVER
  *   stops on a heartbeat timeout while a child runs.
  * - Ctrl+C / SIGTERM (`handleSignals`) and the wall-clock limit stop it too.
- * - Stopping wipes the passphrase, kills every child, closes every connection and removes every listener and timer.
- *   A process `exit` handler kills the children as well, so none outlives the wizard.
+ * - Stopping wipes the passphrase, kills every child WITH its descendants (`child.ts`), closes every connection and
+ *   removes every listener and timer. A synchronous process `exit` handler wipes the passphrase and kills the child
+ *   trees as well (fix r1 M11), so neither outlives a direct `process.exit()`.
  */
 import { Buffer } from 'node:buffer';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
@@ -69,14 +80,21 @@ export interface WizardHandle {
 
 export const DEFAULT_HEARTBEAT_TIMEOUT_MS = 5 * 60 * 1000;
 export const DEFAULT_CLOSE_GRACE_MS = 3000;
-const COOKIE = 'foundry_wizard';
+const COOKIE_PREFIX = 'foundry_wizard_';
 const CHILD_STOP_WAIT_MS = 5000;
+/** A page-instance id: 16 random bytes as lowercase hex, the whole POST body. */
+const PAGE_ID = /^[0-9a-f]{32}$/u;
+/** Page instances one wizard remembers (each reload is one). Past this, a new instance is refused (run it again). */
+const MAX_PAGE_INSTANCES = 1024;
 
 const STATIC: Readonly<Record<string, { file: string; type: string }>> = {
   '/': { file: 'index.html', type: 'text/html; charset=utf-8' },
   '/wizard.css': { file: 'wizard.css', type: 'text/css; charset=utf-8' },
   '/wizard.js': { file: 'wizard.js', type: 'text/javascript; charset=utf-8' },
 };
+
+/** The page and its files: same-origin, so the page's POSTs (the close beacon too) carry the real Origin (B1). */
+const PAGE_HEADERS: Readonly<Record<string, string>> = { 'Referrer-Policy': 'same-origin' };
 
 const SECURITY_HEADERS: Readonly<Record<string, string>> = {
   'Cache-Control': 'no-store',
@@ -104,14 +122,22 @@ function sameSecret(a: string, b: string): boolean {
   return left.length === right.length && timingSafeEqual(left, right);
 }
 
-function cookieValue(request: IncomingMessage): string | undefined {
+function cookieValue(request: IncomingMessage, cookie: string): string | undefined {
   const raw = header(request, 'cookie');
   if (raw === undefined) return undefined;
   for (const part of raw.split(';')) {
     const [name, ...rest] = part.trim().split('=');
-    if (name === COOKIE) return rest.join('=');
+    if (name === cookie) return rest.join('=');
   }
   return undefined;
+}
+
+/** The page-instance id from a POST body (exactly 32 lowercase hex bytes), or undefined. */
+function pageId(body: Uint8Array): string | undefined {
+  if (body.length !== 32) return undefined;
+  let text = '';
+  for (const byte of body) text += String.fromCharCode(byte);
+  return PAGE_ID.test(text) ? text : undefined;
 }
 
 function send(response: ServerResponse, status: number, type: string, body: string | Uint8Array, extra: Record<string, string> = {}): void {
@@ -146,6 +172,9 @@ export async function startWizard(options: WizardOptions): Promise<WizardHandle>
   let token: string | undefined = randomBytes(32).toString('hex');
   let session: string | undefined;
   let port = 0;
+  let cookie = COOKIE_PREFIX;
+  /** Page instances seen: open, or closed by their beacon (terminal). */
+  const pages = new Map<string, 'open' | 'closed'>();
   let lastActivity = Date.now();
   let closing = false;
   let checkRunning = false;
@@ -156,15 +185,8 @@ export async function startWizard(options: WizardOptions): Promise<WizardHandle>
   const closed = new Promise<CloseReason>(resolve => { resolveClosed = resolve; });
 
   const authenticated = (request: IncomingMessage): boolean => {
-    const value = cookieValue(request);
+    const value = cookieValue(request, cookie);
     return session !== undefined && value !== undefined && sameSecret(value, session);
-  };
-
-  /** Any authenticated request shows the page is alive; it also cancels a pending close (a reload). */
-  const alive = () => {
-    lastActivity = Date.now();
-    clearTimeout(closeTimer);
-    closeTimer = undefined;
   };
 
   const stepOne = async (response: ServerResponse) => {
@@ -210,10 +232,10 @@ export async function startWizard(options: WizardOptions): Promise<WizardHandle>
         }
         token = undefined; // one use only
         session = randomBytes(32).toString('hex');
-        alive();
+        lastActivity = Date.now();
         send(response, 303, 'text/plain; charset=utf-8', 'see /\n', {
           'Location': '/',
-          'Set-Cookie': `${COOKIE}=${session}; HttpOnly; SameSite=Strict; Path=/`,
+          'Set-Cookie': `${cookie}=${session}; HttpOnly; SameSite=Strict; Path=/`,
         });
         return;
       }
@@ -226,8 +248,8 @@ export async function startWizard(options: WizardOptions): Promise<WizardHandle>
         send(response, 403, 'text/html; charset=utf-8', LINK_USED_PAGE);
         return;
       }
-      alive();
-      send(response, 200, entry.type, files.get(entry.file)!);
+      // A GET shows nothing about which page instance asks, so it never cancels a pending stop (B2).
+      send(response, 200, entry.type, files.get(entry.file)!, PAGE_HEADERS);
       return;
     }
 
@@ -259,14 +281,38 @@ export async function startWizard(options: WizardOptions): Promise<WizardHandle>
       sendText(response, 413, 'the request is too large');
       return;
     }
-    body.fill(0); // no P-5a endpoint reads a body
-    if (path === '/api/close') {
-      send(response, 204, 'text/plain; charset=utf-8', '');
-      clearTimeout(closeTimer);
-      closeTimer = setTimeout(() => { void stop('closed'); }, closeGraceMs);
+    const id = pageId(body);
+    body.fill(0); // the body is the page-instance id only
+    if (id === undefined) {
+      sendText(response, 400, 'no page id');
       return;
     }
-    alive();
+    const state = pages.get(id);
+    if (state === 'closed') {
+      // Terminal: a request from a closed page (a late heartbeat) can never cancel the stop or start a step.
+      sendText(response, 410, 'this page was closed');
+      return;
+    }
+    if (state === undefined) {
+      if (pages.size >= MAX_PAGE_INSTANCES) {
+        sendText(response, 429, 'too many page loads; run foundry wizard again');
+        return;
+      }
+      pages.set(id, 'open');
+      // A NEW page instance inside the grace period is a reload: it cancels the stop (its own beacon cannot).
+      if (closeTimer !== undefined && path !== '/api/close') {
+        clearTimeout(closeTimer);
+        closeTimer = undefined;
+      }
+    }
+    if (path === '/api/close') {
+      pages.set(id, 'closed');
+      passphrase.wipe(); // at once: a reload must ask for the passphrase again
+      send(response, 204, 'text/plain; charset=utf-8', '');
+      closeTimer ??= setTimeout(() => { void stop('closed'); }, closeGraceMs);
+      return;
+    }
+    lastActivity = Date.now();
     if (path === '/api/heartbeat') {
       send(response, 204, 'text/plain; charset=utf-8', '');
       return;
@@ -289,7 +335,11 @@ export async function startWizard(options: WizardOptions): Promise<WizardHandle>
   server.requestTimeout = 30_000;
 
   const onSignal = () => { void stop('interrupted'); };
-  const onExit = () => { children.killAll(); };
+  // Synchronous: a direct `process.exit()` skips `stop()`, so the wipe and the tree kill happen here too (M11).
+  const onExit = () => {
+    passphrase.wipe();
+    children.killAll(true);
+  };
 
   async function stop(reason: CloseReason): Promise<CloseReason> {
     if (closing) return closed;
@@ -328,6 +378,7 @@ export async function startWizard(options: WizardOptions): Promise<WizardHandle>
     throw new Error('the wizard server did not bind the loopback address');
   }
   port = address.port;
+  cookie = `${COOKIE_PREFIX}${port}`;
 
   process.on('exit', onExit);
   if (options.handleSignals) {

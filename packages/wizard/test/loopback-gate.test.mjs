@@ -12,13 +12,14 @@ const PRELOAD_URL = pathToFileURL(fileURLToPath(new URL('../../cli/test/gates/of
 const SERVER_URL = pathToFileURL(fileURLToPath(new URL('../dist/server.js', import.meta.url))).href;
 const REAL_CLI = fileURLToPath(new URL('../../cli/bin/foundry.mjs', import.meta.url));
 
-function rawHttp(port, { method = 'GET', path = '/', headers = {} } = {}) {
+function rawHttp(port, { method = 'GET', path = '/', headers = {}, body = '' } = {}) {
   return new Promise((resolveReq, rejectReq) => {
     const req = httpRequest({ host: '127.0.0.1', port, method, path, headers }, res => {
       res.resume();
       res.on('end', () => resolveReq({ status: res.statusCode, headers: res.headers }));
     });
     req.on('error', rejectReq);
+    if (body) req.write(body);
     req.end();
   });
 }
@@ -40,6 +41,16 @@ describe('Loopback-only offline test gate (W2)', () => {
         ['dns.lookup', "import dns from 'node:dns'; dns.lookup('example.com', () => {});"],
         ['socket-connect', "import net from 'node:net'; new net.Socket().connect(80, '192.0.2.1');"],
         ['socket-connect-options', "import net from 'node:net'; new net.Socket().connect({ port: 80, host: '192.0.2.1' });"],
+        // B4: Node takes the socket from `handle`, `_handle` or `fd`, so a loopback `host` next to them must not pass.
+        ['handle-option', "import http from 'node:http'; http.createServer().listen({ port: 0, host: '127.0.0.1', handle: {} });"],
+        ['_handle-option', "import http from 'node:http'; http.createServer().listen({ port: 0, host: '127.0.0.1', _handle: {} });"],
+        ['fd-option', "import http from 'node:http'; http.createServer().listen({ port: 0, host: '127.0.0.1', fd: 3 });"],
+        ['path-option', "import http from 'node:http'; http.createServer().listen({ host: '127.0.0.1', path: 'wizard-pipe' });"],
+        ['pipe-string', "import http from 'node:http'; http.createServer().listen('wizard-pipe');"],
+        ['other-key', "import http from 'node:http'; http.createServer().listen({ port: 0, host: '127.0.0.1', reusePort: true });"],
+        ['server-handle-form', "import http from 'node:http'; const a = http.createServer(); a.listen({ port: 0, host: '127.0.0.1' }, () => { http.createServer().listen(a); });"],
+        ['raw-handle-form', "import http from 'node:http'; const a = http.createServer(); a.listen({ port: 0, host: '127.0.0.1' }, () => { http.createServer().listen(a._handle); });"],
+        ['inherited-handle', "import http from 'node:http'; const o = Object.create({ handle: {} }); o.port = 0; o.host = '127.0.0.1'; http.createServer().listen(o);"],
       ]) {
         const res = spawnSync(process.execPath, ['--import', PRELOAD_URL, '--input-type=module', '-e', code], {
           encoding: 'utf8',
@@ -86,7 +97,9 @@ describe('Loopback-only offline test gate (W2)', () => {
       const cookie = (ex.headers['set-cookie']?.[0] ?? '').split(';')[0];
       const home = await rawHttp(port, { path: '/', headers: { Host: host, Cookie: cookie } });
       assert.equal(home.status, 200);
-      await rawHttp(port, { method: 'POST', path: '/api/close', headers: { Host: host, Origin: origin, Cookie: cookie } });
+      assert.equal(home.headers['referrer-policy'], 'same-origin', 'the beacon carries the real Origin');
+      const close = await rawHttp(port, { method: 'POST', path: '/api/close', headers: { Host: host, Origin: origin, Cookie: cookie }, body: 'a'.repeat(32) });
+      assert.equal(close.status, 204);
 
       const exitCode = await new Promise(r => child.on('close', r));
       assert.equal(exitCode, 0);

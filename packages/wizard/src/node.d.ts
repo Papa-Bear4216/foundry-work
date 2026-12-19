@@ -87,6 +87,12 @@ declare module 'node:child_process' {
     stdio?: 'ignore' | readonly ('pipe' | 'ignore')[];
     env?: Record<string, string | undefined>;
   }): ChildProcess;
+  export function spawnSync(command: string, args: readonly string[], options: {
+    shell: false;
+    windowsHide?: boolean;
+    stdio?: 'ignore';
+    timeout?: number;
+  }): { status: number | null; error?: Error };
 }
 
 declare module 'node:process' {
@@ -96,6 +102,7 @@ declare module 'node:process' {
     platform: string;
     on(event: string, listener: (...args: unknown[]) => void): void;
     off(event: string, listener: (...args: unknown[]) => void): void;
+    kill(pid: number, signal?: string): true;
   };
   export default process;
 }
