@@ -46,11 +46,11 @@ export interface CheckReport {
   disk: {
     freeBytes: number | null;
     fileSystem: string | null;
-    fileSystemMethod: 'storage-cmdlet' | 'mountinfo' | 'none';
+    fileSystemMethod: 'storage-cim' | 'mountinfo' | 'none';
     /** FAT file systems cannot hold a vault or a second copy (4 GiB file limit). */
     fileSystemRefused: boolean;
     health: DiskHealth;
-    healthMethod: 'storage-cmdlet' | 'smartctl' | 'none';
+    healthMethod: 'storage-cim' | 'smartctl' | 'none';
   };
   tier: { tier: 0 | 1 | 2 | null; reason: string; halfFreeRamBytes: number };
   /** True when a probe passed the report's deadline: its fields are unknown. */
@@ -244,8 +244,11 @@ export const CHECK_PATH_VARIABLE = 'FOUNDRY_CHECK_PATH';
  * that fails stays `$null` (unknown), never an empty list.
  */
 export function windowsQueryScript(): string {
+  // CIM classes only (fix r1 R1): the Storage module's cmdlets (Get-Partition, Get-Volume, Get-Disk) load a module
+  // that alone took the helper near 192 MiB. The same facts come from root/Microsoft/Windows/Storage directly.
   return [
     "$ErrorActionPreference = 'Stop'",
+    "$ns = 'root/Microsoft/Windows/Storage'",
     '$r = @{ gpus = $null; cores = $null; volume = $null }',
     'try { $r.gpus = @(Get-CimInstance -ClassName Win32_VideoController | ForEach-Object { @{ name = [string]$_.Name; pnp = [string]$_.PNPDeviceID } }) } catch { }',
     'try { $n = 0; foreach ($c in @(Get-CimInstance -ClassName Win32_Processor)) { $n += [int]$c.NumberOfCores }; if ($n -gt 0) { $r.cores = $n } } catch { }',
@@ -254,7 +257,7 @@ export function windowsQueryScript(): string {
     '  if ($path) {',
     "    $want = $path.TrimEnd('\\') + '\\'",
     '    $best = $null; $bestLength = -1',
-    '    foreach ($p in @(Get-Partition)) {',
+    '    foreach ($p in @(Get-CimInstance -Namespace $ns -ClassName MSFT_Partition)) {',
     '      foreach ($a in @($p.AccessPaths)) {',
     '        if (-not $a) { continue }',
     "        $prefix = ([string]$a).TrimEnd('\\') + '\\'",
@@ -262,10 +265,13 @@ export function windowsQueryScript(): string {
     '      }',
     '    }',
     '    if ($best) {',
+    "      $ids = @(@($best.AccessPaths) | Where-Object { $_ -and ([string]$_).StartsWith('\\\\?\\Volume{') } | ForEach-Object { ([string]$_).TrimEnd('\\').ToLowerInvariant() })",
     '      $v = $null; $k = $null',
-    '      try { $v = $best | Get-Volume } catch { }',
-    '      try { $k = $best | Get-Disk } catch { }',
-    '      $r.volume = @{ fs = $(if ($v) { [string]$v.FileSystemType } else { $null }); free = $(if ($v) { [int64]$v.SizeRemaining } else { $null }); health = $(if ($k) { [string]$k.HealthStatus } else { $null }) }',
+    "      try { $v = @(Get-CimInstance -Namespace $ns -ClassName MSFT_Volume | Where-Object { $_.Path -and $ids -contains ([string]$_.Path).TrimEnd('\\').ToLowerInvariant() })[0] } catch { }",
+    "      try { $k = @(Get-CimInstance -Namespace $ns -ClassName MSFT_Disk | Where-Object { [uint32]$_.Number -eq [uint32]$best.DiskNumber })[0] } catch { }",
+    '      $h = $null',
+    "      if ($k) { $h = switch ([int]$k.HealthStatus) { 0 { 'Healthy' } 1 { 'Warning' } 2 { 'Unhealthy' } default { $null } } }",
+    '      $r.volume = @{ fs = $(if ($v) { [string]$v.FileSystem } else { $null }); free = $(if ($v) { [int64]$v.SizeRemaining } else { $null }); health = $h }',
     '    }',
     '  }',
     '} catch { }',
@@ -520,9 +526,9 @@ export async function gatherCheck(vaultHome: string, env: Readonly<Record<string
         disk = {
           freeBytes: facts.volume.freeBytes ?? null,
           fileSystem: facts.volume.fileSystem ?? null,
-          fileSystemMethod: facts.volume.fileSystem === undefined ? 'none' : 'storage-cmdlet',
+          fileSystemMethod: facts.volume.fileSystem === undefined ? 'none' : 'storage-cim',
           health: facts.volume.health,
-          healthMethod: facts.volume.health === 'not-readable' ? 'none' : 'storage-cmdlet',
+          healthMethod: facts.volume.health === 'not-readable' ? 'none' : 'storage-cim',
         };
       }
     } else if (platform === 'linux') {

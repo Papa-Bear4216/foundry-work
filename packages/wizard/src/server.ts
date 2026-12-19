@@ -22,10 +22,13 @@
  * - Every page load makes a random page-instance id (32 hex) and sends it as the body of every POST: heartbeats, steps
  *   and the close beacon. The page sends one heartbeat as soon as it loads.
  * - The page sends `navigator.sendBeacon('/api/close', <id>)` on `pagehide`. Close is TERMINAL for that page: the
- *   server wipes the held passphrase at once, marks the instance closed and stops after a short grace period. Every
- *   later request from a closed instance (a late heartbeat already in flight) gets 410 and changes nothing. Only a
- *   request from a NEW instance (a reload: an id first seen after the beacon) inside the grace period cancels the stop,
- *   and that page must ask for the passphrase again. A GET never cancels the stop.
+ *   server wipes the held passphrase at once and marks the instance closed. Every later request from a closed
+ *   instance (a late heartbeat already in flight) gets 410 and changes nothing.
+ * - Live pages (R2): the server keeps each page id's last-seen time. After a beacon the server stops (after a short
+ *   grace period) only when NO other page id was seen within twice the heartbeat interval, whether that page was
+ *   first seen before or after the beacon: a reload whose first heartbeat won the race, or a second open tab, keeps
+ *   the wizard alive (and must ask for the passphrase again). A request from a live page cancels a pending stop. A
+ *   GET never does.
  * - A heartbeat timeout of several minutes is only a backstop (background tabs throttle timers). The server NEVER
  *   stops on a heartbeat timeout while a child runs.
  * - Ctrl+C / SIGTERM (`handleSignals`) and the wall-clock limit stop it too.
@@ -58,6 +61,8 @@ export interface WizardOptions {
   idleWipeMs?: number;
   /** After the close beacon, wait this long for the page to come back (a reload). Default: 3 seconds. */
   closeGraceMs?: number;
+  /** The page's heartbeat interval; a page seen within twice this long keeps the wizard alive. Default: 30 seconds. */
+  heartbeatIntervalMs?: number;
   /** The wall-clock limit of the whole wizard. Default: none (the CLI command sets one). */
   wallClockMs?: number;
   /** Stop on SIGINT / SIGTERM (the bin). Default: false. */
@@ -80,6 +85,8 @@ export interface WizardHandle {
 
 export const DEFAULT_HEARTBEAT_TIMEOUT_MS = 5 * 60 * 1000;
 export const DEFAULT_CLOSE_GRACE_MS = 3000;
+/** The page's heartbeat interval (`HEARTBEAT_MS` in `static/wizard.js`); a page is live for twice this long (R2). */
+export const DEFAULT_HEARTBEAT_INTERVAL_MS = 30_000;
 const COOKIE_PREFIX = 'foundry_wizard_';
 const CHILD_STOP_WAIT_MS = 5000;
 /** A page-instance id: 16 random bytes as lowercase hex, the whole POST body. */
@@ -174,7 +181,14 @@ export async function startWizard(options: WizardOptions): Promise<WizardHandle>
   let port = 0;
   let cookie = COOKIE_PREFIX;
   /** Page instances seen: open, or closed by their beacon (terminal). */
-  const pages = new Map<string, 'open' | 'closed'>();
+  const pages = new Map<string, { closed: boolean; seen: number }>();
+  const liveWindowMs = 2 * (options.heartbeatIntervalMs ?? DEFAULT_HEARTBEAT_INTERVAL_MS);
+  /** Another page (open, not closed) was seen within twice the heartbeat interval: a reload or a second tab (R2). */
+  const livePageSeen = (): boolean => {
+    const now = Date.now();
+    for (const page of pages.values()) if (!page.closed && now - page.seen <= liveWindowMs) return true;
+    return false;
+  };
   let lastActivity = Date.now();
   let closing = false;
   let checkRunning = false;
@@ -183,6 +197,11 @@ export async function startWizard(options: WizardOptions): Promise<WizardHandle>
   let beatTimer: ReturnType<typeof setInterval> | undefined;
   let resolveClosed: (reason: CloseReason) => void = () => {};
   const closed = new Promise<CloseReason>(resolve => { resolveClosed = resolve; });
+
+  const closeIfNoLivePage = () => {
+    closeTimer = undefined;
+    if (!livePageSeen()) void stop('closed');
+  };
 
   const authenticated = (request: IncomingMessage): boolean => {
     const value = cookieValue(request, cookie);
@@ -287,30 +306,31 @@ export async function startWizard(options: WizardOptions): Promise<WizardHandle>
       sendText(response, 400, 'no page id');
       return;
     }
-    const state = pages.get(id);
-    if (state === 'closed') {
-      // Terminal: a request from a closed page (a late heartbeat) can never cancel the stop or start a step.
+    const page = pages.get(id);
+    if (page?.closed === true) {
+      // Terminal: a request from a closed page (a late heartbeat) can never cancel the stop, revive the wizard or
+      // start a step.
       sendText(response, 410, 'this page was closed');
       return;
     }
-    if (state === undefined) {
-      if (pages.size >= MAX_PAGE_INSTANCES) {
-        sendText(response, 429, 'too many page loads; run foundry wizard again');
-        return;
-      }
-      pages.set(id, 'open');
-      // A NEW page instance inside the grace period is a reload: it cancels the stop (its own beacon cannot).
-      if (closeTimer !== undefined && path !== '/api/close') {
-        clearTimeout(closeTimer);
-        closeTimer = undefined;
-      }
+    if (page === undefined && pages.size >= MAX_PAGE_INSTANCES) {
+      sendText(response, 429, 'too many page loads; run foundry wizard again');
+      return;
     }
     if (path === '/api/close') {
-      pages.set(id, 'closed');
+      pages.set(id, { closed: true, seen: Date.now() });
       passphrase.wipe(); // at once: a reload must ask for the passphrase again
       send(response, 204, 'text/plain; charset=utf-8', '');
-      closeTimer ??= setTimeout(() => { void stop('closed'); }, closeGraceMs);
+      // R2: stop only when no other page is live, whether it was first seen before or after this beacon (a reload
+      // whose first heartbeat won the race, a second tab).
+      if (!livePageSeen()) closeTimer ??= setTimeout(closeIfNoLivePage, closeGraceMs);
       return;
+    }
+    pages.set(id, { closed: false, seen: Date.now() });
+    // A live page (a reload or another tab) cancels a pending stop.
+    if (closeTimer !== undefined) {
+      clearTimeout(closeTimer);
+      closeTimer = undefined;
     }
     lastActivity = Date.now();
     if (path === '/api/heartbeat') {

@@ -58,10 +58,10 @@ function assertReport(report) {
     ['fileSystem', 'fileSystemMethod', 'fileSystemRefused', 'freeBytes', 'health', 'healthMethod']);
   assert.ok(NUMBER_OR_NULL(report.disk.freeBytes));
   assert.ok(report.disk.fileSystem === null || /^[a-z0-9]{2,16}$/u.test(report.disk.fileSystem));
-  assert.ok(['storage-cmdlet', 'mountinfo', 'none'].includes(report.disk.fileSystemMethod));
+  assert.ok(['storage-cim', 'mountinfo', 'none'].includes(report.disk.fileSystemMethod));
   assert.equal(typeof report.disk.fileSystemRefused, 'boolean');
   assert.ok(['healthy', 'warning', 'unhealthy', 'not-readable'].includes(report.disk.health));
-  assert.ok(['storage-cmdlet', 'smartctl', 'none'].includes(report.disk.healthMethod));
+  assert.ok(['storage-cim', 'smartctl', 'none'].includes(report.disk.healthMethod));
   assert.deepEqual(Object.keys(report.tier).sort(), ['halfFreeRamBytes', 'reason', 'tier']);
   assert.ok([0, 1, 2, null].includes(report.tier.tier));
   assert.equal(typeof report.tier.reason, 'string');
@@ -109,8 +109,12 @@ describe('foundry check & wizard CLI (W8, A-59; fix r1 B3, B5, M7, M8, M9, M12)'
   it('Windows: one query, the folder as data, one partition for free space, file system and health', () => {
     const script = windowsQueryScript();
     assert.match(script, new RegExp(`\\$env:${CHECK_PATH_VARIABLE}`, 'u'));
-    assert.match(script, /Get-Partition/u);
+    assert.match(script, /MSFT_Partition/u);
+    assert.match(script, /MSFT_Volume/u);
+    assert.match(script, /MSFT_Disk/u);
     assert.match(script, /AccessPaths/u);
+    // R1: CIM classes only; the Storage module's cmdlets took the helper near 192 MiB.
+    assert.doesNotMatch(script, /Get-(Partition|Volume|Disk)\b/u);
     assert.match(script, /NumberOfCores/u);
     assert.doesNotMatch(script, /DriveLetter/u, 'the drive letter in the path is not the volume identity (M7)');
 

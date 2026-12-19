@@ -1,7 +1,7 @@
 // The wizard page (plain JavaScript, no framework, no build step). Text is only ever set with textContent.
 'use strict';
 
-const HEARTBEAT_MS = 30000;
+const HEARTBEAT_MS = 30000; // = DEFAULT_HEARTBEAT_INTERVAL_MS in server.ts (a page is live for twice this)
 let stopped = false;
 
 // One random id per page instance (B2). It is the body of every POST; the server ends a closed instance for good.

@@ -115,6 +115,52 @@ describe('Wizard lifecycle (B3, W3; fix r1 B2, B3, M11)', () => {
     }
   });
 
+  it('R2 reload race: the new page\'s heartbeat lands BEFORE the old page\'s beacon; the wizard stays up', async () => {
+    const handle = await startWizard({ cliEntry: FAKE_CLI, closeGraceMs: 100 });
+    try {
+      handle.passphrase.set(Buffer.from('race-secret', 'utf8'));
+      const held = handle.passphrase.viewForTest();
+      const { post } = await signIn(handle);
+      const oldPage = newPage();
+      assert.equal((await post('/api/heartbeat', oldPage)).status, 204);
+      const reloaded = newPage();
+      assert.equal((await post('/api/heartbeat', reloaded)).status, 204, 'the reload wins the race');
+      assert.equal((await post('/api/close', oldPage)).status, 204, 'then the old page\'s beacon arrives');
+      assert.equal(handle.passphrase.has(), false, 'the beacon still wipes at once');
+      assert.equal(held.every(b => b === 0), true);
+      assert.equal(await settled(handle.closed, 300), false, 'a live page was seen: no stop');
+      assert.equal((await post('/api/heartbeat', oldPage)).status, 410, 'the closed page cannot revive anything');
+      assert.equal((await post('/api/heartbeat', reloaded)).status, 204);
+      assert.equal((await post('/api/close', reloaded)).status, 204);
+      assert.equal(await handle.closed, 'closed', 'the last live page closed: the wizard stops');
+    } finally {
+      await handle.close('closed');
+    }
+  });
+
+  it('R2 two tabs: one closes and the wizard stays up; a page not seen for twice the heartbeat interval does not count', async () => {
+    const handle = await startWizard({ cliEntry: FAKE_CLI, closeGraceMs: 100, heartbeatIntervalMs: 150 });
+    try {
+      const { post } = await signIn(handle);
+      const tabA = newPage();
+      const tabB = newPage();
+      assert.equal((await post('/api/heartbeat', tabA)).status, 204);
+      assert.equal((await post('/api/heartbeat', tabB)).status, 204);
+      assert.equal((await post('/api/close', tabA)).status, 204);
+      assert.equal(await settled(handle.closed, 250), false, 'tab B is live: no stop');
+      assert.equal((await post('/api/heartbeat', tabA)).status, 410);
+      assert.equal((await post('/api/heartbeat', tabB)).status, 204, 'tab B still works');
+      // Tab B goes silent past twice the interval (300 ms); a third page closes: nothing live remains, so it stops.
+      await new Promise(r => setTimeout(r, 400));
+      const tabC = newPage();
+      assert.equal((await post('/api/heartbeat', tabC)).status, 204);
+      assert.equal((await post('/api/close', tabC)).status, 204);
+      assert.equal(await handle.closed, 'closed', 'a page silent for longer than twice the interval is not live');
+    } finally {
+      await handle.close('closed');
+    }
+  });
+
   it('stops on heartbeat timeout when idle, and heartbeats do not extend the passphrase idle limit', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'foundry-wiz-hb-'));
     const handle = await startWizard({
