@@ -7,9 +7,10 @@
 //    token exchange, page, heartbeats, step 1 with its `foundry check` child, close beacon). The wizard's OWN peak is
 //    `process.resourceUsage().maxRSS`, read by the driver inside the process at exit: on Linux wait4 would fold a
 //    reaped child's peak into the number. Asserted at or under 128 MiB (B1).
-// 4. The tree (A-59, ARCHITECTURE 9): the wizard runs one step, so one child at a time. own + (check + its helper) at
-//    or under the 384 MiB process-tree ceiling. The child and helper are added whole although they overlap only in
-//    part, so the sum is an upper bound.
+// 4. The trees (ARCHITECTURE 9: helpers count against a process-tree ceiling of twice the command's own). `check` +
+//    its helper at or under 2 x 128 = 256 MiB. The wizard runs one step, so one child at a time: own + (check + its
+//    helper) at or under the 384 MiB wizard tree ceiling (A-59). Parts are added whole although they overlap only in
+//    part, so each sum is an upper bound.
 // Every ceiling is applied with the CLI memory gate's 95% headroom factor.
 import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, rmSync } from 'node:fs';
@@ -25,6 +26,7 @@ const HEADROOM_FACTOR = 0.95;
 const WIZARD_OWN_MIB = 128;
 const CHECK_MIB = 128;
 const TREE_MIB = 384;
+const CHECK_TREE_MIB = 2 * CHECK_MIB;
 const DRIVER = new URL('./fixtures/wizard-driver.mjs', import.meta.url).href;
 const mib = kib => Number((kib / 1024).toFixed(2));
 const limit = ceiling => Number((ceiling * HEADROOM_FACTOR).toFixed(2));
@@ -57,6 +59,8 @@ try {
   const helper = helperPeak(root);
   const helperMiB = mib(helper.peakKiB);
   line({ command: `check helper (${helper.helper})`, peakMiB: helperMiB });
+  const checkTreeMiB = Number((checkMiB + helperMiB).toFixed(2));
+  line({ command: 'check tree (check + helper)', peakMiB: checkTreeMiB, limitMiB: limit(CHECK_TREE_MIB) });
 
   const wizardRes = measureCliPeakRss(['wizard', '--no-browser', '--vault', root, '--timeout', '120'], {
     extraNodeArgs: ['--import', DRIVER], timeoutMs: 180_000,
@@ -76,6 +80,7 @@ try {
   line({ command: 'tree (wizard + check + helper)', peakMiB: treeMiB, limitMiB: limit(TREE_MIB) });
 
   assert.ok(checkMiB <= limit(CHECK_MIB), `check peak ${checkMiB} MiB > ${limit(CHECK_MIB)} MiB`);
+  assert.ok(checkTreeMiB <= limit(CHECK_TREE_MIB), `check tree ${checkTreeMiB} MiB > ${limit(CHECK_TREE_MIB)} MiB`);
   assert.ok(ownMiB <= limit(WIZARD_OWN_MIB), `wizard own peak ${ownMiB} MiB > ${limit(WIZARD_OWN_MIB)} MiB`);
   assert.ok(treeMiB <= limit(TREE_MIB), `process tree ${treeMiB} MiB > ${limit(TREE_MIB)} MiB`);
 } finally {

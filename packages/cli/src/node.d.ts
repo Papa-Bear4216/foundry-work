@@ -83,8 +83,6 @@ declare module 'node:fs' {
   export function renameSync(from: string, to: string): void;
   export function rmSync(path: string, options?: { recursive?: boolean; force?: boolean }): void;
   export function mkdtempSync(prefix: string): string;
-  /** P-5 `foundry check`: free space of the drive that holds a path. */
-  export function statfsSync(path: string): { bavail: number | bigint; bsize: number | bigint };
   export function createReadStream(path: string | null, options: { fd: number; autoClose?: boolean }): import('node:stream').Readable;
 }
 

@@ -847,7 +847,7 @@ from the process's own peak-usage counter. A ceiling may be raised only by a rec
 | Any command that runs the passphrase KDF | 256 MiB | scrypt needs about 128 MiB for under two seconds (applies to `init`, `vault reset-passphrase`, and any passphrase-unlocked command including `search`) |
 | `import` | 256 MiB | Independent of archive size |
 | `search` (recovery key / no passphrase KDF) | 192 MiB | Full text; vectors scanned in batches (passphrase-unlocked `search` falls under the 256 MiB passphrase-KDF row above; see A-39) |
-| Wizard server | 192 MiB | Exits when the wizard closes; measured at or under 128 MiB so a 256 MiB child stays within the 384 MiB tree ceiling (`foundry check` falls under the 128 MiB keyless `vault verify` row, A-59). The wizard's own peak is read inside the process; its tree is the wizard plus one step child plus that child's helper. Measured 2026-12-18 on Windows: wizard own 54.7 MiB, `check` 49.1 MiB, its PowerShell helper 191.7 MiB, tree 295.5 MiB of 384 MiB |
+| Wizard server | 192 MiB | Exits when the wizard closes; measured at or under 128 MiB so a 256 MiB child stays within the 384 MiB tree ceiling (`foundry check` falls under the 128 MiB keyless `vault verify` row, A-59). The wizard's own peak is read inside the process; its tree is the wizard plus one step child plus that child's helper. Measured 2026-12-18 on Windows: wizard own 54.5 MiB, `check` 49.3 MiB, its PowerShell helper 191.9 MiB, `check` tree 241.2 MiB of 256 MiB, wizard tree 295.7 MiB of 384 MiB |
 | Mode A receiver | 96 MiB | |
 
 How it is measured: the operating system's own peak counter for the process (peak working

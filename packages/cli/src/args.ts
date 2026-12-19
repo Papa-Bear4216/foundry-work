@@ -555,8 +555,9 @@ export function isKeyed(command: CommandName, options: { includeKeyring?: boolea
 /** P-5: help for `foundry check` and `foundry wizard`. */
 export const TOOL_HELP: Readonly<Record<ToolName, string>> = {
   check: 'Usage: foundry check [--vault <dir>] [--json]\n'
-    + '  Shows memory, processor cores, graphics, the free space, file system and health of the drive that holds\n'
-    + '  (or will hold) the Foundry folder, and the hardware tier with its reason. Reads no key; changes nothing.\n',
+    + '  Shows memory, physical processor cores, graphics, the free space, file system and health of the volume\n'
+    + '  that holds (or will hold) the Foundry folder, and the hardware tier with its reason. Reads no key; changes\n'
+    + '  nothing. A part that cannot be read, or does not finish in time, shows as unknown.\n',
   wizard: 'Usage: foundry wizard [--vault <dir>] [--timeout <s>] [--no-browser]\n'
     + '  Starts the setup page on this computer only (127.0.0.1, a random port) and opens it in your browser.\n'
     + '  The printed address holds a one-time token. Closing the page stops the setup; so does Ctrl+C.\n'
