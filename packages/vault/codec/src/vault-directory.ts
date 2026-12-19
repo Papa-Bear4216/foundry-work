@@ -3,6 +3,7 @@ import { chmodSync, closeSync, fsyncSync, lstatSync, opendirSync, openSync, unli
 import { join } from 'node:path';
 import { platform } from 'node:process';
 import { canonical, check, hex, integer, object, parseCanonical, sha256, VaultFormatError } from './bytes.ts';
+import type { ErrorCode } from './bytes.ts';
 import { renameWithRetry, syncDirectory } from './keyring-file.ts';
 import {
   checkManifestLink, checkManifestRecords, decodeManifest, decodeVaultMetadata, GENESIS_HASH, streamOrdinal,
@@ -59,10 +60,16 @@ export function statIfPresent(path: string): ReturnType<typeof lstatSync> | unde
   }
 }
 
-function readDocument(path: string, code: 'HEAD' | 'INVENTORY' | 'SIGNATURE' = 'INVENTORY', limit = Infinity): Buffer {
+/** The largest `MANIFEST.json` a second copy may hold (a manifest lists a few files; this is generous). */
+export const MAX_MANIFEST_BYTES = 1024 * 1024;
+
+export function readDocument(
+  path: string, code: 'HEAD' | 'INVENTORY' | 'SIGNATURE' = 'INVENTORY', limit = Infinity, overLimit: ErrorCode = code,
+): Buffer {
   check(statIfPresent(path)?.isFile(), code);
   return streamFile(path, (fd, size) => {
-    check(size <= limit, code);
+    // The size comes before any allocation (P-4a fix r2 m5: `overLimit` names an oversized file on its own).
+    check(size <= limit, overLimit);
     const raw = Buffer.allocUnsafe(size);
     readExactly(fd, raw, 0);
     return raw;
@@ -266,6 +273,8 @@ export function scanSealed(
   /** R31-1: prefix digests of sealed streams, and each verified segment's manifest hash (its chain position). */
   prefixes?: PrefixProbe,
   chain?: (position: ChainPosition) => void,
+  /** P-4a fix r2 (m5): a second copy read in place: a MANIFEST.json over `limit` fails `code` before it is read. */
+  manifestBound?: { limit: number; code: ErrorCode },
 ) {
   const root = join(directory, 'segments');
   check(statIfPresent(root)?.isDirectory(), 'INVENTORY');
@@ -289,7 +298,7 @@ export function scanSealed(
   for (const number of segments) {
     check(number === position.segment + 1, 'CHAIN');
     const path = join(root, segmentName(number));
-    const bytes = readDocument(join(path, MANIFEST));
+    const bytes = readDocument(join(path, MANIFEST), 'INVENTORY', manifestBound?.limit, manifestBound?.code);
     const manifest = decodeManifest(bytes, readDocument(join(path, SIGNATURE), 'SIGNATURE', 64), publicKey);
     checkManifestLink(manifest, vault.vault_id, position);
     const names = streamNames(path, [MANIFEST, SIGNATURE]);

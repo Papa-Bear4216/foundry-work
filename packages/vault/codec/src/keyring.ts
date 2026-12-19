@@ -568,6 +568,86 @@ export function decodeKeyring(bytes: Buffer, credential: Unlock, expectedVaultId
   return unlockKeyring(readKeyring(bytes, expectedVaultId), credential);
 }
 
+/**
+ * P-4a (A-58, A2; fix r2 M2): the throwaway index keyring of a drill that reads a second copy in place. Same format
+ * (2) and vault id, version 1, NO key entries, and its OWN fresh random master key, never the copy's master wraps (a
+ * retired passphrase plus this file must not open anything). The one usable wrap is the recovery-style slot under
+ * `ephemeral`, a random 32-byte key the caller generates in memory per rebuild and never writes anywhere (no KDF to
+ * unwrap: `{ recoveryKey: ephemeral }` opens it). The passphrase slot is a wrap under a random key that is discarded at
+ * once, with a fresh KDF salt: no passphrase opens it. No format change. Once `ephemeral` is wiped the file is useless.
+ */
+export function encodeIndexKeyring(vaultId: string, ephemeral: Buffer, entropy = randomBytes): Buffer {
+  hex(vaultId, 16);
+  check(ephemeral instanceof Uint8Array && ephemeral.length === 32, 'KEY');
+  const masterKey = entropy(32);
+  const discarded = entropy(32);
+  const ephemeralCopy = Buffer.from(ephemeral);
+  const recovery = vaultKey(ephemeralCopy, vaultId, 'recovery-wrap');
+  try {
+    const kdf = newKdf(1, entropy);
+    return encodeBody({
+      format: FORMAT, vault_id: vaultId, version: 1, kdf, keys: [],
+      master: {
+        by_passphrase: wrap(discarded, entropy(12), aad(vaultId, 'master', 'master', 'passphrase', kdf), masterKey),
+        by_recovery: wrap(recovery, entropy(12), aad(vaultId, 'master', 'master', 'recovery'), masterKey),
+      },
+    }, masterKey);
+  } finally {
+    masterKey.fill(0);
+    discarded.fill(0);
+    recovery.fill(0);
+    ephemeralCopy.fill(0);
+  }
+}
+
+/**
+ * P-4a fix r2 (M2, B3): keyless. True when `bytes` is a well-formed keyring of `vaultId` whose entries are all index
+ * keys (a throwaway index keyring an earlier drill left behind). Any parse or schema failure is false.
+ */
+export function isIndexOnlyKeyring(bytes: Buffer, vaultId: string): boolean {
+  try {
+    return readKeyring(bytes, vaultId).keys.every(entry => entry.kind === 'index');
+  } catch (error) {
+    if (error instanceof VaultFormatError) return false;
+    throw error;
+  }
+}
+
+/** P-4a (A-58, S3, A2): what a keyless comparison of a second copy's keyring with the working keyring shows. */
+export interface KeyringComparison {
+  copyVersion: number;
+  workingVersion: number;
+  /** Same KDF block and passphrase wrap: the passphrase that opens the working keyring opens the copy's. */
+  passphraseSlotSame: boolean;
+  /** Same recovery wrap: the recovery key that opens the working keyring opens the copy's. */
+  recoverySlotSame: boolean;
+  /**
+   * Profile and collection key ids destroyed (`wrapped: null`) in the working keyring but still wrapped in the copy's
+   * (sorted). Index keys are left out: every index rebuild retires one, and they encrypt no record.
+   */
+  destroyedHereStillWrapped: string[];
+}
+
+/** P-4a (A-58): keyless; reads both keyrings' schema and vault id only. No secret in, no secret out. */
+export function compareKeyrings(copyBytes: Buffer, workingBytes: Buffer, vaultId: string): KeyringComparison {
+  const copy = readKeyring(copyBytes, vaultId);
+  const working = readKeyring(workingBytes, vaultId);
+  const copyById = new Map(copy.keys.map(entry => [entry.key_id, entry]));
+  const destroyedHereStillWrapped = working.keys
+    .filter(entry => (entry.kind === 'profile' || entry.kind === 'collection') && entry.state === 'destroyed'
+      && copyById.get(entry.key_id)?.state === 'active')
+    .map(entry => entry.key_id)
+    .sort();
+  return {
+    copyVersion: copy.version,
+    workingVersion: working.version,
+    passphraseSlotSame: canonical(copy.kdf as unknown as Json) === canonical(working.kdf as unknown as Json)
+      && copy.master.by_passphrase === working.master.by_passphrase,
+    recoverySlotSame: copy.master.by_recovery === working.master.by_recovery,
+    destroyedHereStillWrapped,
+  };
+}
+
 export function unlockKeyring(keyring: Keyring, credential: Unlock) {
   const { vault_id: vaultId, keys } = keyring;
   const masterKey = unlockMaster(keyring, credential);

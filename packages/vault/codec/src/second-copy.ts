@@ -68,11 +68,12 @@ import type { UnlockedKeyring } from './record-file.ts';
 import {
   checkRootInventory, COPY_IDENTITY, COPY_IDENTITY_PENDING, COPY_SESSION, COPY_SESSION_PENDING, HEAD, HEAD_PENDING,
   headMatches, LOCK, makeReadOnly,
-  MANIFEST, MANIFEST_PENDING, metadata, parseHead, publishHead, readHead, scanOpen, scanSealed, scanStreams,
+  MANIFEST, MANIFEST_PENDING, MAX_MANIFEST_BYTES, metadata, parseHead, publishHead, readDocument, readHead, scanOpen, scanSealed, scanStreams,
   segmentName, SIGNATURE, statIfPresent, streamNames, VAULT_METADATA, writePending,
 } from './vault-directory.ts';
 import type { VaultAnchor, VaultMetadata } from './vault-directory.ts';
 import { openVaultReplay } from './vault-replay.ts';
+import type { SecondCopyRead } from './vault-replay.ts';
 import { initializeVaultLocked, VaultWriter } from './vault-writer.ts';
 
 export type SecondCopyErrorCode =
@@ -291,8 +292,8 @@ export function diskRelation(a: string, b: string, platform = hostPlatform): Dis
 // ---------------------------------------------------------------------------------------------------------------
 // Bounded reads of files that may come from an untrusted drive.
 
-/** The largest `MANIFEST.json` a second copy may hold (a manifest lists a few files; this is generous). */
-export const MAX_MANIFEST_BYTES = 1024 * 1024;
+// P-4a fix r2 (m5): defined beside `scanSealed`, which an in-place read bounds with it; re-exported unchanged.
+export { MAX_MANIFEST_BYTES };
 const MAX_COPY_IDENTITY_BYTES = 256;
 
 /**
@@ -1972,6 +1973,8 @@ interface Inspection {
   head: 'current' | 'behind';
   /** R21-1a (55): whether phase 1 found `HEAD.json`, and the SHA-256 of exactly the bytes it judged. */
   headFile: { present: boolean; sha256: string | undefined };
+  /** P-4a (A-58): the first segment folder left out of the scan (uncommitted or partial), if any. */
+  exclude: number | undefined;
 }
 
 /**
@@ -2014,6 +2017,7 @@ function inspectDrive(target: string, trust: DriveTrust): Inspection {
   let position: ChainPosition;
   let previous: ChainPosition;
   let headRead: HeadRead;
+  let exclude: number | undefined;
   // P-3c A2 (A-46): the first OS error from reading COPY.json or SESSION.json, thrown unchanged after step 3.
   let auxiliaryFault: { error: unknown } | undefined;
   const deferred = <T>(read: () => T): { value: T } | undefined => {
@@ -2065,8 +2069,9 @@ function inspectDrive(target: string, trust: DriveTrust): Inspection {
       partial = findPartialSegment(target, folders);
     }
     checkManifestSizes(target, folders.filter(number => !uncommitted.includes(number) && (bound === undefined || number < bound)));
+    exclude = bound ?? uncommitted[0] ?? partial;
     ({ position, previous } = scanSealed(target, meta, new StreamScanner(), undefined, anchor, undefined, undefined,
-      bound ?? uncommitted[0] ?? partial));
+      exclude));
     if (partial !== undefined) check(partial === position.segment + 1, 'INVENTORY');
   } catch (error) {
     if (error instanceof VaultFormatError) {
@@ -2109,7 +2114,7 @@ function inspectDrive(target: string, trust: DriveTrust): Inspection {
   }
   return {
     meta, copyId, folders, partial, session, uncommitted, position, previous, expected, head,
-    headFile: { present: headRead.present, sha256: headRead.sha256 },
+    headFile: { present: headRead.present, sha256: headRead.sha256 }, exclude,
   };
 }
 
@@ -2311,6 +2316,14 @@ export interface CopyCheck {
   uncommitted: number;
 }
 
+/** P-4a (A-58; fix r1 B9: a separate result, so `verifySecondCopy` keeps its exact old shape). */
+export interface CopyReadCheck extends CopyCheck {
+  /** S4: the last event sequence of the verified chain (from record headers; keyless). */
+  lastEventSequence: number;
+  /** S1: what an in-place read of this copy is bound to (with the keyring snapshot: `CaptureOptions.secondCopy`). */
+  read: SecondCopyRead;
+}
+
 /**
  * `vault verify-copy` (R19-4): the session's bounded, read-only, keyless inspection, and nothing else. Against the
  * working vault: its identity and signing key, the selected copy id, the recorded head as an ancestor of the drive's
@@ -2320,6 +2333,20 @@ export function verifySecondCopy(
   target: string,
   trust: { workingVault: string; recorded: { segment: number; hash: string }; copyId: string } | { anchor: VaultAnchor },
 ): CopyCheck {
+  const { segment, hash, uncommitted } = inspectSecondCopyRead(target, trust);
+  return { segment, hash, uncommitted };
+}
+
+/**
+ * P-4a (A-58, S1, S4): `verifySecondCopy`'s inspection (the same trust arms, keyless, read-only), plus the verified
+ * chain's last event sequence and the bounds an in-place read is held to: the verified head and the first segment
+ * folder the inspection left out (an interrupted session's or a partial one). HEAD.json is never trusted: a head that
+ * is behind the verified chain is accepted, and the read ends at the verified head.
+ */
+export function inspectSecondCopyRead(
+  target: string,
+  trust: { workingVault: string; recorded: { segment: number; hash: string }; copyId: string } | { anchor: VaultAnchor },
+): CopyReadCheck {
   target = resolve(target);
   let inspection: Inspection;
   if ('anchor' in trust) {
@@ -2332,7 +2359,25 @@ export function verifySecondCopy(
     if (!statIfPresent(target)?.isDirectory()) throw new SecondCopyError('NOT_A_COPY');
     inspection = inspectDrive(target, { workingVault, working, recorded: trust.recorded, copyId: trust.copyId });
   }
-  return { segment: inspection.position.segment, hash: inspection.position.hash, uncommitted: inspection.uncommitted.length };
+  const { segment, hash, lastEventSequence } = inspection.position;
+  return {
+    segment, hash, uncommitted: inspection.uncommitted.length, lastEventSequence,
+    read: { head: { segment, hash }, ...(inspection.exclude === undefined ? {} : { exclude: inspection.exclude }) },
+  };
+}
+
+/** Fix r1 (B6): the most bytes `readSecondCopyKeyring` reads (a keyring is far smaller; a larger file is INVENTORY). */
+export const MAX_COPY_KEYRING_BYTES = 16 * 1024 * 1024;
+
+/**
+ * P-4a fix r1 (B6): read the copy's `keyring/keyring.json` ONCE, bounded, as a regular file. Every later decision of
+ * an in-place read (the keyring comparison, the throwaway index keyring, unlock, replay, skip counting, projection)
+ * uses these bytes, and a restore writes exactly them; the file is never read again. Not parsed here.
+ */
+export function readSecondCopyKeyring(target: string): Buffer {
+  const folder = join(resolve(target), 'keyring');
+  check(statIfPresent(folder)?.isDirectory(), 'INVENTORY');
+  return readDocument(join(folder, 'keyring.json'), 'INVENTORY', MAX_COPY_KEYRING_BYTES);
 }
 
 /**
