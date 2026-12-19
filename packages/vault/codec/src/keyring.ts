@@ -581,7 +581,8 @@ export function encodeIndexKeyring(vaultId: string, ephemeral: Buffer, entropy =
   check(ephemeral instanceof Uint8Array && ephemeral.length === 32, 'KEY');
   const masterKey = entropy(32);
   const discarded = entropy(32);
-  const recovery = vaultKey(Buffer.from(ephemeral), vaultId, 'recovery-wrap');
+  const ephemeralCopy = Buffer.from(ephemeral);
+  const recovery = vaultKey(ephemeralCopy, vaultId, 'recovery-wrap');
   try {
     const kdf = newKdf(1, entropy);
     return encodeBody({
@@ -595,6 +596,7 @@ export function encodeIndexKeyring(vaultId: string, ephemeral: Buffer, entropy =
     masterKey.fill(0);
     discarded.fill(0);
     recovery.fill(0);
+    ephemeralCopy.fill(0);
   }
 }
 

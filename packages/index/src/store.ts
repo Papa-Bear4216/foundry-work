@@ -154,6 +154,8 @@ function prepareStore(opts: IndexStoreOptions): Store {
 }
 
 const COPY_MARK = 'copy_read';
+/** P-4a fix r2 (m8): the only names a copy-mode rebuild creates in its index folder (and may therefore reset). */
+const STORE_FILE = /^(?:generations|writer-lock|generation-[0-9a-f]{32})\.sqlite(?:-journal|-wal|-shm)?$/u;
 
 /** P-4a fix r2 (m8): true when the catalog in `directory` carries the copy-mode mark (read-only open). */
 function catalogMarked(directory: string): boolean {
@@ -190,21 +192,29 @@ function prepareCopyStore(
   if (insideCopy(vault, directory) || insideCopy(vault, indexKeyring)) {
     throw new IndexError('CONFIG', 'A second copy needs its index folder and index keyring outside the copy.');
   }
+  if (nested(directory, indexKeyring)) {
+    throw new IndexError('CONFIG', 'A second copy needs its index keyring outside its index folder.');
+  }
   if (!(secondCopy.keyring instanceof Uint8Array)) {
     throw new IndexError('CONFIG', 'A second copy needs the snapshot of its keyring.');
   }
   const copyKeyring = Buffer.from(secondCopy.keyring);
   const { vault_id: vaultId } = readVaultMetadata(vault);
   const folder = lstatSync(directory, { throwIfNoEntry: false });
-  let reset = false;
+  let reset: string[] = [];
   if (folder !== undefined) {
     if (!folder.isDirectory()) throw new IndexError('CONFIG', 'The index folder of a second-copy read is not a folder.');
+    const names = readdirSync(directory);
     if (existsSync(join(directory, 'generations.sqlite'))) {
       if (!catalogMarked(directory)) {
         throw new IndexError('CONFIG', 'The index folder holds an index that a second-copy read did not create.');
       }
-      reset = true;
-    } else if (readdirSync(directory).length > 0) {
+      // Only the store's own files are reset; any other entry is refused before anything is removed.
+      if (!names.every(name => STORE_FILE.test(name) && lstatSync(join(directory, name)).isFile())) {
+        throw new IndexError('CONFIG', 'The index folder of a second-copy read holds files the index did not create.');
+      }
+      reset = names;
+    } else if (names.length > 0) {
       throw new IndexError('CONFIG', 'The index folder of a second-copy read must be empty or new.');
     }
   }
@@ -212,7 +222,10 @@ function prepareCopyStore(
   if (existing !== undefined && !(existing.isFile() && isIndexOnlyKeyring(readFileSync(indexKeyring), vaultId))) {
     throw new IndexError('CONFIG', 'The index keyring path holds a file that is not a throwaway index keyring.');
   }
-  if (reset) rmSync(directory, { recursive: true, force: true });
+  // M2, m8: an earlier drill's files are useless (their keys died with its ephemeral key): reset only the store's own
+  // files and the index-only keyring. Not under any lock: drills must not share a staging folder at the same time.
+  for (const name of reset) removeFile(join(directory, name));
+  if (reset.length > 0) syncDirectory(directory);
   if (existing !== undefined) unlinkSync(indexKeyring);
   const created = mkdirSync(directory, { recursive: true, mode: 0o700 });
   if (created) syncDirectory(dirname(created));

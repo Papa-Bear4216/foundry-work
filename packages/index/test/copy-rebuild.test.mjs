@@ -171,7 +171,7 @@ test('in place: a failed and an interrupted rebuild leave the copy byte-identica
   const result = rebuildIndex(fixture.options);
   assert.equal(result.copy.recordsChecked, 4);
   assert.deepEqual(tree(fixture.drive), before);
-  // The staged key of the interrupted run is resumed, so exactly one index key is active.
+  // Fix r2 (M2, m8): the rerun resets the interrupted run's useless files and starts from a fresh throwaway keyring.
   assert.deepEqual(indexKeyringKinds(fixture).kinds.filter(kind => kind === 'index:active').length, 1);
 });
 
@@ -351,4 +351,15 @@ test('fix r2 m8: a working index (unmarked catalog) or a non-empty folder is ref
   assert.equal(result.copy.recordsChecked, 4);
   assert.notDeepEqual(readFileSync(fixture.indexKeyring), firstRing, 'a new throwaway keyring');
   assert.deepEqual(indexKeyringKinds(fixture), { kinds: ['index:active'] });
+  // Only the store's own files are reset: a marked folder with any other entry is refused, and that entry stays.
+  const extra = join(fixture.options.directory, 'TEST-ONLY-notes.txt');
+  writeFileSync(extra, 'TEST ONLY');
+  const listed = readdirSync(fixture.options.directory).sort();
+  assert.throws(() => rebuildIndex(fixture.options), { code: 'CONFIG' });
+  assert.deepEqual(readdirSync(fixture.options.directory).sort(), listed);
+  assert.equal(readFileSync(extra, 'utf8'), 'TEST ONLY');
+  // The index keyring may not sit inside the index folder (a reset would meet it there).
+  const nestedRing = { ...fixture.options, directory: join(fixture.staging, 'fresh'),
+    secondCopy: { ...fixture.options.secondCopy, indexKeyring: join(fixture.staging, 'fresh', 'k.json') } };
+  assert.throws(() => rebuildIndex(nestedRing), { code: 'CONFIG' });
 });
