@@ -144,7 +144,7 @@ describe('foundry check & wizard CLI (W8, A-59; fix r1 B3, B5, M7, M8, M9, M12)'
       '41 22 0:44 / /mnt/my\\040drive rw - btrfs /dev/sdc rw',
       '42 22 253:0 / /mnt/usbx rw - xfs /dev/mapper/x rw',
     ].join('\n');
-    assert.deepEqual(mountFor('/home/user/foundry', mountinfo), { fileSystem: 'ext4', device: '8:2' });
+    assert.deepEqual(mountFor('/srv/data/foundry', mountinfo), { fileSystem: 'ext4', device: '8:2' });
     assert.deepEqual(mountFor('/mnt/usb/foundry', mountinfo), { fileSystem: 'vfat', device: '8:17' });
     assert.deepEqual(mountFor('/mnt/usbx/foundry', mountinfo), { fileSystem: 'xfs', device: '253:0' }, 'not /mnt/usb');
     assert.deepEqual(mountFor('/mnt/my drive/f', mountinfo), { fileSystem: 'btrfs', device: '0:44' });

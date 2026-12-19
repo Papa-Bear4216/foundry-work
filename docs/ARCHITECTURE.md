@@ -529,7 +529,7 @@ relies on the platform for protection of any copies left by the filesystem.
 
 ### 5.6 Unlocking without a daemon
 
-There is no background agent process holding keys; the one exception is the loopback setup wizard while it is open (A-60: holds the passphrase in one unpooled `Buffer`, wiped on close, exit, Ctrl+C, or 15 minutes without a user step action; a program running as the user can read process memory while it is open). A `KeyCache` port offers three behaviours:
+There is no background agent process holding keys; the one exception is the loopback setup wizard while it is open (A-60: holds the passphrase in one unpooled `Buffer`, wiped at once when the page's close beacon arrives, on exit, Ctrl+C, or 15 minutes without a user step action; a program running as the user can read process memory while it is open). A `KeyCache` port offers three behaviours:
 
 | Adapter | Behaviour |
 |---|---|
@@ -847,7 +847,7 @@ from the process's own peak-usage counter. A ceiling may be raised only by a rec
 | Any command that runs the passphrase KDF | 256 MiB | scrypt needs about 128 MiB for under two seconds (applies to `init`, `vault reset-passphrase`, and any passphrase-unlocked command including `search`) |
 | `import` | 256 MiB | Independent of archive size |
 | `search` (recovery key / no passphrase KDF) | 192 MiB | Full text; vectors scanned in batches (passphrase-unlocked `search` falls under the 256 MiB passphrase-KDF row above; see A-39) |
-| Wizard server | 192 MiB | Exits when the wizard closes; measured at or under 128 MiB so a 256 MiB child stays within the 384 MiB tree ceiling (`foundry check` falls under the 128 MiB keyless `vault verify` row, A-59; measured 2026-12-18 on Windows: wizard 54.5 MiB, check 48.9 MiB) |
+| Wizard server | 192 MiB | Exits when the wizard closes; measured at or under 128 MiB so a 256 MiB child stays within the 384 MiB tree ceiling (`foundry check` falls under the 128 MiB keyless `vault verify` row, A-59). The wizard's own peak is read inside the process; its tree is the wizard plus one step child plus that child's helper. Measured 2026-12-18 on Windows: wizard own 54.7 MiB, `check` 49.1 MiB, its PowerShell helper 191.7 MiB, tree 295.5 MiB of 384 MiB |
 | Mode A receiver | 96 MiB | |
 
 How it is measured: the operating system's own peak counter for the process (peak working
@@ -880,7 +880,8 @@ that exits after an idle timeout and the default browser opened by `foundry wiza
 
 Network exposure in v1 is zero listening ports except the loopback wizard, which binds
 `127.0.0.1` on a random port, exchanges a one-time token for an `HttpOnly` `SameSite=Strict`
-cookie, enforces `Host` and `Origin` on POST with no CORS, and serves a fixed endpoint list (A-59, A-60).
+cookie named for its port, enforces `Host` and `Origin` on POST with no CORS, serves the page with
+`Referrer-Policy: same-origin` (everything else `no-referrer`), and serves a fixed endpoint list (A-59, A-60).
 
 ## 11. Relationship map and stable layout
 
