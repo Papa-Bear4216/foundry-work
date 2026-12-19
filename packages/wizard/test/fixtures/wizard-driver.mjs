@@ -3,10 +3,18 @@
 // and its files, heartbeat, step 1 with its `foundry check` child, close beacon). The HTTP client is counted in the
 // measured peak, so the number is an upper bound for the wizard server alone. On failure it writes DRIVER_FAILED to
 // stderr; the wizard then ends at its --timeout.
+// Fix r1 B6: the wizard's OWN peak comes from inside the process: at exit the driver writes
+// `WIZARD_OWN_PEAK_KIB=<process.resourceUsage().maxRSS>` to stderr (this process only, never its children; on Linux
+// wait4 would fold a reaped child's peak into the number).
 import { Buffer } from 'node:buffer';
 import { randomBytes } from 'node:crypto';
+import { writeSync } from 'node:fs';
 import { request } from 'node:http';
 import process from 'node:process';
+
+process.on('exit', () => {
+  writeSync(2, `WIZARD_OWN_PEAK_KIB=${process.resourceUsage().maxRSS}\n`);
+});
 
 function http(port, method, path, headers, body = '') {
   return new Promise((resolveReq, rejectReq) => {

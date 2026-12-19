@@ -172,15 +172,15 @@ function quoteWinArg(arg) {
 }
 
 /**
- * Run `foundry` (via `bin/foundry.mjs`) and measure the entire process's OS peak RSS at exit.
+ * Run any program (fixed arguments, no shell) and measure its OS peak RSS at exit: Windows GetProcessMemoryInfo of
+ * that process; Linux wait4 (which also covers its reaped descendants). The environment is the clean one plus `env`.
  */
-export function measureCliPeakRss(argv, { cwd = process.cwd(), stdin = '', env = {}, extraNodeArgs = [], timeoutMs = DEFAULT_TIMEOUT_MS } = {}) {
+export function measureProgramPeakRss(program, args, { cwd = process.cwd(), stdin = '', env = {}, timeoutMs = DEFAULT_TIMEOUT_MS } = {}) {
   const childEnv = cleanChildEnv(env);
-  const allArgs = [...extraNodeArgs, BIN, ...argv];
   const spec = JSON.stringify({
-    node: process.execPath,
-    args: allArgs,
-    arguments: allArgs.map(quoteWinArg).join(' '),
+    node: program,
+    args,
+    arguments: args.map(quoteWinArg).join(' '),
     cwd,
     env: childEnv,
     timeoutMs,
@@ -197,4 +197,11 @@ export function measureCliPeakRss(argv, { cwd = process.cwd(), stdin = '', env =
   const result = JSON.parse(measured.stdout);
   assert.ok(Number.isFinite(result.externalPeakKiB) && result.externalPeakKiB > 0, 'invalid externalPeakKiB');
   return { ...result, wallMs };
+}
+
+/**
+ * Run `foundry` (via `bin/foundry.mjs`) and measure the entire process's OS peak RSS at exit.
+ */
+export function measureCliPeakRss(argv, { extraNodeArgs = [], ...options } = {}) {
+  return measureProgramPeakRss(process.execPath, [...extraNodeArgs, BIN, ...argv], options);
 }
