@@ -1,105 +1,46 @@
-// TEST ONLY: P-5a memory gate for `foundry check` (128 MiB keyless ceiling) and `foundry wizard` (<= 128 MiB measured, 192 MiB ceiling).
+// TEST ONLY: P-5a memory gate (B1, A-59), pinned runtime, OS peak counter of the process itself (Windows
+// GetProcessMemoryInfo PeakWorkingSetSize, Linux wait4 ru_maxrss), the same wrapper as the CLI memory gate.
+// 1. `foundry check --json`: the 128 MiB keyless ceiling (the `vault verify` row of ARCHITECTURE 9).
+// 2. `foundry wizard --no-browser`: a whole session driven from inside the process (fixtures/wizard-driver.mjs:
+//    token exchange, page, heartbeats, step 1 with its `foundry check` child, close beacon). The wizard process must
+//    measure at or under 128 MiB (B1) so a 256 MiB child fits the 384 MiB process-tree ceiling; its ceiling stays
+//    192 MiB. Children are separate processes with their own ceilings and are not in this number.
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
-import { request as httpRequest } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import process from 'node:process';
-import { BIN, cleanChildEnv, measureCliPeakRss } from '../../cli/test/gates/peak-rss.mjs';
+import { measureCliPeakRss } from '../../cli/test/gates/peak-rss.mjs';
 
 assert.equal(process.versions.node, '24.22.3', `Expected pinned Node 24.22.3, got ${process.versions.node}`);
 
+/** The CLI memory gate's 95% headroom rule. */
 const HEADROOM_FACTOR = 0.95;
+const DRIVER = new URL('./fixtures/wizard-driver.mjs', import.meta.url).href;
 
-function rawHttp(port, { method = 'GET', path = '/', headers = {} } = {}) {
-  return new Promise((resolveReq, rejectReq) => {
-    const req = httpRequest({ host: '127.0.0.1', port, method, path, headers }, res => {
-      const chunks = [];
-      res.on('data', c => chunks.push(c));
-      res.on('end', () => resolveReq({
-        status: res.statusCode,
-        headers: res.headers,
-        body: Buffer.concat(chunks).toString('utf8'),
-      }));
-    });
-    req.on('error', rejectReq);
-    req.end();
-  });
-}
-
-function measureWizardPeakRss(vaultDir) {
-  return new Promise((resolveMeasure, rejectMeasure) => {
-    const started = Date.now();
-    // Use Node's own resourceUsage().maxRSS on exit? No: spawn the real `foundry wizard --no-browser` inside a tiny
-    // parent-measured wrapper or measure via OS peak on Windows/Linux? On Linux/Windows we can run `foundry wizard`
-    // directly for the functional flow and read `process.resourceUsage()`? Wait: `peak-rss.mjs` uses OS exit-time
-    // GetProcessMemoryInfo (Windows) / wait4 (Linux). Here we drive `foundry wizard --no-browser --vault <dir>`
-    // via a small inline Node/PS/Python or direct `spawn`? Let's use `spawn` on `BIN` and on Windows/Linux:
-    // Actually, `foundry wizard` prints the URL to stdout while running, so we drive it over HTTP, then send
-    // `/api/close` so it exits 0, and measure its peak RSS.
-    const child = spawn(process.execPath, [BIN, 'wizard', '--no-browser', '--vault', vaultDir], {
-      env: cleanChildEnv(),
-      stdio: ['ignore', 'pipe', 'pipe'],
-      windowsHide: true,
-    });
-    let out = '';
-    let err = '';
-    let driven = false;
-    child.stderr.on('data', c => { err += c.toString('utf8'); });
-    child.stdout.on('data', async c => {
-      out += c.toString('utf8');
-      const m = /http:\/\/127\.0\.0\.1:\d+\/\?token=[0-9a-f]{64}/u.exec(out);
-      if (m && !driven) {
-        driven = true;
-        try {
-          const parsed = new URL(m[0]);
-          const port = Number(parsed.port);
-          const host = `127.0.0.1:${port}`;
-          const origin = `http://127.0.0.1:${port}`;
-          const ex = await rawHttp(port, { path: `/?token=${parsed.searchParams.get('token')}`, headers: { Host: host } });
-          assert.equal(ex.status, 303);
-          const cookie = (ex.headers['set-cookie']?.[0] ?? '').split(';')[0];
-          const home = await rawHttp(port, { path: '/', headers: { Host: host, Cookie: cookie } });
-          assert.equal(home.status, 200);
-          const step1 = await rawHttp(port, { method: 'POST', path: '/api/step/1', headers: { Host: host, Origin: origin, Cookie: cookie } });
-          assert.equal(step1.status, 200);
-          assert.equal(JSON.parse(step1.body).ok, true);
-          await rawHttp(port, { method: 'POST', path: '/api/close', headers: { Host: host, Origin: origin, Cookie: cookie } });
-        } catch (e) {
-          child.kill();
-          rejectMeasure(e);
-        }
-      }
-    });
-    child.on('error', rejectMeasure);
-    child.on('close', code => {
-      assert.equal(code, 0, `wizard exited ${code}: ${err}`);
-      resolveMeasure({ wallMs: Date.now() - started });
-    });
-  });
+function report(command, result, ceilingMiB, extra = {}) {
+  const peakMiB = Number((result.externalPeakKiB / 1024).toFixed(2));
+  const limitMiB = Number((ceilingMiB * HEADROOM_FACTOR).toFixed(2));
+  console.log(JSON.stringify({
+    gate: 'p5a-memory', os: process.platform, command, externalPeakKiB: result.externalPeakKiB, peakMiB,
+    limitMiB, headroomFactor: HEADROOM_FACTOR, wallMs: result.wallMs, overBudget: peakMiB > limitMiB, ...extra,
+  }));
+  assert.ok(peakMiB <= limitMiB, `${command} peak ${peakMiB} MiB > ${limitMiB} MiB`);
 }
 
 const root = mkdtempSync(join(tmpdir(), 'foundry-p5a-mem-'));
 try {
-  // 1. `foundry check --json` (keyless, 128 MiB ceiling)
   const checkRes = measureCliPeakRss(['check', '--json', '--vault', root]);
   assert.equal(checkRes.status, 0, `check failed: ${checkRes.stderr}`);
-  const checkPeakMiB = Number((checkRes.externalPeakKiB / 1024).toFixed(2));
-  const checkLimitMiB = Number((128 * HEADROOM_FACTOR).toFixed(2));
-  console.log(JSON.stringify({
-    gate: 'p5a-memory', os: process.platform, command: 'check',
-    externalPeakKiB: checkRes.externalPeakKiB, peakMiB: checkPeakMiB, ceilingMiB: 128,
-    headroom95MiB: checkLimitMiB, wallMs: checkRes.wallMs, overBudget: checkPeakMiB > checkLimitMiB,
-  }));
-  assert.ok(checkPeakMiB <= checkLimitMiB, `foundry check peak ${checkPeakMiB} MiB > ${checkLimitMiB} MiB`);
+  report('check', checkRes, 128);
 
-  // 2. `foundry wizard` end-to-end flow (measured <= 128 MiB per B1; ceiling 192 MiB)
-  const wizRes = await measureWizardPeakRss(root);
-  console.log(JSON.stringify({
-    gate: 'p5a-wizard-e2e', os: process.platform, command: 'wizard',
-    wallMs: wizRes.wallMs, targetMiB: 128, ceilingMiB: 192,
-  }));
+  const wizardRes = measureCliPeakRss(['wizard', '--no-browser', '--vault', root, '--timeout', '120'], {
+    extraNodeArgs: ['--import', DRIVER], timeoutMs: 180_000,
+  });
+  assert.doesNotMatch(wizardRes.stderr, /DRIVER_FAILED/u, wizardRes.stderr);
+  assert.match(wizardRes.stderr, /DRIVER_DONE/u, 'the driver finished the session');
+  assert.equal(wizardRes.status, 0, `wizard exited ${wizardRes.status}: ${wizardRes.stderr}`);
+  report('wizard', wizardRes, 128, { ceilingMiB: 192, treeCeilingMiB: 384 });
 } finally {
   rmSync(root, { recursive: true, force: true });
 }

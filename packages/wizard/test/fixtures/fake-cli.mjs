@@ -1,17 +1,16 @@
+// TEST ONLY: a stand-in for `bin/foundry.mjs`. ChildRunner passes a fixed argument list, so the behaviour is chosen by
+// the environment: FAKE_CLI_MODE (ok | sleep | echo-stdin-len | bad-json | fail), FAKE_CLI_MS (sleep length) and
+// FAKE_CLI_PID_FILE (this process writes its pid there first).
+import { Buffer } from 'node:buffer';
 import { writeFileSync } from 'node:fs';
 import process from 'node:process';
 
 const args = process.argv.slice(2);
-const modeArg = args.find(a => a.startsWith('--mode='));
-const mode = modeArg ? modeArg.slice('--mode='.length) : 'ok';
-const pidFileArg = args.find(a => a.startsWith('--pid-file='));
-if (pidFileArg) {
-  writeFileSync(pidFileArg.slice('--pid-file='.length), String(process.pid), 'utf8');
-}
+const mode = process.env.FAKE_CLI_MODE ?? 'ok';
+if (process.env.FAKE_CLI_PID_FILE) writeFileSync(process.env.FAKE_CLI_PID_FILE, String(process.pid), 'utf8');
 
 if (mode === 'sleep') {
-  const msArg = args.find(a => a.startsWith('--ms='));
-  const ms = msArg ? Number(msArg.slice('--ms='.length)) : 5000;
+  const ms = Number(process.env.FAKE_CLI_MS ?? '5000');
   setTimeout(() => {
     process.stdout.write(JSON.stringify({ ok: true, slept: ms }) + '\n');
     process.exit(0);
@@ -23,6 +22,7 @@ if (mode === 'sleep') {
     const buf = Buffer.concat(chunks);
     const len = buf.length;
     buf.fill(0);
+    for (const chunk of chunks) chunk.fill(0);
     process.stdout.write(JSON.stringify({ ok: true, stdinLen: len, argv: args }) + '\n');
     process.exit(0);
   });
@@ -31,7 +31,7 @@ if (mode === 'sleep') {
   process.stderr.write('first stderr line\nfinal error line\n');
   process.exit(2);
 } else if (mode === 'fail') {
-  process.stderr.write('foundry: TEST_FAIL: failed on purpose\n');
+  process.stderr.write('foundry: failed on purpose [TEST_FAIL]\n');
   process.exit(2);
 } else {
   process.stdout.write(JSON.stringify({ ok: true, argv: args }) + '\n');

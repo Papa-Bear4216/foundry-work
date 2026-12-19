@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { request as httpRequest } from 'node:http';
 import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { connect } from 'node:net';
+import { networkInterfaces, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -116,6 +117,50 @@ describe('Wizard HTTP security & opener (W2, B1, B2)', () => {
       assert.equal(step1Json.ok, true);
       assert.ok(typeof step1Json.check?.ram?.totalBytes === 'number');
       assert.ok(typeof step1Json.check?.cpu?.cores === 'number');
+    } finally {
+      await handle.close('closed');
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('is unreachable on a non-loopback address and never puts the held secret in a response', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'foundry-wiz-sec2-'));
+    const marker = 'TEST-ONLY-WIZARD-SECRET-MARKER';
+    const handle = await startWizard({ cliEntry: REAL_CLI, vault: dir, closeGraceMs: 20 });
+    try {
+      handle.passphrase.set(Buffer.from(marker, 'utf8'));
+      const parsed = new URL(handle.url);
+      const port = Number(parsed.port);
+
+      // Non-loopback: every non-internal IPv4 address of this machine refuses the port (the server binds 127.0.0.1).
+      const outside = Object.values(networkInterfaces()).flat()
+        .filter(entry => entry !== undefined && entry.family === 'IPv4' && entry['internal'] !== true)
+        .map(entry => entry.address);
+      for (const address of outside) {
+        const reached = await new Promise(resolveTry => {
+          const socket = connect({ host: address, port, timeout: 1000 });
+          socket.once('connect', () => { socket.destroy(); resolveTry(true); });
+          socket.once('timeout', () => { socket.destroy(); resolveTry(false); });
+          socket.once('error', () => resolveTry(false));
+        });
+        assert.equal(reached, false, 'the wizard port must not answer on a non-loopback address');
+      }
+
+      // Every endpoint, valid or not: no response (status line, headers or body) holds the secret.
+      const host = `127.0.0.1:${port}`;
+      const origin = `http://127.0.0.1:${port}`;
+      const seen = [];
+      const record = res => { seen.push(JSON.stringify(res.headers) + res.body); return res; };
+      const ex = record(await rawHttp(port, { path: `/?token=${parsed.searchParams.get('token')}`, headers: { Host: host } }));
+      const cookie = (ex.headers['set-cookie']?.[0] ?? '').split(';')[0];
+      for (const [method, path] of [['GET', '/'], ['GET', '/wizard.js'], ['GET', '/wizard.css'], ['GET', '/nope'],
+        ['POST', '/api/heartbeat'], ['POST', '/api/step/1'], ['POST', '/api/unknown']]) {
+        record(await rawHttp(port, { method, path, headers: { Host: host, Origin: origin, Cookie: cookie }, body: marker }));
+      }
+      record(await rawHttp(port, { method: 'POST', path: '/api/heartbeat', headers: { Host: host, Origin: 'http://x', Cookie: cookie }, body: marker }));
+      assert.equal(handle.passphrase.has(), true);
+      assert.equal(seen.some(text => text.includes(marker)), false, 'no response may hold the secret');
+      assert.equal(handle.url.includes(marker), false);
     } finally {
       await handle.close('closed');
       rmSync(dir, { recursive: true, force: true });

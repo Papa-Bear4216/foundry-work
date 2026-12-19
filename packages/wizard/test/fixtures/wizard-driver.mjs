@@ -1,0 +1,58 @@
+// TEST ONLY: `--import` preload for the wizard memory gate. It runs INSIDE the measured `foundry wizard` process: it
+// watches stdout for the printed address, then drives a whole session over loopback HTTP (token exchange, the page
+// and its files, heartbeat, step 1 with its `foundry check` child, close beacon). The HTTP client is counted in the
+// measured peak, so the number is an upper bound for the wizard server alone. On failure it writes DRIVER_FAILED to
+// stderr; the wizard then ends at its --timeout.
+import { Buffer } from 'node:buffer';
+import { request } from 'node:http';
+import process from 'node:process';
+
+function http(port, method, path, headers) {
+  return new Promise((resolveReq, rejectReq) => {
+    const req = request({ host: '127.0.0.1', port, method, path, headers, agent: false }, res => {
+      const chunks = [];
+      res.on('data', c => chunks.push(c));
+      res.on('end', () => resolveReq({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks).toString('utf8') }));
+    });
+    req.on('error', rejectReq);
+    req.end();
+  });
+}
+
+async function drive(url) {
+  const parsed = new URL(url);
+  const port = Number(parsed.port);
+  const host = `127.0.0.1:${port}`;
+  const origin = `http://127.0.0.1:${port}`;
+  const ex = await http(port, 'GET', `/?token=${parsed.searchParams.get('token')}`, { Host: host });
+  if (ex.status !== 303) throw new Error(`exchange ${ex.status}`);
+  const cookie = (ex.headers['set-cookie']?.[0] ?? '').split(';')[0];
+  for (const path of ['/', '/wizard.css', '/wizard.js']) {
+    const res = await http(port, 'GET', path, { Host: host, Cookie: cookie });
+    if (res.status !== 200) throw new Error(`${path} ${res.status}`);
+  }
+  const post = path => http(port, 'POST', path, { Host: host, Origin: origin, Cookie: cookie });
+  if ((await post('/api/heartbeat')).status !== 204) throw new Error('heartbeat');
+  const step1 = await post('/api/step/1');
+  if (step1.status !== 200 || JSON.parse(step1.body).ok !== true) throw new Error('step 1');
+  if ((await post('/api/heartbeat')).status !== 204) throw new Error('heartbeat 2');
+  await post('/api/close');
+  process.stderr.write('DRIVER_DONE\n');
+}
+
+const write = process.stdout.write.bind(process.stdout);
+let seen = '';
+let started = false;
+process.stdout.write = (chunk, ...rest) => {
+  if (!started) {
+    seen += String(chunk);
+    const match = /http:\/\/127\.0\.0\.1:[0-9]+\/\?token=[0-9a-f]{64}/u.exec(seen);
+    if (match) {
+      started = true;
+      setImmediate(() => {
+        drive(match[0]).catch(error => { process.stderr.write(`DRIVER_FAILED ${error.message}\n`); });
+      });
+    }
+  }
+  return write(chunk, ...rest);
+};

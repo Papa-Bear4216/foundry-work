@@ -38,6 +38,8 @@ describe('Loopback-only offline test gate (W2)', () => {
         ['fetch', "await fetch('http://127.0.0.1:1');"],
         ['net.connect', "import net from 'node:net'; net.connect(1, '127.0.0.1');"],
         ['dns.lookup', "import dns from 'node:dns'; dns.lookup('example.com', () => {});"],
+        ['socket-connect', "import net from 'node:net'; new net.Socket().connect(80, '192.0.2.1');"],
+        ['socket-connect-options', "import net from 'node:net'; new net.Socket().connect({ port: 80, host: '192.0.2.1' });"],
       ]) {
         const res = spawnSync(process.execPath, ['--import', PRELOAD_URL, '--input-type=module', '-e', code], {
           encoding: 'utf8',

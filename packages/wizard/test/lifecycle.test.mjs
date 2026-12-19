@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { Buffer } from 'node:buffer';
 import { spawn } from 'node:child_process';
 import { request as httpRequest } from 'node:http';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import process from 'node:process';
@@ -63,7 +63,7 @@ describe('Wizard lifecycle (B3, W3)', () => {
     }
   });
 
-  it('stops on heartbeat timeout, but never while a child runs, and heartbeats do not extend passphrase idle', async () => {
+  it('stops on heartbeat timeout when idle, and heartbeats do not extend the passphrase idle limit', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'foundry-wiz-hb-'));
     const handle = await startWizard({
       cliEntry: FAKE_CLI, vault: dir, heartbeatTimeoutMs: 120, idleWipeMs: 90, closeGraceMs: 20,
@@ -89,6 +89,28 @@ describe('Wizard lifecycle (B3, W3)', () => {
     }
   });
 
+  it('never stops on a heartbeat timeout while a child runs; stops once it has ended', async () => {
+    const handle = await startWizard({
+      cliEntry: FAKE_CLI, heartbeatTimeoutMs: 60, closeGraceMs: 20,
+      env: { ...process.env, FAKE_CLI_MODE: 'sleep', FAKE_CLI_MS: '700' },
+    });
+    try {
+      let stoppedAt = 0;
+      void handle.closed.then(() => { stoppedAt = Date.now(); });
+      const started = Date.now();
+      const run = handle.children.run({ command: 'check' });
+      await new Promise(r => setTimeout(r, 400));
+      assert.equal(stoppedAt, 0, 'the heartbeat timeout passed, but a child runs: the server must stay up');
+      assert.equal(handle.children.running, 1);
+      const result = await run;
+      assert.equal(result.code, 0, 'the child ran to its end (not killed)');
+      assert.equal(await handle.closed, 'heartbeat');
+      assert.ok(stoppedAt - started >= 650, 'the server stopped only after the child ended');
+    } finally {
+      await handle.close('closed');
+    }
+  });
+
   it('stops on wall-clock timeout and SIGINT kills running children', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'foundry-wiz-wall-'));
     const handle = await startWizard({ cliEntry: REAL_CLI, vault: dir, wallClockMs: 80, closeGraceMs: 20 });
@@ -100,11 +122,19 @@ describe('Wizard lifecycle (B3, W3)', () => {
       rmSync(dir, { recursive: true, force: true });
     }
 
-    // SIGINT in a child process with handleSignals: true
+    // SIGINT in a separate process with handleSignals: true, while a wizard child (a fake CLI) sleeps.
+    const pidDir = mkdtempSync(join(tmpdir(), 'foundry-wiz-sigint-'));
+    const pidFile = join(pidDir, 'child.pid');
     const child = spawn(process.execPath, [
       '--input-type=module', '-e',
-      `import { startWizard } from ${JSON.stringify(new URL('../dist/server.js', import.meta.url).href)};
-       const h = await startWizard({ cliEntry: ${JSON.stringify(FAKE_CLI)}, handleSignals: true, closeGraceMs: 20 });
+      `import { existsSync, readFileSync } from 'node:fs';
+       import { startWizard } from ${JSON.stringify(new URL('../dist/server.js', import.meta.url).href)};
+       const h = await startWizard({ cliEntry: ${JSON.stringify(FAKE_CLI)}, handleSignals: true, closeGraceMs: 20,
+         env: { ...process.env, FAKE_CLI_MODE: 'sleep', FAKE_CLI_MS: '60000', FAKE_CLI_PID_FILE: ${JSON.stringify(pidFile)} } });
+       void h.children.run({ command: 'check' });
+       while (!existsSync(${JSON.stringify(pidFile)}) || readFileSync(${JSON.stringify(pidFile)}, 'utf8') === '') {
+         await new Promise(r => setTimeout(r, 20));
+       }
        process.stdout.write('READY\\n');
        if (process.platform === 'win32') setTimeout(() => process.emit('SIGINT', 'SIGINT'), 30);
        const r = await h.closed;
@@ -126,5 +156,13 @@ describe('Wizard lifecycle (B3, W3)', () => {
     const code = await new Promise(resolveExit => child.on('close', resolveExit));
     assert.equal(code, 0);
     assert.match(out, /REASON:interrupted/u);
+    const grandchild = Number(readFileSync(pidFile, 'utf8'));
+    const deadline = Date.now() + 10_000;
+    let alive = true;
+    while (alive && Date.now() < deadline) {
+      try { process.kill(grandchild, 0); await new Promise(r => setTimeout(r, 20)); } catch { alive = false; }
+    }
+    assert.equal(alive, false, 'Ctrl+C must kill the running child');
+    rmSync(pidDir, { recursive: true, force: true });
   });
 });

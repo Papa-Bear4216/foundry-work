@@ -70,6 +70,17 @@ if (allowLoopback) {
     if (!isLoopbackListenArgs(args)) block('net.Server.listen:non-loopback');
     return origNetListen.apply(this, args);
   };
+  // With net.Socket left in place for the server's own connections, an outbound connect is guarded too: only
+  // 127.0.0.1 is allowed.
+  const origConnect = netMod.Socket.prototype.connect;
+  netMod.Socket.prototype.connect = function guardedLoopbackConnect(...args) {
+    const first = args[0];
+    const host = typeof first === 'object' && first !== null ? first.host : args[1];
+    if (host !== '127.0.0.1' || (typeof first === 'object' && first !== null && first.path !== undefined)) {
+      block('net.Socket.connect:non-loopback');
+    }
+    return origConnect.apply(this, args);
+  };
   const httpMod = require('node:http');
   if (Object.hasOwn(httpMod.Server.prototype, 'listen')) {
     const origHttpListen = httpMod.Server.prototype.listen;

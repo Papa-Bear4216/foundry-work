@@ -49,7 +49,7 @@ One repository, one workspace. Runtime target: Node.js 24 LTS or newer (pinned i
 | `packages/importers` | Archive reader and per-source importers and derivers | `vault`, `index` |
 | `packages/profiles` | Profiles, collections, consent, sensitivity rules | `vault` |
 | `packages/cli` | The `foundry` command | all of the above |
-| `packages/wizard` | Loopback web UI: static assets plus a server that lives only while open (zero runtime deps; spawns `foundry` CLI per A-59) | `cli` internals |
+| `packages/wizard` | Loopback web UI: static assets plus a server that lives only while open (zero runtime deps; spawns `foundry` CLI per A-59) | Nothing in this repo: it runs the `cli` as a child process, and `cli` starts it (A-59) |
 
 Dependency policy: `vault` and `facts-ledger` have zero runtime npm dependencies. Every
 other runtime dependency needs a line in `docs/DEPENDENCIES.md` (name, license, why it
@@ -847,7 +847,7 @@ from the process's own peak-usage counter. A ceiling may be raised only by a rec
 | Any command that runs the passphrase KDF | 256 MiB | scrypt needs about 128 MiB for under two seconds (applies to `init`, `vault reset-passphrase`, and any passphrase-unlocked command including `search`) |
 | `import` | 256 MiB | Independent of archive size |
 | `search` (recovery key / no passphrase KDF) | 192 MiB | Full text; vectors scanned in batches (passphrase-unlocked `search` falls under the 256 MiB passphrase-KDF row above; see A-39) |
-| Wizard server | 192 MiB | Exits when the wizard closes; measured at or under 128 MiB so a 256 MiB child stays within the 384 MiB tree ceiling (`foundry check` falls under the 128 MiB keyless ceiling, A-59) |
+| Wizard server | 192 MiB | Exits when the wizard closes; measured at or under 128 MiB so a 256 MiB child stays within the 384 MiB tree ceiling (`foundry check` falls under the 128 MiB keyless `vault verify` row, A-59; measured 2026-12-18 on Windows: wizard 54.5 MiB, check 48.9 MiB) |
 | Mode A receiver | 96 MiB | |
 
 How it is measured: the operating system's own peak counter for the process (peak working
