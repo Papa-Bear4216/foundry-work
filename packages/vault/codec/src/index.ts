@@ -5,7 +5,8 @@ export type { RecordFields } from './record.ts';
 export { GENESIS_HASH, decodeManifest, decodeVaultMetadata, encodeManifest, signingPublicKey, verifySegment } from './manifest.ts';
 export type { ChainPosition, Manifest, ManifestFile } from './manifest.ts';
 export {
-  blobId, collectionIdKey, compareKeyrings, createUnlockSession, decodeKeyring, encodeKeyring, tombstoneKey, UnlockSession,
+  blobId, collectionIdKey, compareKeyrings, createUnlockSession, decodeKeyring, encodeKeyring, isIndexOnlyKeyring, tombstoneKey,
+  UnlockSession,
 } from './keyring.ts';
 export type { KdfParallelism, KeyringComparison, Unlock, VaultCredential } from './keyring.ts';
 export {
@@ -29,6 +30,8 @@ export type {
 } from './vault-replay.ts';
 export { retireIndexKey, stageIndexKey, writeIndexKeyring } from './index-keys.ts';
 export { insideCopy } from './copy-path.ts';
+// P-4a fix r2 (m5): the bounded VAULT.json read, for an index rebuild that reads a second copy in place.
+export { metadata as readVaultMetadata } from './vault-directory.ts';
 export {
   assertErasable, beginCollectionRekey, collectionGenerations, collectionKeyId, destroyErasureKeys, ensureCollectionKeys,
   EraseNotAllowedError, erasureEventKeyId, erasureKeyIds, finishCollectionRekey, OWNER_PROFILE_LABEL, SYSTEM_COLLECTION_NAME,

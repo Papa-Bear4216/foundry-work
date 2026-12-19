@@ -2,13 +2,13 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import {
-  chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempDisposableSync, readdirSync, readFileSync, symlinkSync,
-  writeFileSync,
+  chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempDisposableSync, readdirSync, readFileSync, renameSync,
+  symlinkSync, writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { decodeKeyring, writeIndexKeyring } from 'vault';
+import { decodeKeyring, unlockVault, writeIndexKeyring } from 'vault';
 import { initSecondCopy, inspectSecondCopyRead, openSecondCopySession, readSecondCopyKeyring } from 'vault/second-copy';
 import {
   assertKeyringNotOlder, openItemKeyLookup, readProvenIndexGeneration, rebuildIndex, rebuildIndexUnlessCurrent, searchIndex,
@@ -89,9 +89,9 @@ function setup(t, { erase = false } = {}) {
   const staging = join(temp.path, 'staging');
   mkdirSync(staging);
   const indexKeyring = join(staging, 'index-keyring.json');
-  // Fix r1 (B6): ONE snapshot of the copy's keyring; the throwaway keyring and the rebuild use it.
+  // Fix r1 (B6): ONE snapshot of the copy's keyring. Fix r2 (M2): the rebuild writes its own throwaway keyring at
+  // `indexKeyring` under an ephemeral key; nothing is written there beforehand.
   const snapshot = readSecondCopyKeyring(drive);
-  writeIndexKeyring(drive, snapshot, indexKeyring, vault.vaultId, vault.credential);
   const checked = inspectSecondCopyRead(drive, { anchor: sealed.anchor });
   const options = {
     directory: join(staging, 'index'), vaultDirectory: drive, credential: vault.credential,
@@ -100,15 +100,9 @@ function setup(t, { erase = false } = {}) {
   return { temp, vault, drive, staging, indexKeyring, sealed, checked, snapshot, options };
 }
 
+/** The throwaway keyring's entries, read keylessly (fix r2 M2: no credential of this test opens it). */
 function indexKeyringKinds(fixture) {
-  const ring = JSON.parse(readFileSync(fixture.indexKeyring));
-  const unlocked = decodeKeyring(readFileSync(fixture.indexKeyring), fixture.vault.credential, fixture.vault.vaultId);
-  try {
-    return { kinds: ring.keys.map(entry => `${entry.kind}:${entry.state}`), unwrapped: unlocked.keys.size };
-  } finally {
-    unlocked.masterKey.fill(0);
-    for (const bytes of unlocked.keys.values()) bytes.fill(0);
-  }
+  return { kinds: JSON.parse(readFileSync(fixture.indexKeyring)).keys.map(entry => `${entry.kind}:${entry.state}`) };
 }
 
 /** Run `work` with TMP, TEMP and TMPDIR pointing at `folder` (fix r1 M10), then restore them. */
@@ -139,7 +133,16 @@ test('in place: the copy stays byte-identical, the throwaway keyring holds index
     activeKeysWithoutRecords: 2, keyringSha256: createHash('sha256').update(fixture.snapshot).digest('hex'),
   });
   assert.deepEqual(tree(fixture.drive), before, 'nothing written on the copy');
-  assert.deepEqual(indexKeyringKinds(fixture), { kinds: ['index:active'], unwrapped: 1 });
+  assert.deepEqual(indexKeyringKinds(fixture), { kinds: ['index:active'] });
+  // M2: its own master key under an ephemeral key: the copy's credential does not open it; salt and slots differ.
+  assert.throws(() => decodeKeyring(readFileSync(fixture.indexKeyring), fixture.vault.credential, fixture.vault.vaultId),
+    { code: 'AUTH' });
+  const ring = JSON.parse(readFileSync(fixture.indexKeyring));
+  for (const other of [JSON.parse(fixture.snapshot), JSON.parse(readFileSync(fixture.vault.keyring))]) {
+    assert.notEqual(ring.kdf.salt, other.kdf.salt);
+    assert.notEqual(ring.master.by_passphrase, other.master.by_passphrase);
+    assert.notEqual(ring.master.by_recovery, other.master.by_recovery);
+  }
   assert.ok(existsSync(join(fixture.options.directory, 'generations.sqlite')));
   // S10, M10: the marker is in no staging file and in nothing under the isolated temporary folder (recursive).
   assert.equal(holds(fixture.staging, MARKER), false);
@@ -181,7 +184,7 @@ test('A3 through the index: records under a key destroyed in the copy keyring ar
   assert.deepEqual(tree(fixture.drive), before);
 });
 
-test('the secondCopy option is for rebuildIndex only, and its index keyring must exist outside the copy', t => {
+test('the secondCopy option is for rebuildIndex only, and its index keyring must be outside the copy', t => {
   const fixture = setup(t);
   const before = tree(fixture.drive);
   for (const call of [
@@ -197,9 +200,6 @@ test('the secondCopy option is for rebuildIndex only, and its index keyring must
   const inside = { ...fixture.options, secondCopy: { ...fixture.options.secondCopy,
     indexKeyring: join(fixture.drive, 'keyring', 'keyring.json') } };
   assert.throws(() => rebuildIndex(inside), { code: 'CONFIG' });
-  const missing = { ...fixture.options, secondCopy: { ...fixture.options.secondCopy,
-    indexKeyring: join(fixture.staging, 'absent.json') } };
-  assert.throws(() => rebuildIndex(missing), { code: 'CONFIG' });
   assert.deepEqual(tree(fixture.drive), before);
 });
 
@@ -260,4 +260,95 @@ test('fix r1 B6: the rebuild uses the keyring snapshot; swapping the copy keyrin
   const result = rebuildIndex(fixture.options);
   assert.deepEqual([result.copy.recordsChecked, result.copy.keyringSha256],
     [4, createHash('sha256').update(fixture.snapshot).digest('hex')]);
+});
+
+test('fix r2 m6b: the B6 swap after a catalog exists: the next rebuild still uses only the snapshot', t => {
+  const fixture = setup(t);
+  rebuildIndex(fixture.options);
+  assert.ok(existsSync(join(fixture.options.directory, 'generations.sqlite')));
+  const path = join(fixture.drive, 'keyring', 'keyring.json');
+  chmodSync(path, 0o600);
+  writeFileSync(path, '{"TEST ONLY":"not a keyring"}');
+  const result = rebuildIndex(fixture.options);
+  assert.deepEqual([result.copy.recordsChecked, result.copy.keyringSha256],
+    [4, createHash('sha256').update(fixture.snapshot).digest('hex')]);
+});
+
+test('fix r2 m6a: an index-only keyring inside the copy, directly and through a link, is refused and left as it is', t => {
+  const fixture = setup(t);
+  // A scratch index-only keyring placed inside the copy (outside it, an earlier drill's leftover would be removed).
+  makeWritable(fixture.drive);
+  const scratch = join(fixture.drive, 'scratch');
+  mkdirSync(scratch);
+  const planted = join(scratch, 'index-keyring.json');
+  // Written with the working vault as the stand-in copy root, so the codec's own guard lets the plant through.
+  writeIndexKeyring(fixture.vault.directory, planted, fixture.vault.vaultId, Buffer.alloc(32, 7));
+  const before = tree(fixture.drive);
+  const direct = { ...fixture.options, secondCopy: { ...fixture.options.secondCopy, indexKeyring: planted } };
+  assert.throws(() => rebuildIndex(direct), { code: 'CONFIG' });
+  const link = join(fixture.temp.path, 'link-to-scratch');
+  let linked = true;
+  try {
+    symlinkSync(scratch, link, process.platform === 'win32' ? 'junction' : 'dir');
+  } catch (error) {
+    linked = false;
+    t.diagnostic(`link not created (${error.code}); the link case is skipped on this platform`);
+  }
+  if (linked) {
+    const through = { ...fixture.options, secondCopy: { ...fixture.options.secondCopy,
+      indexKeyring: join(link, 'index-keyring.json') } };
+    assert.throws(() => rebuildIndex(through), { code: 'CONFIG' });
+  }
+  assert.deepEqual(tree(fixture.drive), before, 'the planted keyring is neither removed nor written');
+});
+
+test('fix r2 m6a: the check before a stage refuses a keyring folder that became a link into the copy', t => {
+  const fixture = setup(t);
+  const folder = join(fixture.staging, 'kr');
+  mkdirSync(folder);
+  const steps = [];
+  const options = { ...fixture.options,
+    secondCopy: { ...fixture.options.secondCopy, indexKeyring: join(folder, 'index-keyring.json') },
+    indexKeyringCheckpoint: step => {
+      steps.push(step);
+      if (step !== 'stage') return;
+      renameSync(folder, `${folder}-moved`);
+      symlinkSync(join(fixture.drive, 'keyring'), folder, process.platform === 'win32' ? 'junction' : 'dir');
+    } };
+  const before = tree(fixture.drive);
+  assert.throws(() => rebuildIndex(options), { code: 'CONFIG' });
+  assert.deepEqual(steps, ['write', 'stage']);
+  assert.deepEqual(tree(fixture.drive), before);
+});
+
+test('fix r2 m7: a session credential is refused when secondCopy is set', t => {
+  const fixture = setup(t);
+  const session = unlockVault(fixture.vault.keyring, fixture.vault.vaultId, fixture.vault.credential);
+  try {
+    assert.throws(() => rebuildIndex({ ...fixture.options, credential: { session } }), { code: 'CONFIG' });
+  } finally {
+    session.dispose();
+  }
+  assert.equal(existsSync(fixture.options.directory), false);
+});
+
+test('fix r2 m8: a working index (unmarked catalog) or a non-empty folder is refused; a marked one is reset and rebuilt', t => {
+  const fixture = setup(t);
+  const workingIndex = join(fixture.staging, 'working-index');
+  rebuildIndex({ directory: workingIndex, vaultDirectory: fixture.vault.directory, credential: fixture.vault.credential });
+  const catalogBefore = tree(workingIndex);
+  assert.throws(() => rebuildIndex({ ...fixture.options, directory: workingIndex }), { code: 'CONFIG' });
+  assert.deepEqual(tree(workingIndex), catalogBefore, 'a working index is never touched');
+  const other = join(fixture.staging, 'other');
+  mkdirSync(other);
+  writeFileSync(join(other, 'TEST-ONLY.txt'), 'TEST ONLY');
+  assert.throws(() => rebuildIndex({ ...fixture.options, directory: other }), { code: 'CONFIG' });
+  assert.deepEqual(readdirSync(other), ['TEST-ONLY.txt']);
+  // A marked folder from an earlier copy-mode rebuild is reset: the rerun starts from one fresh index key.
+  rebuildIndex(fixture.options);
+  const firstRing = readFileSync(fixture.indexKeyring);
+  const result = rebuildIndex(fixture.options);
+  assert.equal(result.copy.recordsChecked, 4);
+  assert.notDeepEqual(readFileSync(fixture.indexKeyring), firstRing, 'a new throwaway keyring');
+  assert.deepEqual(indexKeyringKinds(fixture), { kinds: ['index:active'] });
 });

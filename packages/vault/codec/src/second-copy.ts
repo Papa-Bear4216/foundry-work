@@ -68,7 +68,7 @@ import type { UnlockedKeyring } from './record-file.ts';
 import {
   checkRootInventory, COPY_IDENTITY, COPY_IDENTITY_PENDING, COPY_SESSION, COPY_SESSION_PENDING, HEAD, HEAD_PENDING,
   headMatches, LOCK, makeReadOnly,
-  MANIFEST, MANIFEST_PENDING, metadata, parseHead, publishHead, readDocument, readHead, scanOpen, scanSealed, scanStreams,
+  MANIFEST, MANIFEST_PENDING, MAX_MANIFEST_BYTES, metadata, parseHead, publishHead, readDocument, readHead, scanOpen, scanSealed, scanStreams,
   segmentName, SIGNATURE, statIfPresent, streamNames, VAULT_METADATA, writePending,
 } from './vault-directory.ts';
 import type { VaultAnchor, VaultMetadata } from './vault-directory.ts';
@@ -292,8 +292,8 @@ export function diskRelation(a: string, b: string, platform = hostPlatform): Dis
 // ---------------------------------------------------------------------------------------------------------------
 // Bounded reads of files that may come from an untrusted drive.
 
-/** The largest `MANIFEST.json` a second copy may hold (a manifest lists a few files; this is generous). */
-export const MAX_MANIFEST_BYTES = 1024 * 1024;
+// P-4a fix r2 (m5): defined beside `scanSealed`, which an in-place read bounds with it; re-exported unchanged.
+export { MAX_MANIFEST_BYTES };
 const MAX_COPY_IDENTITY_BYTES = 256;
 
 /**

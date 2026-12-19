@@ -1,6 +1,6 @@
 // TEST ONLY: P-4a (A-58) in-place read of a Mode B second copy. Every vault, key and text is synthetic.
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import {
   chmodSync, existsSync, mkdirSync, mkdtempDisposableSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync,
   truncateSync, writeFileSync,
@@ -17,7 +17,7 @@ import { destroyKeyringEntries, readKeyring } from '../src/keyring.ts';
 import { signingPublicKey } from '../src/manifest.ts';
 import { formatRecoveryKey } from '../src/recovery.ts';
 import {
-  initSecondCopy, inspectSecondCopyRead, openSecondCopySession, readSecondCopyKeyring, verifySecondCopy,
+  initSecondCopy, inspectSecondCopyRead, MAX_MANIFEST_BYTES, openSecondCopySession, readSecondCopyKeyring, verifySecondCopy,
 } from '../src/second-copy.ts';
 
 const VAULT_ID = 'c4'.repeat(16);
@@ -310,7 +310,7 @@ test('A2: the keyless keyring comparison (same, reset passphrase, rekey --all, e
   assert.throws(() => compareKeyrings(original, keyringBytes({ vaultId: OTHER_VAULT_ID }), VAULT_ID), { code: 'KEY' });
 });
 
-test('A2: the throwaway index keyring holds no key, opens with the same credential, and refuses to overwrite', t => {
+test('A2, fix r2 M2: the throwaway keyring has its own master key under an ephemeral key; nothing of the copy opens it', t => {
   const vault = setup(t);
   const sealed = twoSegments(vault);
   const source = join(vault.drive, 'keyring', 'keyring.json');
@@ -318,20 +318,32 @@ test('A2: the throwaway index keyring holds no key, opens with the same credenti
   const staging = join(vault.root, 'staging');
   mkdirSync(staging);
   const path = join(staging, 'index-keyring.json');
-  assert.throws(() => writeIndexKeyring(vault.drive, readFileSync(source), path, VAULT_ID, { recoveryKey: key(1) }), { code: 'AUTH' });
-  assert.equal(existsSync(path), false);
-  writeIndexKeyring(vault.drive, readFileSync(source), path, VAULT_ID, credential);
+  const ephemeral = randomBytes(32);
+  writeIndexKeyring(vault.drive, path, VAULT_ID, ephemeral);
   const ring = JSON.parse(readFileSync(path));
   assert.deepEqual([ring.vault_id, ring.version, ring.keys], [VAULT_ID, 1, []]);
-  const compared = compareKeyrings(readFileSync(path), readFileSync(source), VAULT_ID);
-  assert.deepEqual([compared.passphraseSlotSame, compared.recoverySlotSame], [true, true]);
-  const unlocked = decodeKeyring(readFileSync(path), credential, VAULT_ID);
+  // Its KDF salt and both master slots differ from the copy's and the working keyring's.
+  for (const other of [JSON.parse(readFileSync(source)), JSON.parse(readFileSync(vault.keyring))]) {
+    assert.notEqual(ring.kdf.salt, other.kdf.salt);
+    assert.notEqual(ring.master.by_passphrase, other.master.by_passphrase);
+    assert.notEqual(ring.master.by_recovery, other.master.by_recovery);
+  }
+  // The copy's (and the working vault's) recovery key and passphrase do not open it; only the ephemeral key does.
+  assert.throws(() => decodeKeyring(readFileSync(path), credential, VAULT_ID), { code: 'AUTH' });
+  assert.throws(() => decodeKeyring(readFileSync(path), { passphrase: PASSPHRASE }, VAULT_ID), { code: 'AUTH' });
+  const unlocked = decodeKeyring(readFileSync(path), { recoveryKey: ephemeral }, VAULT_ID);
   assert.equal(unlocked.keys.size, 0);
+  assert.notDeepEqual(unlocked.masterKey, key(6), 'a fresh master key, not the copy\'s');
   wipe(unlocked);
-  stageIndexKey(path, VAULT_ID, credential, 'ef'.repeat(16)).fill(0);
+  stageIndexKey(path, VAULT_ID, { recoveryKey: ephemeral }, 'ef'.repeat(16)).fill(0);
   assert.deepEqual(JSON.parse(readFileSync(path)).keys.map(entry => entry.kind), ['index']);
-  assert.throws(() => writeIndexKeyring(vault.drive, readFileSync(source), path, VAULT_ID, credential), /already exists/u);
-  assert.deepEqual(tree(vault.drive), before, 'the copy keyring was only read');
+  assert.throws(() => writeIndexKeyring(vault.drive, path, VAULT_ID, ephemeral), /already exists/u);
+  // Once the ephemeral key is wiped, the file opens with nothing.
+  const kept = Buffer.from(ephemeral);
+  ephemeral.fill(0);
+  assert.throws(() => decodeKeyring(readFileSync(path), { recoveryKey: ephemeral }, VAULT_ID), { code: 'AUTH' });
+  kept.fill(0);
+  assert.deepEqual(tree(vault.drive), before, 'the copy was never read for it, let alone written');
   assert.equal(sealed.head.segment, 2);
 });
 
@@ -426,11 +438,10 @@ test('fix r1 B9: verifySecondCopy keeps its exact old shape; the read bounds com
 test('fix r1 B1, B2: the throwaway keyring is refused inside the copy, also through a junction, before any write', t => {
   const vault = setup(t);
   twoSegments(vault);
-  const copyKeyring = readSecondCopyKeyring(vault.drive);
   const before = tree(vault.drive);
   const own = join(vault.drive, 'keyring', 'keyring.json');
   for (const path of [own, join(vault.drive, 'keyring', 'index-keyring.json'), join(vault.drive, 'staging', 'k.json')]) {
-    assert.throws(() => writeIndexKeyring(vault.drive, copyKeyring, path, VAULT_ID, credential), { code: 'INSIDE_COPY' });
+    assert.throws(() => writeIndexKeyring(vault.drive, path, VAULT_ID, key(9)), { code: 'INSIDE_COPY' });
   }
   assert.deepEqual(tree(vault.drive), before, 'no lock, pending file or write on the copy');
   const link = join(vault.root, 'link-into-copy');
@@ -441,7 +452,7 @@ test('fix r1 B1, B2: the throwaway keyring is refused inside the copy, also thro
     return;
   }
   for (const path of [join(link, 'keyring', 'index-keyring.json'), join(link, 'new', 'deeper', 'k.json')]) {
-    assert.throws(() => writeIndexKeyring(vault.drive, copyKeyring, path, VAULT_ID, credential), { code: 'INSIDE_COPY' });
+    assert.throws(() => writeIndexKeyring(vault.drive, path, VAULT_ID, key(9)), { code: 'INSIDE_COPY' });
   }
   assert.deepEqual(tree(vault.drive), before);
 });
@@ -571,4 +582,97 @@ test('fix r1 M11: a collection rekey with key.destroyed recorded and sealed whil
   assert.deepEqual([copy.recordsChecked, copy.recordsSkipped, copy.lastEventSequence], [5, 0, 3]);
   assert.ok(items.some(item => item.type === 'event' && item.event.kind === 'key.destroyed' && item.event.body.key_id === g0));
   assert.deepEqual(tree(vault.drive), before);
+});
+
+test('fix r2 M1: another name of the copy folder (other case, device path) is inside the copy by (dev, ino)', t => {
+  const vault = setup(t);
+  twoSegments(vault);
+  const before = tree(vault.drive);
+  const flipped = vault.drive.replace(/[a-z]/giu, c => (c === c.toLowerCase() ? c.toUpperCase() : c.toLowerCase()));
+  if (!existsSync(flipped)) {
+    t.diagnostic('the volume is case-sensitive; the differently cased path case is skipped here');
+  } else {
+    for (const path of [join(flipped, 'keyring', 'index-keyring.json'), join(flipped, 'new', 'k.json')]) {
+      assert.throws(() => writeIndexKeyring(vault.drive, path, VAULT_ID, key(9)), { code: 'INSIDE_COPY' });
+    }
+  }
+  if (process.platform === 'win32') {
+    // A device path names the same folder; neither the names nor realpath relate it to the copy root.
+    const device = `\\\\?\\${vault.drive}`;
+    if (existsSync(device)) {
+      assert.throws(() => writeIndexKeyring(vault.drive, join(device, 'keyring', 'k.json'), VAULT_ID, key(9)),
+        { code: 'INSIDE_COPY' });
+    } else {
+      t.diagnostic('device paths are not available here; that case is skipped');
+    }
+  }
+  assert.deepEqual(tree(vault.drive), before);
+});
+
+test('fix r2 m3: ERASED, the caller\'s header hash, a bad offset and a blobFilter error keep their own codes', t => {
+  const vault = setup(t);
+  vault.append([event('TEST ONLY one'), blob('TEST ONLY blob one')], true);
+  vault.append([blob('TEST ONLY erased blob', ids.erase)]);
+  vault.destroy(ids.erase);
+  const sealed = vault.seal();
+  const working = openVaultReplay(vault.working, credential);
+  const source = capture(vault.drive, { head: sealed.head });
+  try {
+    const items = [...source.replay()];
+    const live = items.find(item => item.type === 'blob').location;
+    const erased = items.find(item => item.type === 'skipped' && item.recordType === 'blob').location;
+    assert.throws(() => [...source.streamBlob(erased)], { code: 'ERASED' });
+    assert.throws(() => [...source.streamBlob({ ...live, headerSha256: 'ab'.repeat(32) })], { code: 'FILE_HASH' });
+    const badOffset = { ...live, offset: live.offset + 1, encodedLength: live.encodedLength - 1 };
+    let expected;
+    try { [...working.streamBlob(badOffset)]; } catch (error) { expected = error.code; }
+    assert.ok(expected !== undefined && expected !== 'CHANGED');
+    assert.throws(() => [...source.streamBlob(badOffset)], { code: expected });
+    const thrown = new Error('TEST ONLY caller filter');
+    assert.throws(() => [...source.replay({ blobFilter: () => { throw thrown; } })], error => error === thrown);
+    const coded = Object.assign(new Error('TEST ONLY coded'), { code: 'AUTH', syscall: 'read' });
+    assert.throws(() => [...source.replay({ blobFilter: () => { throw coded; } })], error => error === coded);
+  } finally {
+    source.close();
+    working.close();
+  }
+});
+
+test('fix r2 m4: after the snapshot the copy keyring file is not looked at (removed, the read still works)', t => {
+  const vault = setup(t);
+  const sealed = twoSegments(vault);
+  const snapshot = readSecondCopyKeyring(vault.drive);
+  makeWritable(vault.drive);
+  rmSync(join(vault.drive, 'keyring', 'keyring.json'));
+  assert.equal(readAll(vault.drive, { head: sealed.head }, snapshot).copy.recordsChecked, 6);
+});
+
+test('fix r2 m5: a manifest larger than the inspection allows on the capture read is CHANGED, without reading it', t => {
+  const vault = setup(t);
+  const sealed = twoSegments(vault);
+  const read = inspectSecondCopyRead(vault.drive, { anchor: sealed.anchor }).read;
+  const snapshot = readSecondCopyKeyring(vault.drive);
+  makeWritable(vault.drive);
+  const manifest = join(segmentDir(vault.drive, 1), 'MANIFEST.json');
+  truncateSync(manifest, 64 * MAX_MANIFEST_BYTES);
+  const before = process.memoryUsage().arrayBuffers;
+  assert.throws(() => capture(vault.drive, read, snapshot), { code: 'CHANGED' });
+  assert.ok(process.memoryUsage().arrayBuffers - before < 8 * MAX_MANIFEST_BYTES, 'no allocation of the manifest size');
+});
+
+test('fix r2 m6c: a byte flipped inside a blob body after the capture: streamBlob fails CHANGED', t => {
+  const vault = setup(t);
+  const sealed = twoSegments(vault);
+  const source = capture(vault.drive, { head: sealed.head });
+  try {
+    const blob = [...source.replay()].find(item => item.type === 'blob').location;
+    makeWritable(vault.drive);
+    const path = join(segmentDir(vault.drive, blob.segment), blob.stream);
+    const bytes = readFileSync(path);
+    bytes[blob.offset + blob.encodedLength - 3] ^= 1;
+    writeFileSync(path, bytes);
+    assert.throws(() => [...source.streamBlob(blob)], { code: 'CHANGED' });
+  } finally {
+    source.close();
+  }
 });

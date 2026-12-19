@@ -569,20 +569,45 @@ export function decodeKeyring(bytes: Buffer, credential: Unlock, expectedVaultId
 }
 
 /**
- * P-4a (A-58, A2): the throwaway index keyring of a drill that reads a second copy in place. Same format (2), the
- * same vault id, KDF block and both master wraps as `sourceBytes` (byte for byte), version 1, NO key entries, and a
- * MAC under the same master key. So the credential (or a session) that opens the copy's keyring opens this one, and
- * `stageIndexKey` / `retireIndexKey` work on it unchanged; it never holds a collection, profile or signing key.
- * The credential is checked here (the MAC of `sourceBytes`): AUTH or MAC otherwise. No format change.
+ * P-4a (A-58, A2; fix r2 M2): the throwaway index keyring of a drill that reads a second copy in place. Same format
+ * (2) and vault id, version 1, NO key entries, and its OWN fresh random master key, never the copy's master wraps (a
+ * retired passphrase plus this file must not open anything). The one usable wrap is the recovery-style slot under
+ * `ephemeral`, a random 32-byte key the caller generates in memory per rebuild and never writes anywhere (no KDF to
+ * unwrap: `{ recoveryKey: ephemeral }` opens it). The passphrase slot is a wrap under a random key that is discarded at
+ * once, with a fresh KDF salt: no passphrase opens it. No format change. Once `ephemeral` is wiped the file is useless.
  */
-export function encodeIndexKeyring(sourceBytes: Buffer, vaultId: string, credential: Unlock): Buffer {
-  const source = readKeyring(sourceBytes, vaultId);
-  const masterKey = unlockMaster(source, credential);
+export function encodeIndexKeyring(vaultId: string, ephemeral: Buffer, entropy = randomBytes): Buffer {
+  hex(vaultId, 16);
+  check(ephemeral instanceof Uint8Array && ephemeral.length === 32, 'KEY');
+  const masterKey = entropy(32);
+  const discarded = entropy(32);
+  const recovery = vaultKey(Buffer.from(ephemeral), vaultId, 'recovery-wrap');
   try {
-    return encodeBody({ format: FORMAT, vault_id: source.vault_id, version: 1, kdf: source.kdf, master: source.master, keys: [] },
-      masterKey);
+    const kdf = newKdf(1, entropy);
+    return encodeBody({
+      format: FORMAT, vault_id: vaultId, version: 1, kdf, keys: [],
+      master: {
+        by_passphrase: wrap(discarded, entropy(12), aad(vaultId, 'master', 'master', 'passphrase', kdf), masterKey),
+        by_recovery: wrap(recovery, entropy(12), aad(vaultId, 'master', 'master', 'recovery'), masterKey),
+      },
+    }, masterKey);
   } finally {
     masterKey.fill(0);
+    discarded.fill(0);
+    recovery.fill(0);
+  }
+}
+
+/**
+ * P-4a fix r2 (M2, B3): keyless. True when `bytes` is a well-formed keyring of `vaultId` whose entries are all index
+ * keys (a throwaway index keyring an earlier drill left behind). Any parse or schema failure is false.
+ */
+export function isIndexOnlyKeyring(bytes: Buffer, vaultId: string): boolean {
+  try {
+    return readKeyring(bytes, vaultId).keys.every(entry => entry.kind === 'index');
+  } catch (error) {
+    if (error instanceof VaultFormatError) return false;
+    throw error;
   }
 }
 

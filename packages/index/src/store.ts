@@ -9,8 +9,8 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { platform } from 'node:process';
 import { DatabaseSync } from 'node:sqlite';
 import {
-  createUnlockSession, decodeKeyring, decodeVaultMetadata, insideCopy, openVaultReplay, rankedLock, retireIndexKey,
-  stageIndexKey, tombstoneKey, unlockVault,
+  createUnlockSession, decodeKeyring, decodeVaultMetadata, insideCopy, isIndexOnlyKeyring, openVaultReplay, rankedLock,
+  readVaultMetadata, retireIndexKey, stageIndexKey, tombstoneKey, unlockVault, writeIndexKeyring,
 } from 'vault';
 import type { CopyReadReport, SecondCopyRead, Unlock, VaultCredential, VerifyOptions } from 'vault';
 import { assertIndexPolicy, IndexError, openSqlDriver, transaction } from './driver.ts';
@@ -55,15 +55,23 @@ export interface IndexStoreOptions {
   /**
    * P-4a (A-58, S1, A2): `rebuildIndex` only (every other entry point refuses it with CONFIG). Off by default.
    * `vaultDirectory` is a Mode B second copy, read in place and read-only (`read` comes from the keyless
-   * `verifySecondCopy`); nothing is written on it. The index keys are staged into and retired from `indexKeyring`, a
-   * throwaway keyring outside the copy written first with `writeIndexKeyring` (no collection, profile or signing key;
-   * the same credential opens it). The copy's collection keys stay in memory.
+   * `inspectSecondCopyRead`); nothing is written on it. The index keys are staged into and retired from
+   * `indexKeyring`, a throwaway keyring outside the copy that this rebuild writes (no collection, profile or signing
+   * key; see fix r2 below). The copy's collection keys stay in memory.
    * Fix r1: `keyring` is the ONE snapshot of the copy's keyring bytes (`readSecondCopyKeyring`, B6): unlock, the floor
    * check, replay, skip counting and projection use it and the copy's keyring file is never read. The index folder and
-   * `indexKeyring` must be outside the copy, also through a link or junction (B1, B2); the throwaway keyring must
-   * open with the credential and hold index keys only (B3); the plain adapter is refused (B4). All before any write.
+   * `indexKeyring` must be outside the copy, also through a link, a junction or another name of the same folder (B1,
+   * B2, M1); the plain adapter is refused (B4). All before any write.
+   * Fix r2: `read` comes from `inspectSecondCopyRead` (m9). `indexKeyring` is where THIS rebuild writes its throwaway
+   * keyring: its own fresh master key under a random ephemeral key held only in memory and wiped after the rebuild
+   * (M2), so the file is useless afterwards. The credential must be typed (a passphrase or a recovery key), never a
+   * session (m7). The index folder must be absent, empty, or marked by an earlier copy-mode rebuild (m8); a marked
+   * folder and an index-only keyring at `indexKeyring` are an earlier drill's useless leftovers and are removed first.
+   * Anything else there is refused (CONFIG), never touched.
    */
   secondCopy?: { read: SecondCopyRead; keyring: Buffer; indexKeyring: string };
+  /** TEST ONLY (P-4a fix r2 m6): runs just before each throwaway-keyring write, stage or retire of a second-copy read. */
+  indexKeyringCheckpoint?: (step: 'write' | 'stage' | 'retire') => void;
 }
 
 /** P-4a (A-58): what `rebuildIndex` returns; `copy` only with the `secondCopy` option. */
@@ -91,6 +99,8 @@ interface Context {
   indexKeyring: string;
   /** P-4a fix r1 (B6): a second-copy read's keyring snapshot, used instead of reading `keyring`. */
   copyKeyring?: Buffer;
+  /** P-4a fix r2 (M2): opens `indexKeyring`: `credential`, or the ephemeral key of a second-copy read. */
+  indexCredential: Unlock;
   policy: IndexPolicy;
   catalog: SqlDriver;
   options: IndexStoreOptions;
@@ -122,6 +132,8 @@ interface Store {
   policy: IndexPolicy;
   /** P-4a fix r1 (B6): a second-copy read's keyring snapshot (copied once from the option). */
   copyKeyring?: Buffer;
+  /** P-4a fix r2 (M2): the ephemeral credential of this rebuild's throwaway keyring (memory only, wiped after). */
+  indexCredential?: { recoveryKey: Buffer };
 }
 
 function prepareStore(opts: IndexStoreOptions): Store {
@@ -132,26 +144,90 @@ function prepareStore(opts: IndexStoreOptions): Store {
   }
   const policy = opts.policy ?? {};
   assertIndexPolicy(directory, policy);
-  let copyKeyring: Buffer | undefined;
-  if (opts.secondCopy !== undefined) {
-    // P-4a fix r1 (B4, B1, B2): all before the index folder is created.
-    if (policy.adapter === 'plain') {
-      throw new IndexError('CONFIG', 'A second copy is indexed only with the encrypted adapter.');
-    }
-    const indexKeyring = resolve(opts.secondCopy.indexKeyring);
-    if (insideCopy(vault, directory) || insideCopy(vault, indexKeyring)
-      || !lstatSync(indexKeyring, { throwIfNoEntry: false })?.isFile()) {
-      throw new IndexError('CONFIG', 'A second copy needs its index folder and index keyring outside the copy.');
-    }
-    if (!(opts.secondCopy.keyring instanceof Uint8Array)) {
-      throw new IndexError('CONFIG', 'A second copy needs the snapshot of its keyring.');
-    }
-    copyKeyring = Buffer.from(opts.secondCopy.keyring);
+  if (opts.secondCopy === undefined) {
+    const { vault_id: vaultId } = decodeVaultMetadata(readFileSync(join(vault, 'VAULT.json')));
+    const created = mkdirSync(directory, { recursive: true, mode: 0o700 });
+    if (created) syncDirectory(dirname(created));
+    return { directory, vault, vaultId, policy };
   }
-  const { vault_id: vaultId } = decodeVaultMetadata(readFileSync(join(vault, 'VAULT.json')));
+  return prepareCopyStore(opts, opts.secondCopy, directory, vault, policy);
+}
+
+const COPY_MARK = 'copy_read';
+
+/** P-4a fix r2 (m8): true when the catalog in `directory` carries the copy-mode mark (read-only open). */
+function catalogMarked(directory: string): boolean {
+  let db: InstanceType<typeof DatabaseSync> | undefined;
+  try {
+    db = new DatabaseSync(join(directory, 'generations.sqlite'), { readOnly: true, timeout: 5000 });
+    return db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(COPY_MARK) !== undefined;
+  } catch {
+    return false;
+  } finally {
+    db?.close();
+  }
+}
+
+/**
+ * P-4a (A-58): a second-copy read's store. Every check comes before any write: the typed credential (m7), the plain
+ * adapter (B4), both staging paths outside the copy (B1, B2, M1), the keyring snapshot (B6), the bounded VAULT.json
+ * (m5), the index folder (m8) and the throwaway keyring path (M2, B3). Then an earlier drill's marked folder and
+ * index-only keyring are removed (their keys died with that drill's ephemeral key), the folder is created, and this
+ * rebuild's throwaway keyring is written under a fresh ephemeral key.
+ */
+function prepareCopyStore(
+  opts: IndexStoreOptions, secondCopy: NonNullable<IndexStoreOptions['secondCopy']>, directory: string, vault: string,
+  policy: IndexPolicy,
+): Store {
+  const credential = opts.credential as unknown;
+  if (credential !== null && typeof credential === 'object' && (credential as { session?: unknown }).session !== undefined) {
+    throw new IndexError('CONFIG', 'A second-copy read needs the typed passphrase or recovery key, not a session.');
+  }
+  if (policy.adapter === 'plain') {
+    throw new IndexError('CONFIG', 'A second copy is indexed only with the encrypted adapter.');
+  }
+  const indexKeyring = resolve(secondCopy.indexKeyring);
+  if (insideCopy(vault, directory) || insideCopy(vault, indexKeyring)) {
+    throw new IndexError('CONFIG', 'A second copy needs its index folder and index keyring outside the copy.');
+  }
+  if (!(secondCopy.keyring instanceof Uint8Array)) {
+    throw new IndexError('CONFIG', 'A second copy needs the snapshot of its keyring.');
+  }
+  const copyKeyring = Buffer.from(secondCopy.keyring);
+  const { vault_id: vaultId } = readVaultMetadata(vault);
+  const folder = lstatSync(directory, { throwIfNoEntry: false });
+  let reset = false;
+  if (folder !== undefined) {
+    if (!folder.isDirectory()) throw new IndexError('CONFIG', 'The index folder of a second-copy read is not a folder.');
+    if (existsSync(join(directory, 'generations.sqlite'))) {
+      if (!catalogMarked(directory)) {
+        throw new IndexError('CONFIG', 'The index folder holds an index that a second-copy read did not create.');
+      }
+      reset = true;
+    } else if (readdirSync(directory).length > 0) {
+      throw new IndexError('CONFIG', 'The index folder of a second-copy read must be empty or new.');
+    }
+  }
+  const existing = lstatSync(indexKeyring, { throwIfNoEntry: false });
+  if (existing !== undefined && !(existing.isFile() && isIndexOnlyKeyring(readFileSync(indexKeyring), vaultId))) {
+    throw new IndexError('CONFIG', 'The index keyring path holds a file that is not a throwaway index keyring.');
+  }
+  if (reset) rmSync(directory, { recursive: true, force: true });
+  if (existing !== undefined) unlinkSync(indexKeyring);
   const created = mkdirSync(directory, { recursive: true, mode: 0o700 });
   if (created) syncDirectory(dirname(created));
-  return { directory, vault, vaultId, policy, ...(copyKeyring === undefined ? {} : { copyKeyring }) };
+  const ephemeral = randomBytes(32);
+  try {
+    opts.indexKeyringCheckpoint?.('write');
+    writeIndexKeyring(vault, indexKeyring, vaultId, ephemeral);
+  } catch (error) {
+    ephemeral.fill(0);
+    if ((error as { code?: string }).code === 'INSIDE_COPY') {
+      throw new IndexError('CONFIG', 'A second copy needs its index keyring outside the copy.');
+    }
+    throw error;
+  }
+  return { directory, vault, vaultId, policy, copyKeyring, indexCredential: { recoveryKey: ephemeral } };
 }
 
 // The serialization lock lives in a separate file. Catalog transactions must
@@ -187,16 +263,21 @@ function withUnlock<T>(store: Store, opts: IndexStoreOptions, work: (credential:
 
 function withCatalog<T>(opts: IndexStoreOptions, work: (ctx: Context) => T): T {
   const store = prepareStore(opts);
-  return withUnlock(store, opts, credential => {
-    if (opts.secondCopy !== undefined) refuseNonIndexKeyring(store, opts.secondCopy.indexKeyring, credential);
-    refuseOlderKeyring(store, credential);
-    const lock = openWriterLock(store);
-    try {
-      return transaction(lock, () => openCatalog(store, opts, credential, work));
-    } finally {
-      lock.close();
-    }
-  });
+  try {
+    return withUnlock(store, opts, credential => {
+      if (opts.secondCopy !== undefined) refuseNonIndexKeyring(store, opts.secondCopy.indexKeyring);
+      refuseOlderKeyring(store, credential);
+      const lock = openWriterLock(store);
+      try {
+        return transaction(lock, () => openCatalog(store, opts, credential, work));
+      } finally {
+        lock.close();
+      }
+    });
+  } finally {
+    // P-4a fix r2 (M2): the ephemeral key exists only for this rebuild.
+    store.indexCredential?.recoveryKey.fill(0);
+  }
 }
 
 /** Runs `work` with the catalog open. The caller holds the writer lock. */
@@ -223,6 +304,11 @@ function openCatalog<T>(store: Store, opts: IndexStoreOptions, credential: Unloc
       -- R33-3: the R32-2 status copy is gone; status reads the generation's own checkpoint.
       DROP TABLE IF EXISTS generation_prefix;
     `);
+    // P-4a fix r2 (m8): a copy-mode catalog is marked, so a later copy-mode rebuild knows it may reset this folder.
+    if (opts.secondCopy !== undefined) {
+      catalog.exec(`CREATE TABLE IF NOT EXISTS ${COPY_MARK} (singleton INTEGER PRIMARY KEY CHECK (singleton=1)) STRICT;
+        INSERT OR IGNORE INTO ${COPY_MARK} VALUES (1);`);
+    }
     const adapter = policy.adapter ?? 'sqlcipher';
     catalog.prepare('INSERT OR IGNORE INTO catalog (singleton, vault_id, adapter) VALUES (1, ?, ?)')
       .run(vaultId, adapter);
@@ -234,6 +320,7 @@ function openCatalog<T>(store: Store, opts: IndexStoreOptions, credential: Unloc
     const keyring = join(vault, 'keyring', 'keyring.json');
     const indexKeyring = opts.secondCopy === undefined ? keyring : resolve(opts.secondCopy.indexKeyring);
     return work({ directory, vault, vaultId, keyring, indexKeyring, policy, catalog, options: opts, credential,
+      indexCredential: store.indexCredential ?? credential,
       ...(store.copyKeyring === undefined ? {} : { copyKeyring: store.copyKeyring }) });
   } finally {
     catalog.close();
@@ -275,7 +362,7 @@ function removeGeneration(ctx: Context, id: string): void {
 function retirePending(ctx: Context): void {
   const { retiring } = readCatalog(ctx.catalog);
   if (!retiring) return;
-  retireIndexKey(indexKeyringPath(ctx), ctx.vaultId, ctx.credential, retiring);
+  retireIndexKey(indexKeyringPath(ctx, 'retire'), ctx.vaultId, ctx.indexCredential, retiring);
   removeGeneration(ctx, retiring);
   ctx.catalog.prepare('DELETE FROM generation_evidence WHERE generation=?').run(retiring);
   ctx.catalog.prepare('DELETE FROM generation_checkpoint WHERE generation=?').run(retiring);
@@ -414,7 +501,7 @@ function capture(ctx: Context) {
   let replay: Replay | undefined;
   try {
     const secondCopy = ctx.options.secondCopy;
-    if (secondCopy !== undefined) indexRing = decodeKeyring(readFileSync(ctx.indexKeyring), ctx.credential, ctx.vaultId);
+    if (secondCopy !== undefined) indexRing = decodeKeyring(readFileSync(ctx.indexKeyring), ctx.indexCredential, ctx.vaultId);
     const state = readCatalog(ctx.catalog);
     // R34-1: never reached with an older keyring (`refuseOlderKeyring` runs first); kept as the last line of defence.
     if (ring.keyring.version < state.keyring_floor) throw olderKeyring();
@@ -530,7 +617,7 @@ function rebuildLocked(ctx: Context, input: Capture, hiddenChanged = false): Pro
     removeGeneration(ctx, id);
     ctx.options.staleCheckpoint?.('files-removed');
     // If the process stopped before staging a key, no entry exists to retire.
-    if (stagedKey) retireIndexKey(indexKeyringPath(ctx), ctx.vaultId, ctx.credential, id);
+    if (stagedKey) retireIndexKey(indexKeyringPath(ctx, 'retire'), ctx.vaultId, ctx.indexCredential, id);
     // R27-5: also delete any evidence row of the stale generation.
     ctx.catalog.prepare('DELETE FROM generation_evidence WHERE generation=?').run(id);
     ctx.catalog.prepare('DELETE FROM generation_checkpoint WHERE generation=?').run(id);
@@ -554,7 +641,7 @@ function rebuildLocked(ctx: Context, input: Capture, hiddenChanged = false): Pro
   }
   const path = indexPath(ctx, id);
   const record = indexedRecord(input);
-  const key = stageIndexKey(indexKeyringPath(ctx), ctx.vaultId, ctx.credential, id);
+  const key = stageIndexKey(indexKeyringPath(ctx, 'stage'), ctx.vaultId, ctx.indexCredential, id);
   let result: ProjectionResult;
   try {
     const stagedFile = lstatSync(path, { throwIfNoEntry: false });
@@ -1118,10 +1205,11 @@ export function assertKeyringNotOlder(options: IndexStoreOptions): void {
  * must open with the credential (MAC) and hold index keys only; a keyring with any collection, profile or signing
  * entry (a full keyring copy) is refused.
  */
-function refuseNonIndexKeyring(store: Store, indexKeyring: string, credential: Unlock): void {
+function refuseNonIndexKeyring(store: Store, indexKeyring: string): void {
   const path = resolve(indexKeyring);
   if (insideCopy(store.vault, path)) throw new IndexError('CONFIG', 'A second copy needs its index keyring outside the copy.');
-  const ring = decodeKeyring(readFileSync(path), credential, store.vaultId);
+  // Fix r2 (M2): opened with this rebuild's ephemeral key, never the copy's credential.
+  const ring = decodeKeyring(readFileSync(path), store.indexCredential!, store.vaultId);
   try {
     if (ring.keyring.keys.some(entry => entry.kind !== 'index')) {
       throw new IndexError('CONFIG', 'The index keyring of a second-copy read must hold index keys only.');
@@ -1134,7 +1222,8 @@ function refuseNonIndexKeyring(store: Store, indexKeyring: string, credential: U
 }
 
 /** P-4a fix r1 (B1, B2): every throwaway-keyring publish of a second-copy read refuses a path inside the copy first. */
-function indexKeyringPath(ctx: Context): string {
+function indexKeyringPath(ctx: Context, step: 'stage' | 'retire'): string {
+  if (ctx.options.secondCopy !== undefined) ctx.options.indexKeyringCheckpoint?.(step);
   if (ctx.options.secondCopy !== undefined && insideCopy(ctx.vault, ctx.indexKeyring)) {
     throw new IndexError('CONFIG', 'A second copy needs its index keyring outside the copy.');
   }
