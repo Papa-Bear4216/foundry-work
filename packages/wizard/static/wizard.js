@@ -54,21 +54,21 @@ function gpuText(gpu) {
   if (gpu.present === null) return 'unknown';
   if (!gpu.present) return 'none found';
   if (gpu.discrete === true) return 'separate graphics card found';
-  if (gpu.discrete === false) return 'built-in graphics only';
-  return 'graphics found (type unknown)';
+  return 'graphics found (not verified as a separate card)';
 }
 
 function showCheck(check) {
   const list = document.getElementById('check-result');
   list.replaceChildren();
   addRow(list, 'Memory', `${gib(check.ram.totalBytes)} in total, ${gib(check.ram.freeBytes)} free now`);
-  addRow(list, 'Processor', `${check.cpu.cores} cores`);
+  addRow(list, 'Processor', `${check.cpu.cores === null ? 'unknown number of' : check.cpu.cores} cores (${check.cpu.logical} threads)`);
   addRow(list, 'Graphics', gpuText(check.gpu));
   addRow(list, 'Free disk space', gib(check.disk.freeBytes));
   addRow(list, 'File system', check.disk.fileSystem ?? 'unknown', check.disk.fileSystemRefused === true);
   addRow(list, 'Disk health', healthText(check.disk), check.disk.health === 'warning' || check.disk.health === 'unhealthy');
   addRow(list, 'Tier', check.tier.tier === null ? 'below the minimum' : `Tier ${check.tier.tier}`);
   addRow(list, 'Why', check.tier.reason);
+  if (check.partial) addRow(list, 'Note', 'Some checks did not finish in time; they show as unknown.', true);
   list.hidden = false;
 }
 

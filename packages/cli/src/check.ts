@@ -1,22 +1,37 @@
 /**
- * `foundry check` (ROADMAP P-5 step 1; PRODUCT_SPEC 4; ruling W8; A-59).
+ * `foundry check` (ROADMAP P-5 step 1; PRODUCT_SPEC 4; ruling W8; A-59; fix r1 B3, B5, M7, M8, M9).
  *
- * Reports this computer's memory, processor cores, graphics, the free space and file system of the drive that holds
- * (or will hold) the Foundry folder, and that disk's health where it can be read, then the hardware tier with its
+ * Reports this computer's memory, PHYSICAL processor cores, graphics, and, for the volume that backs (or will back) the
+ * Foundry folder, its free space, file system and disk health where it can be read; then the hardware tier with its
  * reason. Keyless: no vault, no lock, no worker; nothing is written. The Foundry folder path is never printed (it may
  * come from `--vault` or `FOUNDRY_HOME`).
  *
- * Read-only OS queries, fixed argument lists, `shell: false` (A-59): Windows runs ONE PowerShell storage and graphics
- * query (fixed script; the only variable part is a drive letter checked to be one ASCII letter) and `fsutil` through
- * the existing `probeFileSystem`. `fsutil` needs administrator rights, so the file system then comes from the same
- * PowerShell query (`Get-Volume`). Linux reads `/sys` and uses `statfs`. Disk health on Linux needs root (SMART), so it
- * is reported as not readable.
+ * One volume identity (M7): the folder is resolved to its real path first (links and junctions followed). Windows: the
+ * partition whose access path (drive letter, mounted folder or `\\?\Volume{...}\`) is the longest prefix of that path
+ * gives the free space, the file system and the disk health, all three. Linux: the mount with the longest mount point
+ * that holds the path gives the file system and the device; `statfs` on the same path gives the free space. A volume
+ * that cannot be resolved makes all three "unknown".
  *
- * v1 enables nothing by tier. PRODUCT_SPEC 4's rule "never enable a feature whose measured peak memory exceeds half of
- * the free RAM" is reported (`halfFreeRamBytes`) for later phases.
+ * Read-only OS queries, fixed argument lists, `shell: false` (A-59): Windows runs ONE PowerShell query (a fixed script;
+ * the folder reaches it as DATA in an environment variable, never in the script text). Linux reads `/proc` and `/sys`
+ * and, when `smartctl` is installed in a fixed system folder, runs `smartctl -H` read-only on the backing disk (B5):
+ * success gives the health; anything else (no permission, no disk behind the volume, a sleeping disk) is "not
+ * readable". A failed query is "unknown", never "none" (M9).
+ *
+ * One deadline for the whole report (M9): every probe runs concurrently and asynchronously; at the deadline the report
+ * is built from what has finished (`partial: true`), and a helper still running is killed WITH its descendants
+ * (Windows `taskkill /T /F`; Linux the helper's descendants from `/proc`, then the helper). Helpers are not detached,
+ * so the wizard's process-group kill of this CLI reaches them too (B3).
+ *
+ * Tiers (M8): physical cores, never logical threads. A graphics card counts as separate only when it is verified (a
+ * known separate vendor or model); anything else is "unknown", which never raises the tier. Unknown cores never meet
+ * the 4-core minimum. v1 enables nothing by tier. PRODUCT_SPEC 4's rule "never enable a feature whose measured peak
+ * memory exceeds half of the free RAM" is reported (`halfFreeRamBytes`) for later phases.
  */
-import { spawnSync } from 'node:child_process';
-import { existsSync, readdirSync, readFileSync, statfsSync } from 'node:fs';
+import { spawn, spawnSync } from 'node:child_process';
+import type { ChildProcess } from 'node:child_process';
+import { readdirSync, readFileSync } from 'node:fs';
+import { access, readdir, readFile, realpath, statfs } from 'node:fs/promises';
 import { availableParallelism, freemem, totalmem } from 'node:os';
 import { dirname, resolve } from 'node:path';
 import process from 'node:process';
@@ -25,22 +40,30 @@ export type DiskHealth = 'healthy' | 'warning' | 'unhealthy' | 'not-readable';
 
 export interface CheckReport {
   ram: { totalBytes: number; freeBytes: number };
-  cpu: { cores: number };
+  /** `cores`: physical cores (null when unknown); `logical`: hardware threads, reported only. */
+  cpu: { cores: number | null; logical: number; method: 'cim' | 'cpuinfo' | 'sysfs' | 'none' };
   gpu: { present: boolean | null; discrete: boolean | null; method: 'cim' | 'sysfs' | 'none' };
   disk: {
     freeBytes: number | null;
     fileSystem: string | null;
-    fileSystemMethod: string;
+    fileSystemMethod: 'storage-cmdlet' | 'mountinfo' | 'none';
     /** FAT file systems cannot hold a vault or a second copy (4 GiB file limit). */
     fileSystemRefused: boolean;
     health: DiskHealth;
-    healthMethod: 'storage-cmdlet' | 'none';
+    healthMethod: 'storage-cmdlet' | 'smartctl' | 'none';
   };
   tier: { tier: 0 | 1 | 2 | null; reason: string; halfFreeRamBytes: number };
+  /** True when a probe passed the report's deadline: its fields are unknown. */
+  partial: boolean;
 }
 
 const GIB = 1024 ** 3;
-const QUERY_TIMEOUT_MS = 30_000;
+/** The whole report's deadline (M9). */
+export const CHECK_DEADLINE_MS = 20_000;
+/** `smartctl` is quick or not readable at all. */
+const SMARTCTL_TIMEOUT_MS = 5000;
+const MAX_HELPER_OUTPUT = 1024 * 1024;
+const TASKKILL_TIMEOUT_MS = 10_000;
 
 /** Whole GiB: firmware reserves part of the installed memory, so a 16 GiB machine reports about 15.7 GiB. */
 export function wholeGib(bytes: number): number {
@@ -48,82 +71,221 @@ export function wholeGib(bytes: number): number {
 }
 
 /** PRODUCT_SPEC 4 tiers. Tier 2 builds on tier 1, so it needs tier 1's minimum too. Pure, for unit tests. */
-export function tierFor(totalBytes: number, cores: number, discreteGpu: boolean | null): { tier: 0 | 1 | 2 | null; reason: string } {
+export function tierFor(totalBytes: number, cores: number | null, discreteGpu: boolean | null): { tier: 0 | 1 | 2 | null; reason: string } {
   const gib = wholeGib(totalBytes);
-  const has = `${gib} GiB of memory and ${cores} processor cores`;
+  const has = `${gib} GiB of memory and ${cores === null ? 'an unknown number of' : cores} processor cores`;
   if (gib < 4) return { tier: null, reason: `${has}: below the 4 GiB minimum for Foundry` };
-  if (gib < 8 || cores < 4) return { tier: 0, reason: `${has}: tier 1 needs 8 GiB and 4 cores` };
+  if (gib < 8 || cores === null || cores < 4) return { tier: 0, reason: `${has}: tier 1 needs 8 GiB and 4 cores` };
   if (gib >= 16) return { tier: 2, reason: `${has}: tier 2 needs 16 GiB or a separate graphics card` };
   if (discreteGpu === true) return { tier: 2, reason: `${has} and a separate graphics card: tier 2 needs 16 GiB or a separate graphics card` };
   return { tier: 1, reason: `${has}: tier 2 needs 16 GiB or a separate graphics card` };
 }
 
-/** One graphics adapter as the OS names it: vendor id (lowercase hex) and name. */
+/** One graphics adapter as the OS names it: vendor id (lowercase hex) and name (empty on Linux). */
 export interface GpuAdapter { vendor: string | undefined; name: string }
 
 /**
- * Integrated or separate, by vendor (a heuristic; `null` when it cannot be told). NVIDIA: separate. Intel: integrated
- * unless an Arc card. AMD: separate only for Radeon RX / Pro / FirePro / VII names (AMD's integrated graphics share the
- * vendor id). Software adapters are left out by the callers.
+ * Separate only when verified (M8): NVIDIA (PCI vendor 10de); Intel numbered Arc A/B cards (Arc A770, Arc Pro B50;
+ * the built-in "Arc Graphics" and "Arc 140V" are not); AMD Radeon RX <number>, Radeon Pro, FirePro, Radeon VII.
+ * Everything else is `null` (unknown), never `false`: built-in and separate parts share vendor ids, and dedicated
+ * memory is not reported reliably (built-in adapters report shared memory). Software adapters are left out by callers.
  */
-export function adapterDiscrete(adapter: GpuAdapter): boolean | null {
+export function adapterDiscrete(adapter: GpuAdapter): true | null {
   switch (adapter.vendor) {
     case '10de':
       return true;
     case '8086':
-      return /\bArc\b/u.test(adapter.name);
+      return /\bArc\b(?:\(TM\))?\s+(?:Pro\s+)?[AB][0-9]{2,3}[A-Z]?\b/iu.test(adapter.name) ? true : null;
     case '1002':
-      return /\bRX\s?[0-9]|Radeon Pro|FirePro|Radeon VII/iu.test(adapter.name) ? true : null;
+      return /\bRX\s?[0-9]|Radeon(?:\(TM\))? Pro\b|FirePro|Radeon VII/iu.test(adapter.name) ? true : null;
     default:
       return null;
   }
 }
 
-/** Summarise adapters: any separate card wins; all integrated gives false; otherwise unknown. */
-export function summariseGpus(adapters: readonly GpuAdapter[]): { present: boolean; discrete: boolean | null } {
+/** Summarise adapters: any verified separate card gives true; otherwise unknown. None found: `present: false`. */
+export function summariseGpus(adapters: readonly GpuAdapter[]): { present: boolean; discrete: true | null } {
   if (adapters.length === 0) return { present: false, discrete: null };
-  const kinds = adapters.map(adapterDiscrete);
-  if (kinds.includes(true)) return { present: true, discrete: true };
-  if (kinds.every(kind => kind === false)) return { present: true, discrete: false };
-  return { present: true, discrete: null };
+  return { present: true, discrete: adapters.some(adapter => adapterDiscrete(adapter) === true) ? true : null };
 }
 
-/** The nearest existing folder at or above `path` (the Foundry folder may not exist yet). */
-function existingAncestor(path: string): string {
-  let current = resolve(path);
-  for (;;) {
-    if (existsSync(current)) return current;
-    const parent = dirname(current);
-    if (parent === current) return current;
-    current = parent;
+/** Physical cores from `/proc/cpuinfo`: distinct (physical id, core id) pairs. Undefined when not listed. */
+export function physicalCoresFromCpuinfo(text: string): number | undefined {
+  const pairs = new Set<string>();
+  for (const block of text.split(/\n\s*\n/u)) {
+    const socket = /^physical id\s*:\s*(\d+)\s*$/mu.exec(block)?.[1];
+    const core = /^core id\s*:\s*(\d+)\s*$/mu.exec(block)?.[1];
+    if (core !== undefined) pairs.add(`${socket ?? '0'}:${core}`);
   }
+  return pairs.size > 0 ? pairs.size : undefined;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Helpers: async, fixed arguments, no shell, killed with their descendants on their time limit.
+
+export interface HelperResult { status: number | null; stdout: string; timedOut: boolean }
+export type HelperRunner = (command: string, args: readonly string[], env: Readonly<Record<string, string | undefined>>,
+  timeoutMs: number) => Promise<HelperResult>;
+
+function systemRoot(env: Readonly<Record<string, string | undefined>>): string | undefined {
+  const root = env.SystemRoot ?? env.SYSTEMROOT;
+  return root !== undefined && /^[A-Za-z]:\\[^"<>|?*\u0000-\u001f]*$/u.test(root) ? root : undefined;
 }
 
 function powershellPath(env: Readonly<Record<string, string | undefined>>): string {
-  const root = env.SystemRoot ?? env.SYSTEMROOT;
-  return root !== undefined && /^[A-Za-z]:\\[^"<>|?*\u0000-\u001f]*$/u.test(root)
-    ? `${root}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe` : 'powershell.exe';
+  const root = systemRoot(env);
+  return root !== undefined ? `${root}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe` : 'powershell.exe';
 }
 
-/** The fixed Windows query: graphics adapters, and the health of the disk that holds drive `letter` (if any). */
-export function windowsQueryScript(letter: string | undefined): string {
-  if (letter !== undefined && !/^[A-Za-z]$/u.test(letter)) throw new Error('not a drive letter');
+/** Linux: every descendant of `pid`, deepest first, from `/proc/<n>/stat` (field 4 is the parent). */
+function linuxDescendants(pid: number): number[] {
+  const parentOf = new Map<number, number>();
+  try {
+    for (const name of readdirSync('/proc')) {
+      if (!/^[0-9]+$/u.test(name)) continue;
+      try {
+        const stat = readFileSync(`/proc/${name}/stat`, 'utf8');
+        const parent = Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[1]);
+        if (Number.isSafeInteger(parent)) parentOf.set(Number(name), parent);
+      } catch {
+        // The process ended while we looked.
+      }
+    }
+  } catch {
+    return [];
+  }
+  const found: number[] = [];
+  let level = [pid];
+  while (level.length > 0) {
+    const next: number[] = [];
+    for (const [child, parent] of parentOf) if (level.includes(parent)) next.push(child);
+    found.unshift(...next);
+    level = next;
+  }
+  return found;
+}
+
+/** Kill a helper and its descendants (B3). Windows: `taskkill /T /F` before anything else. Never throws. */
+export function killHelperTree(pid: number, env: Readonly<Record<string, string | undefined>> = process.env,
+  platform: string = process.platform): void {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return;
+  if (platform === 'win32') {
+    const root = systemRoot(env);
+    try {
+      spawnSync(root !== undefined ? `${root}\\System32\\taskkill.exe` : 'taskkill.exe', ['/PID', String(pid), '/T', '/F'], {
+        shell: false, windowsHide: true, stdio: 'ignore', timeout: TASKKILL_TIMEOUT_MS,
+      });
+    } catch {
+      // Best effort: the tree may already be gone.
+    }
+    return;
+  }
+  for (const target of [...linuxDescendants(pid), pid]) {
+    try {
+      process.kill(target, 'SIGKILL');
+    } catch {
+      // Already gone.
+    }
+  }
+}
+
+/** The default helper runner: async `spawn`, `shell: false`, stdout only (bounded); the tree is killed on timeout. */
+export const runHelper: HelperRunner = (command, args, env, timeoutMs) => new Promise<HelperResult>(resolveRun => {
+  let child: ChildProcess;
+  try {
+    child = spawn(command, args, { shell: false, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'], env: { ...env } });
+  } catch {
+    resolveRun({ status: null, stdout: '', timedOut: false });
+    return;
+  }
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  let timedOut = false;
+  let done = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    if (child.pid !== undefined) killHelperTree(child.pid, env);
+    child.kill('SIGKILL');
+  }, Math.max(1, timeoutMs));
+  child.stdout?.on('data', chunk => {
+    if (size + chunk.length <= MAX_HELPER_OUTPUT) chunks.push(chunk);
+    size += chunk.length;
+  });
+  const finish = (status: number | null) => {
+    if (done) return;
+    done = true;
+    clearTimeout(timer);
+    const stdout = size <= MAX_HELPER_OUTPUT ? new TextDecoder().decode(concat(chunks)) : '';
+    resolveRun({ status: timedOut ? null : status, stdout, timedOut });
+  };
+  child.on('error', () => finish(null));
+  child.on('close', code => finish(code));
+});
+
+function concat(chunks: readonly Uint8Array[]): Uint8Array {
+  const out = new Uint8Array(chunks.reduce((sum, chunk) => sum + chunk.length, 0));
+  let at = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, at);
+    at += chunk.length;
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Windows: one fixed PowerShell query.
+
+/** The environment variable that carries the resolved folder to the Windows query, as data. */
+export const CHECK_PATH_VARIABLE = 'FOUNDRY_CHECK_PATH';
+
+/**
+ * The fixed Windows query: graphics adapters, physical cores, and the partition backing the folder in
+ * `$env:FOUNDRY_CHECK_PATH` (longest access-path prefix) with its file system, free space and disk health. Each part
+ * that fails stays `$null` (unknown), never an empty list.
+ */
+export function windowsQueryScript(): string {
   return [
-    "$ErrorActionPreference = 'SilentlyContinue'",
-    '$g = @(Get-CimInstance -ClassName Win32_VideoController | ForEach-Object { @{ name = [string]$_.Name; pnp = [string]$_.PNPDeviceID } })',
-    '$d = $null',
-    '$f = $null',
-    ...(letter === undefined ? [] : [
-      `$p = Get-Partition -DriveLetter '${letter}'`,
-      'if ($p) { $k = $p | Get-Disk; if ($k) { $d = @{ health = [string]$k.HealthStatus } } }',
-      `$v = Get-Volume -DriveLetter '${letter}'`,
-      'if ($v) { $f = [string]$v.FileSystemType }',
-    ]),
-    '@{ gpus = $g; disk = $d; fs = $f } | ConvertTo-Json -Compress -Depth 4',
+    "$ErrorActionPreference = 'Stop'",
+    '$r = @{ gpus = $null; cores = $null; volume = $null }',
+    'try { $r.gpus = @(Get-CimInstance -ClassName Win32_VideoController | ForEach-Object { @{ name = [string]$_.Name; pnp = [string]$_.PNPDeviceID } }) } catch { }',
+    'try { $n = 0; foreach ($c in @(Get-CimInstance -ClassName Win32_Processor)) { $n += [int]$c.NumberOfCores }; if ($n -gt 0) { $r.cores = $n } } catch { }',
+    'try {',
+    `  $path = [string]$env:${CHECK_PATH_VARIABLE}`,
+    '  if ($path) {',
+    "    $want = $path.TrimEnd('\\') + '\\'",
+    '    $best = $null; $bestLength = -1',
+    '    foreach ($p in @(Get-Partition)) {',
+    '      foreach ($a in @($p.AccessPaths)) {',
+    '        if (-not $a) { continue }',
+    "        $prefix = ([string]$a).TrimEnd('\\') + '\\'",
+    '        if ($prefix.Length -gt $bestLength -and $want.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)) { $best = $p; $bestLength = $prefix.Length }',
+    '      }',
+    '    }',
+    '    if ($best) {',
+    '      $v = $null; $k = $null',
+    '      try { $v = $best | Get-Volume } catch { }',
+    '      try { $k = $best | Get-Disk } catch { }',
+    '      $r.volume = @{ fs = $(if ($v) { [string]$v.FileSystemType } else { $null }); free = $(if ($v) { [int64]$v.SizeRemaining } else { $null }); health = $(if ($k) { [string]$k.HealthStatus } else { $null }) }',
+    '    }',
+    '  }',
+    '} catch { }',
+    '$r | ConvertTo-Json -Compress -Depth 4',
   ].join('\n');
 }
 
-interface WindowsAnswer { gpus?: { name?: string; pnp?: string }[]; disk?: { health?: string } | null; fs?: string | null }
+export interface WindowsFacts {
+  /** Undefined when the graphics query failed (unknown). */
+  adapters: GpuAdapter[] | undefined;
+  cores: number | undefined;
+  /** Undefined when the backing partition could not be resolved. */
+  volume: { fileSystem: string | undefined; freeBytes: number | undefined; health: DiskHealth } | undefined;
+}
+
+interface WindowsAnswer {
+  gpus?: { name?: string; pnp?: string }[] | { name?: string; pnp?: string } | null;
+  cores?: unknown;
+  volume?: { fs?: unknown; free?: unknown; health?: unknown } | null;
+}
 
 /** Parse the Windows query's JSON (exported for tests). Software adapters are left out. */
 export function parseWindowsAnswer(text: string): WindowsFacts {
@@ -131,105 +293,278 @@ export function parseWindowsAnswer(text: string): WindowsFacts {
   try {
     answer = JSON.parse(text) as WindowsAnswer;
   } catch {
-    return { adapters: undefined, health: 'not-readable', fileSystem: undefined };
+    return { adapters: undefined, cores: undefined, volume: undefined };
   }
-  const list = Array.isArray(answer.gpus) ? answer.gpus : answer.gpus === undefined ? [] : [answer.gpus as { name?: string; pnp?: string }];
-  const adapters = list
-    .filter(gpu => typeof gpu.pnp === 'string' && !gpu.pnp.toUpperCase().startsWith('ROOT\\')
-      && !/^Microsoft (Basic|Remote) Display/iu.test(gpu.name ?? ''))
+  if (answer === null || typeof answer !== 'object') return { adapters: undefined, cores: undefined, volume: undefined };
+  const raw = answer.gpus;
+  const list = raw === null || raw === undefined ? undefined : Array.isArray(raw) ? raw : [raw];
+  const adapters = list?.filter(gpu => gpu !== null && typeof gpu === 'object' && typeof gpu.pnp === 'string'
+      && !gpu.pnp.toUpperCase().startsWith('ROOT\\') && !/^Microsoft (Basic|Remote) Display/iu.test(gpu.name ?? ''))
     .map(gpu => ({ vendor: /VEN_([0-9A-F]{4})/iu.exec(gpu.pnp ?? '')?.[1]?.toLowerCase(), name: gpu.name ?? '' }));
-  const raw = answer.disk?.health;
-  const health: DiskHealth = raw === 'Healthy' ? 'healthy' : raw === 'Warning' ? 'warning' : raw === 'Unhealthy' ? 'unhealthy' : 'not-readable';
-  // `Get-Volume` names the file system without administrator rights (`fsutil` needs them).
-  const fileSystem = typeof answer.fs === 'string' && /^[A-Za-z0-9]{2,16}$/u.test(answer.fs) ? answer.fs.toLowerCase() : undefined;
-  return { adapters, health, fileSystem };
+  const cores = typeof answer.cores === 'number' && Number.isSafeInteger(answer.cores) && answer.cores > 0 ? answer.cores : undefined;
+  let volume: WindowsFacts['volume'];
+  const v = answer.volume;
+  if (v !== null && v !== undefined && typeof v === 'object') {
+    const fileSystem = typeof v.fs === 'string' && /^[A-Za-z0-9]{2,16}$/u.test(v.fs) ? v.fs.toLowerCase() : undefined;
+    const freeBytes = typeof v.free === 'number' && Number.isSafeInteger(v.free) && v.free >= 0 ? v.free : undefined;
+    const health: DiskHealth = v.health === 'Healthy' ? 'healthy' : v.health === 'Warning' ? 'warning'
+      : v.health === 'Unhealthy' ? 'unhealthy' : 'not-readable';
+    volume = { fileSystem, freeBytes, health };
+  }
+  return { adapters, cores, volume };
 }
 
-interface WindowsFacts { adapters: GpuAdapter[] | undefined; health: DiskHealth; fileSystem: string | undefined }
-
-function windowsFacts(folder: string, env: Readonly<Record<string, string | undefined>>): WindowsFacts {
-  const letter = /^([A-Za-z]):[\\/]/u.exec(folder)?.[1];
-  const result = spawnSync(powershellPath(env), ['-NoProfile', '-NonInteractive', '-Command', windowsQueryScript(letter)], {
-    shell: false, encoding: 'utf8', windowsHide: true, timeout: QUERY_TIMEOUT_MS,
-  });
-  if (result.error !== undefined || result.status !== 0) return { adapters: undefined, health: 'not-readable', fileSystem: undefined };
-  return parseWindowsAnswer(result.stdout.trim());
+/** `realpath` gives `\\?\C:\...` for long paths: the drive form matches the partition's access path. */
+function plainWindowsPath(path: string): string {
+  return /^\\\\\?\\[A-Za-z]:\\/u.test(path) ? path.slice(4) : path;
 }
 
-function linuxAdapters(): GpuAdapter[] | undefined {
+// ---------------------------------------------------------------------------------------------------------------
+// Linux.
+
+/** The mount that holds `path` (longest mount point), from `/proc/self/mountinfo`: file system and device number. */
+export function mountFor(path: string, mountinfo: string): { fileSystem: string; device: string } | undefined {
+  let best: { point: string; fileSystem: string; device: string } | undefined;
+  for (const line of mountinfo.split('\n')) {
+    const separator = line.indexOf(' - ');
+    if (separator < 0) continue;
+    const fields = line.slice(0, separator).split(' ');
+    const fileSystem = line.slice(separator + 3).split(' ')[0];
+    const device = fields[2];
+    const point = fields[4]?.replace(/\\([0-7]{3})/gu, (_, octal: string) => String.fromCharCode(Number.parseInt(octal, 8)));
+    if (!point || !fileSystem || !device || !/^[0-9]+:[0-9]+$/u.test(device)) continue;
+    const inside = point === '/' || path === point || path.startsWith(point.endsWith('/') ? point : `${point}/`);
+    if (inside && (best === undefined || point.length > best.point.length)) best = { point, fileSystem: fileSystem.toLowerCase(), device };
+  }
+  return best === undefined ? undefined : { fileSystem: best.fileSystem, device: best.device };
+}
+
+/** Whole-disk names `smartctl` can be given; device-mapper, loop, md and the like are not a disk. */
+const DISK_NAME = /^(?:sd[a-z]{1,3}|hd[a-z]{1,3}|vd[a-z]{1,3}|xvd[a-z]{1,3}|nvme[0-9]{1,3}n[0-9]{1,3}|mmcblk[0-9]{1,3})$/u;
+
+/**
+ * The whole disk behind a block device's sysfs path (`realpath /sys/dev/block/M:m`): a partition maps to its parent
+ * folder, a whole disk to itself. Undefined for anything that is not a plain disk.
+ */
+export function diskFromSysfs(sysfsPath: string, isPartition: boolean): string | undefined {
+  const parts = sysfsPath.split('/').filter(Boolean);
+  const name = isPartition ? parts.at(-2) : parts.at(-1);
+  return name !== undefined && DISK_NAME.test(name) ? name : undefined;
+}
+
+/** `smartctl -H` result: status bits 0-2 must be clear; then PASSED / OK is healthy and FAILED is unhealthy. */
+export function parseSmartctl(status: number | null, stdout: string): DiskHealth {
+  if (status === null || (status & 7) !== 0) return 'not-readable';
+  if (/^SMART overall-health self-assessment test result:\s*PASSED\s*$/mu.test(stdout)
+    || /^SMART Health Status:\s*OK\s*$/mu.test(stdout)) return 'healthy';
+  if (/^SMART overall-health self-assessment test result:\s*FAILED/mu.test(stdout)) return 'unhealthy';
+  return 'not-readable';
+}
+
+const SMARTCTL_PATHS = ['/usr/sbin/smartctl', '/usr/bin/smartctl', '/sbin/smartctl', '/usr/local/sbin/smartctl'];
+
+async function linuxPhysicalCores(): Promise<{ cores: number; method: 'cpuinfo' | 'sysfs' } | undefined> {
   try {
-    const cards = readdirSync('/sys/class/drm').filter(name => /^card[0-9]+$/u.test(name));
-    const adapters: GpuAdapter[] = [];
-    for (const card of cards) {
+    const cores = physicalCoresFromCpuinfo(await readFile('/proc/cpuinfo', 'utf8'));
+    if (cores !== undefined) return { cores, method: 'cpuinfo' };
+  } catch {
+    // Try the topology below.
+  }
+  try {
+    const groups = new Set<string>();
+    for (const name of await readdir('/sys/devices/system/cpu')) {
+      if (!/^cpu[0-9]+$/u.test(name)) continue;
       try {
-        const vendor = readFileSync(`/sys/class/drm/${card}/device/vendor`, 'utf8').trim().replace(/^0x/u, '').toLowerCase();
-        adapters.push({ vendor, name: '' });
+        groups.add((await readFile(`/sys/devices/system/cpu/${name}/topology/core_cpus_list`, 'utf8')).trim());
       } catch {
-        // A card without a PCI vendor file (for example a virtual display) is left out.
+        groups.add((await readFile(`/sys/devices/system/cpu/${name}/topology/thread_siblings_list`, 'utf8')).trim());
       }
     }
-    return adapters;
+    return groups.size > 0 ? { cores: groups.size, method: 'sysfs' } : undefined;
   } catch {
     return undefined;
   }
 }
 
+async function linuxAdapters(): Promise<GpuAdapter[] | undefined> {
+  let cards: string[];
+  try {
+    cards = (await readdir('/sys/class/drm')).filter(name => /^card[0-9]+$/u.test(name));
+  } catch {
+    return undefined;
+  }
+  const adapters: GpuAdapter[] = [];
+  for (const card of cards) {
+    try {
+      const vendor = (await readFile(`/sys/class/drm/${card}/device/vendor`, 'utf8')).trim().replace(/^0x/u, '').toLowerCase();
+      adapters.push({ vendor, name: '' });
+    } catch {
+      // A card without a PCI vendor file (for example a virtual display) is left out.
+    }
+  }
+  return adapters;
+}
+
+async function linuxHealth(device: string, run: HelperRunner): Promise<{ health: DiskHealth; method: 'smartctl' | 'none' }> {
+  const none = { health: 'not-readable' as const, method: 'none' as const };
+  let disk: string | undefined;
+  try {
+    const sysfs = await realpath(`/sys/dev/block/${device}`);
+    const isPartition = await access(`${sysfs}/partition`).then(() => true, () => false);
+    disk = diskFromSysfs(sysfs, isPartition);
+  } catch {
+    return none;
+  }
+  if (disk === undefined) return none;
+  let smartctl: string | undefined;
+  for (const candidate of SMARTCTL_PATHS) {
+    if (await access(candidate).then(() => true, () => false)) {
+      smartctl = candidate;
+      break;
+    }
+  }
+  if (smartctl === undefined) return none;
+  // Read-only, no elevation; `-n standby` never wakes a sleeping disk (it then answers "not readable").
+  const result = await run(smartctl, ['-H', '-n', 'standby', `/dev/${disk}`],
+    { LC_ALL: 'C', PATH: '/usr/sbin:/usr/bin:/sbin:/bin' }, SMARTCTL_TIMEOUT_MS);
+  const health = parseSmartctl(result.status, result.stdout);
+  return { health, method: health === 'not-readable' ? 'none' : 'smartctl' };
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The report.
+
+/** The nearest existing folder at or above `path` (the Foundry folder may not exist yet). */
+async function existingAncestor(path: string): Promise<string> {
+  let current = resolve(path);
+  for (;;) {
+    if (await access(current).then(() => true, () => false)) return current;
+    const parent = dirname(current);
+    if (parent === current) return current;
+    current = parent;
+  }
+}
+
+let stalled = 0;
+/** How many probes of this process passed the deadline and may still hold the event loop (the bin then exits). */
+export function stalledProbes(): number {
+  return stalled;
+}
+
+export interface GatherOptions {
+  /** The report's deadline. Default `CHECK_DEADLINE_MS`. */
+  deadlineMs?: number;
+  /** TEST ONLY: replace the helper runner (a stalled probe). */
+  run?: HelperRunner;
+}
+
+interface DiskFacts {
+  freeBytes: number | null;
+  fileSystem: string | null;
+  fileSystemMethod: CheckReport['disk']['fileSystemMethod'];
+  health: DiskHealth;
+  healthMethod: CheckReport['disk']['healthMethod'];
+}
+
+const UNKNOWN_DISK: DiskFacts = { freeBytes: null, fileSystem: null, fileSystemMethod: 'none', health: 'not-readable', healthMethod: 'none' };
+
 /** Gather the report. `vaultHome` is the resolved Foundry folder (it need not exist). */
 export async function gatherCheck(vaultHome: string, env: Readonly<Record<string, string | undefined>> = process.env,
-  platform: string = process.platform): Promise<CheckReport> {
+  platform: string = process.platform, options: GatherOptions = {}): Promise<CheckReport> {
+  const deadlineMs = options.deadlineMs ?? CHECK_DEADLINE_MS;
+  const run = options.run ?? runHelper;
+  const started = Date.now();
+  const remaining = () => Math.max(1, deadlineMs - (Date.now() - started));
   const totalBytes = totalmem();
   const freeBytes = freemem();
-  const cores = availableParallelism();
-  const folder = existingAncestor(vaultHome);
+  const logical = availableParallelism();
 
-  let diskFree: number | null = null;
-  try {
-    const stats = statfsSync(folder);
-    diskFree = Number(stats.bavail) * Number(stats.bsize);
-  } catch {
-    diskFree = null;
-  }
-  let fileSystem: string | null = null;
-  let fileSystemMethod = 'none';
-  let fileSystemRefused = false;
-  try {
-    const { fatFileSystems, probeFileSystem } = await import('vault/second-copy');
-    const report = probeFileSystem(folder);
-    fileSystem = report.type ?? null;
-    fileSystemMethod = report.method;
-    fileSystemRefused = fileSystem !== null && fatFileSystems().has(fileSystem);
-  } catch {
-    fileSystem = null;
-  }
+  let partial = false;
+  let deadlineTimer: { unref(): void } | undefined;
+  const deadline = new Promise<'deadline'>(resolveDeadline => {
+    deadlineTimer = setTimeout(() => resolveDeadline('deadline'), deadlineMs);
+  });
+  /** Race one probe against the shared deadline; a late probe gives `fallback` and marks the report partial. */
+  const bounded = async <T>(probe: Promise<T>, fallback: T): Promise<T> => {
+    let settled = false;
+    const guarded = probe.then(value => { settled = true; return value; }, () => { settled = true; return fallback; });
+    const winner = await Promise.race([guarded, deadline]);
+    if (winner === 'deadline' && !settled) {
+      partial = true;
+      stalled += 1;
+      void guarded.then(() => { stalled -= 1; });
+      return fallback;
+    }
+    return winner as T;
+  };
 
+  let cpu: Pick<CheckReport['cpu'], 'cores' | 'method'> = { cores: null, method: 'none' };
   let adapters: GpuAdapter[] | undefined;
   let gpuMethod: CheckReport['gpu']['method'] = 'none';
-  let health: DiskHealth = 'not-readable';
-  let healthMethod: CheckReport['disk']['healthMethod'] = 'none';
-  if (platform === 'win32') {
-    const facts = windowsFacts(folder, env);
-    adapters = facts.adapters;
-    if (adapters !== undefined) gpuMethod = 'cim';
-    health = facts.health;
-    if (health !== 'not-readable') healthMethod = 'storage-cmdlet';
-    if (fileSystem === null && facts.fileSystem !== undefined) {
-      const { fatFileSystems } = await import('vault/second-copy');
-      fileSystem = facts.fileSystem;
-      fileSystemMethod = 'storage-cmdlet';
-      fileSystemRefused = fatFileSystems().has(fileSystem);
+  let disk: DiskFacts = UNKNOWN_DISK;
+  const fat = async (name: string | undefined) => name !== undefined && (await import('vault/second-copy')).fatFileSystems().has(name);
+  let fileSystemRefused = false;
+
+  try {
+    const folder = await bounded(existingAncestor(vaultHome).then(found => realpath(found)), undefined);
+    if (platform === 'win32') {
+      const answer = await bounded(run(powershellPath(env), ['-NoProfile', '-NonInteractive', '-Command', windowsQueryScript()],
+        { ...env, [CHECK_PATH_VARIABLE]: folder === undefined ? '' : plainWindowsPath(folder) }, remaining()), undefined);
+      const facts = answer !== undefined && answer.status === 0 && !answer.timedOut
+        ? parseWindowsAnswer(answer.stdout.trim()) : { adapters: undefined, cores: undefined, volume: undefined };
+      if (answer?.timedOut === true) partial = true;
+      adapters = facts.adapters;
+      if (adapters !== undefined) gpuMethod = 'cim';
+      if (facts.cores !== undefined) cpu = { cores: facts.cores, method: 'cim' };
+      if (facts.volume !== undefined && folder !== undefined) {
+        disk = {
+          freeBytes: facts.volume.freeBytes ?? null,
+          fileSystem: facts.volume.fileSystem ?? null,
+          fileSystemMethod: facts.volume.fileSystem === undefined ? 'none' : 'storage-cmdlet',
+          health: facts.volume.health,
+          healthMethod: facts.volume.health === 'not-readable' ? 'none' : 'storage-cmdlet',
+        };
+      }
+    } else if (platform === 'linux') {
+      const [cores, found, volume] = await Promise.all([
+        bounded(linuxPhysicalCores(), undefined),
+        bounded(linuxAdapters(), undefined),
+        folder === undefined ? Promise.resolve(undefined) : bounded((async () => {
+          const mount = mountFor(folder, await readFile('/proc/self/mountinfo', 'utf8'));
+          if (mount === undefined) return undefined;
+          const stats = await statfs(folder);
+          const health = await linuxHealth(mount.device, (command, args, helperEnv, timeoutMs) =>
+            run(command, args, helperEnv, Math.min(timeoutMs, remaining())));
+          return { mount, free: Number(stats.bavail) * Number(stats.bsize), health };
+        })(), undefined),
+      ]);
+      if (cores !== undefined) cpu = cores;
+      adapters = found;
+      if (adapters !== undefined) gpuMethod = 'sysfs';
+      if (volume !== undefined) {
+        disk = {
+          freeBytes: Number.isSafeInteger(volume.free) ? volume.free : null,
+          fileSystem: volume.mount.fileSystem,
+          fileSystemMethod: 'mountinfo',
+          health: volume.health.health,
+          healthMethod: volume.health.method,
+        };
+      }
     }
-  } else if (platform === 'linux') {
-    adapters = linuxAdapters();
-    if (adapters !== undefined) gpuMethod = 'sysfs';
+    fileSystemRefused = await fat(disk.fileSystem ?? undefined);
+  } finally {
+    clearTimeout(deadlineTimer);
   }
+
   const gpu = adapters === undefined ? { present: null, discrete: null } : summariseGpus(adapters);
-  const tier = tierFor(totalBytes, cores, gpu.discrete);
+  const tier = tierFor(totalBytes, cpu.cores, gpu.discrete);
   return {
     ram: { totalBytes, freeBytes },
-    cpu: { cores },
+    cpu: { cores: cpu.cores, logical, method: cpu.method },
     gpu: { ...gpu, method: gpuMethod },
-    disk: { freeBytes: diskFree, fileSystem, fileSystemMethod, fileSystemRefused, health, healthMethod },
+    disk: { ...disk, fileSystemRefused },
     tier: { ...tier, halfFreeRamBytes: Math.floor(freeBytes / 2) },
+    partial,
   };
 }
 
@@ -239,17 +574,18 @@ function gibText(bytes: number | null): string {
 
 /** The text form of the report (the path is never printed). */
 export function checkText(report: CheckReport): string {
-  const { gpu, disk, tier } = report;
+  const { cpu, gpu, disk, tier } = report;
   const graphics = gpu.present === null ? 'unknown' : !gpu.present ? 'none found'
-    : gpu.discrete === true ? 'a separate graphics card' : gpu.discrete === false ? 'built-in graphics only' : 'found (type unknown)';
+    : gpu.discrete === true ? 'a separate graphics card' : 'found (not verified as a separate card)';
   const health = disk.health === 'not-readable' ? 'not readable on this computer' : disk.health;
   return `Memory: ${gibText(report.ram.totalBytes)} in total, ${gibText(report.ram.freeBytes)} free now.\n`
-    + `Processor: ${report.cpu.cores} cores.\n`
+    + `Processor: ${cpu.cores === null ? 'unknown number of' : cpu.cores} cores (${cpu.logical} threads).\n`
     + `Graphics: ${graphics}.\n`
     + `Drive of the Foundry folder: ${gibText(disk.freeBytes)} free, file system ${disk.fileSystem ?? 'unknown'}.\n`
     + (disk.fileSystemRefused ? 'This drive is formatted FAT32 or FAT: it cannot hold a vault. Choose another drive.\n' : '')
     + `Disk health: ${health}.\n`
     + `${tier.tier === null ? 'Below the minimum' : `Tier ${tier.tier}`}: ${tier.reason}.\n`
+    + (report.partial ? 'Some checks did not finish in time; they show as unknown.\n' : '')
     + 'Nothing is switched on by tier yet. No feature is ever switched on that needs more than half of the free memory'
     + ` (${gibText(tier.halfFreeRamBytes)} now).\n`;
 }

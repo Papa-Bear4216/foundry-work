@@ -131,7 +131,9 @@ describe('Wizard HTTP security & opener (W2, B1, B2)', () => {
       const step1Json = JSON.parse(step1.body);
       assert.equal(step1Json.ok, true);
       assert.ok(typeof step1Json.check?.ram?.totalBytes === 'number');
-      assert.ok(typeof step1Json.check?.cpu?.cores === 'number');
+      assert.ok(step1Json.check?.cpu?.cores === null || typeof step1Json.check?.cpu?.cores === 'number');
+      assert.equal(typeof step1Json.check?.cpu?.logical, 'number');
+      assert.equal(typeof step1Json.check?.partial, 'boolean');
     } finally {
       await handle.close('closed');
       rmSync(dir, { recursive: true, force: true });

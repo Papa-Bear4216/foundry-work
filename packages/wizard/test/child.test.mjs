@@ -76,7 +76,8 @@ describe('ChildRunner & childArguments (W1, B2, A-59)', () => {
       assert.equal(checkRes.code, 0, checkRes.errorLine);
       assert.equal(checkRes.killed, false);
       assert.equal(typeof checkRes.json?.ram?.totalBytes, 'number');
-      assert.equal(typeof checkRes.json?.cpu?.cores, 'number');
+      assert.equal(typeof checkRes.json?.cpu?.logical, 'number');
+      assert.equal(typeof checkRes.json?.partial, 'boolean');
 
       // Keyless: no secret goes to this child.
       const statusRes = await runner.run({ command: 'vault status', vault: home });
