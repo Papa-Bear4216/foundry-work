@@ -526,7 +526,8 @@ export async function runCli(argv: readonly string[], options: RunOptions = {}):
     const readOnlyStatus = run.command === 'redact status' || run.command === 'erase status';
     // R34-3: the supervisor (this thread) creates and owns status' temporary folder, outside the home only.
     if (readOnlyStatus) request.statusScratch = withFixedFileErrors(() => statusScratchOutside(home, folder => { scratch = folder; }));
-    if (!anchorOnly && !readOnlyStatus) {
+    // A4: the drill takes the home lock itself, only after releasing its throwaway index writer.
+    if (!anchorOnly && !readOnlyStatus && run.command !== 'vault drill') {
       withFixedFileErrors(() => {
         if (run.command === 'init') mkdirSync(home, { recursive: true, mode: 0o700 });
         lock = acquireLock(join(home, LOCK_NAME), run.command, io.err);
@@ -543,6 +544,9 @@ export async function runCli(argv: readonly string[], options: RunOptions = {}):
   };
   const report = (error: unknown): number => {
     const mapped = mapError(error);
+    if (!finished && run.command === 'vault drill' && run.json) {
+      io.out(JSON.stringify({ ok: false, code: mapped.code, reason: mapped.message }) + '\n');
+    }
     if (!finished && run.debug) {
       const texts = [secrets.passphrase, secrets.recoveryKey, secrets.newPassphrase]
         .filter((bytes): bytes is Buffer => bytes !== undefined && bytes.byteLength > 0)
@@ -576,6 +580,9 @@ export async function runCli(argv: readonly string[], options: RunOptions = {}):
     // Programmatic: cancel a pending stdin read before the unbounded wait for the worker (the pre-R37 order).
     if (!options.exitOnTimeout) pendingRead?.cancel();
     await stopWorker(handle, options.exitOnTimeout === true);
+    if (run.command === 'vault drill' && run.json) {
+      io.out(JSON.stringify({ ok: false, code: result.code, reason: result.message }) + '\n');
+    }
     io.err(errorLine({ code: result.code, message: result.message, exit: 2 }, postPublishGuidance(handle)));
     handle.rekeyGuidancePrinted = true;
     // The bin: end the process now and leave the lock. If terminate timed out, the worker may still be writing until

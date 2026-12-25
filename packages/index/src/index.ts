@@ -5,9 +5,9 @@ export type { DeriveItem, ProjectionOptions, ProjectionResult } from './projecti
 export { search } from './search.ts';
 export type { SearchHit, SearchOptions } from './search.ts';
 export {
-  assertKeyringNotOlder, openItemKeyLookup, readIndexGeneration, readProvenIndexGeneration, rebuildIndex, removeStatusScratch, rebuildIndexUnlessCurrent, searchIndex,
+  assertKeyringNotOlder, authenticateCopyKeyring, openItemKeyLookup, readIndexGeneration, readProvenIndexGeneration, rebuildIndex, removeStatusScratch, rebuildIndexUnlessCurrent, searchIndex,
   updateIndex,
 } from './store.ts';
 export type {
-  IndexGeneration, IndexItemKeyLookup, IndexStoreOptions, ProvenIndexGeneration, RebuildResult, TombstoneSet,
+  AuthenticatedCopyKeyring, IndexGeneration, IndexItemKeyLookup, IndexStoreOptions, ProvenIndexGeneration, RebuildResult, TombstoneSet,
 } from './store.ts';

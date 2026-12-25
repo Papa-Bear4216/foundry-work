@@ -34,6 +34,7 @@ export type CommandName =
   // P-3: Mode B second copy, write-once export and reminders (Architecture 8.1, A-44).
   | 'vault copy init'
   | 'vault seal'
+  | 'vault drill'
   | 'vault session'
   | 'vault status'
   | 'vault reminder'
@@ -43,9 +44,9 @@ export type CommandName =
   | 'vault schedule status'
   | 'vault schedule remove';
 
-/** P-3 commands: `vault copy init`, `vault seal` and `vault session` are keyed; the others never read a key. */
+/** Commands with second-copy operands and the related status, export and scheduling commands. */
 export const SECOND_COPY_COMMANDS: readonly CommandName[] = [
-  'vault copy init', 'vault seal', 'vault session', 'vault status', 'vault reminder', 'vault export-iso',
+  'vault copy init', 'vault seal', 'vault session', 'vault drill', 'vault status', 'vault reminder', 'vault export-iso',
   'vault verify-copy', 'vault schedule set', 'vault schedule status', 'vault schedule remove',
 ];
 
@@ -81,6 +82,7 @@ export const DEFAULT_TIMEOUTS: Readonly<Record<CommandName, number>> = {
   'vault schedule remove': 120,
   'vault reminder': 3600,
   'vault seal': 21600,
+  'vault drill': 86400,
   'vault session': 21600,
   'vault export-iso': 21600,
   'vault verify-copy': 3600,
@@ -134,6 +136,7 @@ const COMMANDS: Readonly<Record<CommandName, CommandSpec>> = {
   // Keyed since fix round 1 (R18-2): it appends a `copy.registered` event before it writes the register.
   'vault copy init': { words: 3, positional: 'target', options: [...COMMON, ...CREDENTIAL, 'json', 'label', 'adopt'], keyed: true },
   'vault seal': { words: 2, positional: 'target', options: [...COMMON, ...CREDENTIAL, 'json', 'copy', 'anchor-svg', 'qr-invert'], keyed: true },
+  'vault drill': { words: 2, positional: 'target', options: [...COMMON, ...CREDENTIAL, 'json', 'copy'], keyed: true },
   'vault session': { words: 2, positional: 'target', options: [...COMMON, ...CREDENTIAL, 'json', 'copy', 'anchor-svg', 'qr-invert'], keyed: true },
   'vault status': { words: 2, options: [...COMMON, 'json'], keyed: false },
   'vault reminder': { words: 2, options: [...COMMON, 'json', 'verify'], keyed: false },
@@ -222,7 +225,7 @@ function commandOf(positionals: readonly string[]): CommandName | undefined {
     return `vault schedule ${third}`;
   }
   if (first === 'vault' && (second === 'seal' || second === 'session' || second === 'status' || second === 'reminder'
-    || second === 'export-iso' || second === 'verify-copy')) {
+    || second === 'export-iso' || second === 'verify-copy' || second === 'drill')) {
     return `vault ${second}`;
   }
   if (first === 'init' || first === 'import' || first === 'search') return first;
@@ -443,6 +446,9 @@ export function parseCommandLine(argv: readonly string[], env: Readonly<Record<s
   for (const name of ['label', 'copy', 'anchor-svg'] as const) {
     if (values[name] !== undefined && !textOption(values[name])) throw usage(`--${name} needs a value`);
   }
+  if (command === 'vault drill' && values.copy !== undefined && !/^[0-9a-f]{32}$/u.test(String(values.copy))) {
+    throw usage('--copy needs a copy id (32 lowercase hexadecimal digits)');
+  }
   if (spec.positional === 'target' || spec.positional === 'output') checkPathOperands([operand, textOption(values['anchor-svg'])]);
   if (command === 'profile erase' || command === 'collection erase' || command === 'erase status') {
     checkErase(command, operand, values.confirm);
@@ -533,6 +539,7 @@ Commands:
   vault copy init <folder>                  Prepare a second-copy folder on an external drive.
   vault seal <folder>                       Seal the vault and bring the second copy up to date.
   vault session <folder>                    The same as vault seal (the Mode B vault session).
+  vault drill <copy>                        Prove a credential and check a second copy without writing to it.
   vault status                              Show the second copies and when each was last sealed.
   vault export-iso <file.iso>               Write the sealed vault as a disc image (no keyring).
   vault verify-copy <folder>                Check a second copy against an anchor or the last seal (no key).
@@ -558,6 +565,9 @@ terminal prompt, or from stdin with --passphrase-stdin / --recovery-key-stdin.
   'search': 'Usage: foundry search <query> [--from <date>] [--until <date>] [--source <s>] [--profile <p>]\n'
     + '       [--collection <c>] [--tier <t>] [--limit <1-1000>] [--json] [--passphrase-stdin | --recovery-key-stdin]\n',
   'vault verify': 'Usage: foundry vault verify [--json]\n',
+  'vault drill': 'Usage: foundry vault drill <copy> [--copy <id>] [--json] [--passphrase-stdin | --recovery-key-stdin]\n'
+    + '  The typed credential must open both the working vault and the registered copy. The copy is read-only.\n'
+    + '  Default timeout: 86400 seconds (24 hours).\n',
   'index rebuild': 'Usage: foundry index rebuild [--json] [--passphrase-stdin | --recovery-key-stdin]\n',
   'vault reset-passphrase': 'Usage: foundry vault reset-passphrase [--recovery-key-stdin] [--passphrase-stdin]\n'
     + '  With both flags, stdin line 1 is the recovery key and line 2 the new passphrase.\n',

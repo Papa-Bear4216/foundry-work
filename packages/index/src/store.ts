@@ -13,7 +13,7 @@ import {
   createUnlockSession, decodeKeyring, decodeVaultMetadata, insideCopy, isIndexOnlyKeyring, openVaultReplay, rankedLock,
   readVaultMetadata, retireIndexKey, snapshotCredential, stageIndexKey, tombstoneKey, unlockVault, writeIndexKeyring,
 } from 'vault';
-import type { CopyReadReport, SecondCopyRead, Unlock, VaultCredential, VerifyOptions } from 'vault';
+import type { CopyReadReport, SecondCopyRead, Unlock, UnlockSession, VaultCredential, VerifyOptions } from 'vault';
 import { assertIndexPolicy, IndexError, openSqlDriver, transaction } from './driver.ts';
 import type { IndexPolicy, SqlDriver, SqlStatement } from './driver.ts';
 import {
@@ -69,10 +69,28 @@ export interface IndexStoreOptions {
    * session (m7). The index folder must be absent, empty, or marked by an earlier copy-mode rebuild (m8); a marked
    * folder and an index-only keyring at `indexKeyring` are an earlier drill's useless leftovers and are removed first.
    * Anything else there is refused (CONFIG), never touched.
+   * P-4b (D2): `authenticated` is an optional proof from `authenticateCopyKeyring` for these exact bytes.
+   * With it, reuse that proof's separate copy session instead of deriving again. Never pass a working session.
    */
-  secondCopy?: { read: SecondCopyRead; keyring: Buffer; indexKeyring: string };
+  secondCopy?: { read: SecondCopyRead; keyring: Buffer; indexKeyring: string; authenticated?: AuthenticatedCopyKeyring };
   /** TEST ONLY (P-4a fix r2 m6): runs just before each throwaway-keyring write, stage or retire of a second-copy read. */
   indexKeyringCheckpoint?: (step: 'write' | 'stage' | 'retire') => void;
+}
+
+export interface AuthenticatedCopyKeyring {
+  dispose(): void;
+}
+
+const copyUnlocks = new WeakMap<AuthenticatedCopyKeyring, { session: UnlockSession; sha256: string }>();
+
+/** Prove a typed credential on this exact copy snapshot before a drill creates staging. Caller owns disposal. */
+export function authenticateCopyKeyring(bytes: Buffer, vaultId: string, credential: VaultCredential): AuthenticatedCopyKeyring {
+  const snapshot = Buffer.from(bytes);
+  const sha256 = hash(snapshot);
+  const session = createUnlockSession(snapshot, vaultId, credential);
+  const unlock = Object.freeze({ dispose: () => session.dispose() });
+  copyUnlocks.set(unlock, { session, sha256 });
+  return unlock;
 }
 
 /** P-4a (A-58): what `rebuildIndex` returns; `copy` only with the `secondCopy` option. */
@@ -133,6 +151,7 @@ interface Store {
   policy: IndexPolicy;
   /** P-4a fix r1 (B6): a second-copy read's keyring snapshot (copied once from the option). */
   copyKeyring?: Buffer;
+  copySession?: UnlockSession | undefined;
   /** P-4a fix r2 (M2): the ephemeral credential of this rebuild's throwaway keyring (memory only, wiped after). */
   indexCredential?: { recoveryKey: Buffer };
 }
@@ -204,6 +223,15 @@ function prepareCopyStore(
   }
   const copyKeyring = Buffer.from(secondCopy.keyring);
   const { vault_id: vaultId } = readVaultMetadata(vault);
+  let copySession: UnlockSession | undefined;
+  const authenticated = secondCopy.authenticated;
+  if (authenticated !== undefined) {
+    const proof = copyUnlocks.get(authenticated);
+    if (!proof || proof.session.disposed || proof.session.vaultId !== vaultId || proof.sha256 !== hash(copyKeyring)) {
+      throw new IndexError('CONFIG', 'The authenticated copy keyring must match this copy snapshot.');
+    }
+    copySession = proof.session;
+  }
   const folder = lstatSync(directory, { throwIfNoEntry: false });
   let reset: string[] = [];
   if (folder !== undefined) {
@@ -247,7 +275,7 @@ function prepareCopyStore(
     }
     throw error;
   }
-  return { directory, vault, vaultId, policy, copyKeyring, indexCredential: { recoveryKey: ephemeral } };
+  return { directory, vault, vaultId, policy, copyKeyring, copySession, indexCredential: { recoveryKey: ephemeral } };
 }
 
 // The serialization lock lives in a separate file. Catalog transactions must
@@ -265,6 +293,7 @@ function openWriterLock(store: Store): SqlDriver {
  * The caller's credential object is read once here; `unlockVault` takes its own snapshot of the secret field.
  */
 function withUnlock<T>(store: Store, opts: IndexStoreOptions, work: (credential: Unlock) => T, copyCredential?: VaultCredential): T {
+  if (store.copySession !== undefined) return work({ session: store.copySession });
   const credential = copyCredential ?? opts.credential;
   if (credential !== null && typeof credential === 'object' &&
       (credential as { session?: unknown }).session !== undefined) {
