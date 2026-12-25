@@ -9,7 +9,7 @@
 import { Buffer } from 'node:buffer';
 import { spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { lstatSync, readFileSync, readdirSync } from 'node:fs';
 import { join, resolve as resolvePath } from 'node:path';
 import process from 'node:process';
 import { setFlagsFromString } from 'node:v8';
@@ -17,16 +17,17 @@ import { runInNewContext } from 'node:vm';
 import type { IndexStoreOptions, TombstoneSet } from 'foundry-index';
 import type { ConsentRecord, ErasureIndex, ProfileId, UserSensitivityRule } from 'foundry-profiles';
 import type { ImportResult } from 'importers';
-import type { ErasedTargets, UnlockSession, UnlockedKeyring, VaultAppend, VaultRecordLocation } from 'vault';
+import type { ErasedTargets, KeyringComparison, UnlockSession, UnlockedKeyring, VaultAppend, VaultCredential, VaultRecordLocation } from 'vault';
 // Types only (erased): the P-3 modules themselves load through `await import('vault/second-copy')` in their handlers.
 import type { CommandRunner, CopyCheckpoint, FileSystemProbe } from 'vault/second-copy';
-import { checkPathOperands, SECOND_COPY_COMMANDS } from './args.ts';
+import { checkPathOperands, RESTORE_EMPTY, SECOND_COPY_COMMANDS } from './args.ts';
 import type { CommandName, SearchFilters } from './args.ts';
 import {
   CliError, debugText, ERASE_CONSENT_NOTE, ERASE_LIMITS, errorLine, IMPORT_REFUSED_REDACTED_TEXT, isRecoveryFormatError,
   mapError, redactLimitsFor, usage,
 } from './errors.ts';
-import { fixedFileError, homeSystemError, isSystemError, withFixedFileErrors, withHomeSystemErrors } from './files.ts';
+import { errnoCode, fixedFileError, homeSystemError, isSystemError, readSmallRegularFile, withFixedFileErrors, withHomeSystemErrors } from './files.ts';
+import { LOCK_NAME as RESTORE_LOCK_NAME } from './lock.ts';
 
 export const PROFILE: ProfileId = 'me';
 /** `ensureCollectionKeys` accepts at most this many distinct names per call. */
@@ -145,6 +146,11 @@ export interface TestHooks {
   secondCopyProbe?: FileSystemProbe;
   /** P-3, inline only: a crash point inside the copy (`vault seal`), like a pulled drive. */
   copyCheckpoint?: (point: CopyCheckpoint, segment: number) => void;
+  /** P-4b, inline only: interrupt or inspect an in-progress drill index rebuild. */
+  drillCheckpoint?: (staging: string) => void;
+  /** P-4b, inline only: change the source or stop at a restore phase boundary. */
+  restoreCheckpoint?: (point: 'stage-entry-removed' | 'before-stage' | 'before-copy' | 'mid-copy' | 'before-rebuild' | 'vault-published',
+    staging: string) => void;
   /** P-3, inline only: records scheduler argv instead of running `schtasks`, `systemctl` or `crontab`. */
   schedulerRunner?: CommandRunner;
   /** P-3: the scheduler platform and Linux config folder to use (default: this OS and `$XDG_CONFIG_HOME`). */
@@ -262,6 +268,8 @@ class Context {
   rekeyPrinted: string | undefined;
   /** `init` failed before the rename and left its staging folder (this name, inside H). */
   initLeftover: string | undefined;
+  restoreLeftover: string | undefined;
+  restorePublished = false;
 
   constructor(readonly request: CommandRequest, readonly io: CommandIo, readonly hooks: TestHooks) {
     this.paths = homePaths(request.home);
@@ -2636,6 +2644,497 @@ async function verifyCopyCommand(ctx: Context): Promise<void> {
   ctx.out(`Second copy OK: segment ${checked.segment}; ${against}.\n`);
 }
 
+const RESTORE_STAGE_PREFIX = '.restore-';
+const RESTORE_MARKER = 'restore-stage';
+const RESTORE_STAGE_NAME = /^\.restore-[0-9a-f]{16}$/u;
+const restoreMarker = (name: string) => `foundry-restore/1 ${name}\n`;
+
+function restoreStageEntries(home: string, name: string): string[] | undefined {
+  if (!RESTORE_STAGE_NAME.test(name)) return undefined;
+  const folder = join(home, name);
+  if (!lstatSync(folder, { throwIfNoEntry: false })?.isDirectory()) return undefined;
+  const expected = Buffer.from(restoreMarker(name));
+  const marker = readSmallRegularFile(join(folder, RESTORE_MARKER), expected.length);
+  // Crashes before marker creation or after marker deletion can leave an empty folder. A torn write
+  // is recoverable only if its bytes match a prefix of our marker and there is nothing else to delete.
+  const entries = readdirSync(folder);
+  if (marker === 'missing' && entries.length === 0) return entries;
+  if (typeof marker !== 'string' && marker.equals(expected.subarray(0, marker.length))
+    && (marker.length === expected.length || (entries.length === 1 && entries[0] === RESTORE_MARKER))) return entries;
+  return undefined;
+}
+
+/** Let acquireLock handle an earlier restore's lock, even if it never made a staging folder. */
+export function checkRestoreHome(home: string, lockHeld: boolean): string | undefined {
+  const info = lstatSync(home, { throwIfNoEntry: false });
+  if (!info) return undefined;
+  if (!info.isDirectory()) throw new CliError('NOT_EMPTY', `restore needs ${RESTORE_EMPTY}`);
+  const names = readdirSync(home);
+  const stages = names.filter(name => RESTORE_STAGE_NAME.test(name));
+  const candidate = stages.length === 1 ? stages[0] : undefined;
+  const stage = candidate !== undefined && restoreStageEntries(home, candidate) !== undefined ? candidate : undefined;
+  const hasVault = names.some(name => name.toLowerCase() === 'vault');
+  const earlierLock = () => {
+    const raw = readSmallRegularFile(join(home, RESTORE_LOCK_NAME), 4096);
+    if (typeof raw === 'string') return false;
+    try { return JSON.parse(raw.toString('utf8'))?.command === 'vault restore'; } catch { return false; }
+  };
+  if (hasVault || names.some(name => name !== stage
+    && !(name === RESTORE_LOCK_NAME && (lockHeld || earlierLock())))) {
+    const leftover = hasVault && stage !== undefined
+      ? `; the unfinished staging folder "${stage}" stays in the Foundry folder; delete it manually`
+      : stage === undefined && stages.length > 0 ? `; check staging candidate "${stages[0]}" in the Foundry folder` : '';
+    throw new CliError('NOT_EMPTY', `restore needs ${RESTORE_EMPTY}${leftover}`);
+  }
+  return stage;
+}
+
+export async function parseRestoreAnchor(value: string | undefined) {
+  const { parseAnchor } = await import('vault/second-copy');
+  if (!value?.trim()) throw usage('vault restore requires --anchor <text>');
+  try { return parseAnchor(value); } catch { throw usage('--anchor needs the compact text of a Foundry chain-head anchor'); }
+}
+
+type RestoreFs = typeof import('node:fs');
+type RestoreDigest = { bytes: number; sha256: string };
+
+function restoreChanged(): CliError {
+  return new CliError('CHANGED', 'the copy changed after inspection; nothing was published');
+}
+
+function restoreRead<T>(read: () => T): T {
+  try { return read(); } catch (error) {
+    if (isSystemError(error)) throw restoreChanged();
+    throw error;
+  }
+}
+
+function openRestoreFile(fs: RestoreFs, path: string): number {
+  return fs.openSync(path,
+    fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0));
+}
+
+/** Transfer only inspected bytes, then hash the staged file, never reparse the source's manifest. */
+function copyRestoreFile(fs: RestoreFs, source: string, dest: string, expected: RestoreDigest, buffer: Buffer): void {
+  if (!restoreRead(() => fs.lstatSync(source)).isFile()) throw restoreChanged();
+  const input = restoreRead(() => openRestoreFile(fs, source));
+  try {
+    const stat = restoreRead(() => fs.fstatSync(input));
+    if (!stat.isFile() || stat.size !== expected.bytes) throw restoreChanged();
+    const output = fs.openSync(dest, 'wx', 0o600);
+    try {
+      for (let left = expected.bytes; left > 0;) {
+        const n = restoreRead(() => fs.readSync(input, buffer, 0, Math.min(left, buffer.length), null));
+        if (n === 0) throw restoreChanged();
+        for (let at = 0; at < n;) {
+          const written = fs.writeSync(output, buffer, at, n - at);
+          if (written === 0) throw new CliError('IO', 'could not write the staged vault');
+          at += written;
+        }
+        left -= n;
+      }
+      if (restoreRead(() => fs.fstatSync(input)).size !== expected.bytes) throw restoreChanged();
+      fs.fsyncSync(output);
+    } finally { fs.closeSync(output); }
+  } finally { fs.closeSync(input); }
+  verifyRestoreFile(fs, dest, expected, buffer);
+}
+
+function verifyRestoreFile(fs: RestoreFs, path: string, expected: RestoreDigest, buffer: Buffer): void {
+  const staged = openRestoreFile(fs, path);
+  try {
+    const hash = createHash('sha256');
+    let size = 0;
+    for (let n = fs.readSync(staged, buffer, 0, buffer.length, null); n > 0;
+      n = fs.readSync(staged, buffer, 0, buffer.length, null)) {
+      size += n;
+      if (size > expected.bytes) throw restoreChanged();
+      hash.update(buffer.subarray(0, n));
+    }
+    if (size !== expected.bytes || hash.digest('hex') !== expected.sha256) throw restoreChanged();
+  } finally { fs.closeSync(staged); }
+}
+
+function syncRestoreDirectory(fs: RestoreFs, dir: string): void {
+  if (process.platform === 'win32') return; // As in the codec, Windows does not expose a syncable directory fd.
+  const fd = fs.openSync(dir, 'r');
+  try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+}
+
+function removeRestoreStage(fs: RestoreFs, home: string, name: string, hooks: TestHooks): void {
+  const entries = restoreStageEntries(home, name);
+  if (entries === undefined) throw new CliError('NOT_EMPTY', `restore needs ${RESTORE_EMPTY}`);
+  const staging = join(home, name);
+  for (const entry of entries) {
+    if (entry === RESTORE_MARKER) continue;
+    // rm unlinks symlinks rather than traversing them; the staging root itself must be a real directory.
+    fs.rmSync(join(staging, entry), { recursive: true });
+    hooks.restoreCheckpoint?.('stage-entry-removed', staging);
+  }
+  syncRestoreDirectory(fs, staging);
+  if (entries.includes(RESTORE_MARKER)) fs.unlinkSync(join(staging, RESTORE_MARKER));
+  fs.rmdirSync(staging);
+}
+
+function writeRestoreFile(fs: RestoreFs, path: string, data: string | Buffer): void {
+  const fd = fs.openSync(path, 'wx', 0o600);
+  try {
+    const bytes = typeof data === 'string' ? Buffer.from(data) : data;
+    for (let at = 0; at < bytes.length;) {
+      const n = fs.writeSync(fd, bytes, at, bytes.length - at);
+      if (n === 0) throw new CliError('IO', 'could not write the staged vault');
+      at += n;
+    }
+    fs.fsyncSync(fd);
+  } finally { fs.closeSync(fd); }
+}
+
+async function restoreCommand(ctx: Context): Promise<void> {
+  const anchor = await parseRestoreAnchor(ctx.request.anchor);
+  const copy = await import('vault/second-copy');
+  const vault = await import('vault');
+  const fs = await import('node:fs');
+  const { home, target } = ctx.request;
+  if (!target) throw usage('vault restore needs a copy folder');
+  if (!vault.heldLockNames().includes('home')) throw new CliError('CONFIG', 'restore requires the Foundry home lock');
+  const leftover = checkRestoreHome(home, true);
+  const oldStage = leftover === undefined ? undefined : join(home, leftover);
+  if (vault.insideCopy(target, home) || (oldStage !== undefined
+    && (vault.insideCopy(target, oldStage) || vault.insideCopy(oldStage, target)))) {
+    throw new CliError('INSIDE_COPY', 'the copy and restore staging must not overlap');
+  }
+  const checked = copy.inspectSecondCopyRead(target, { anchor, restore: true });
+  if (!fs.lstatSync(join(target, 'keyring', 'keyring.json'), { throwIfNoEntry: false })) {
+    throw new CliError('COPY_NO_KEYRING', 'this copy holds no keyring; a restore needs one');
+  }
+  const snapshot = copy.readSecondCopyKeyring(target);
+  const kind = ctx.request.credential === 'recovery' ? 'recovery' : 'passphrase';
+  const recovery = kind === 'recovery' ? vault.decodeRecoveryKey(text(ctx.request.secrets.recoveryKey, 'recovery key')) : undefined;
+  let session: UnlockSession | undefined;
+  try {
+    const credential = recovery === undefined
+      ? { passphrase: text(ctx.request.secrets.passphrase, 'passphrase') } : { recoveryKey: recovery };
+    try {
+      session = vault.createUnlockSession(snapshot, anchor.vaultId, credential);
+    } catch (error) {
+      if (error instanceof vault.VaultFormatError && (error.code === 'AUTH' || error.code === 'MAC')) {
+        throw new CliError(error.code, 'wrong credential, or the copy’s keyring is damaged');
+      }
+      throw error;
+    }
+    const ring = vault.decodeKeyring(snapshot, { session }, anchor.vaultId);
+    try {
+      vault.checkSigningKey(ring, checked.signingPublicKey);
+      const known = new Set(ring.keyring.keys.filter(key => key.kind === 'collection').map(key => key.key_id));
+      for (const id of checked.recordKeyIds) {
+        if (!known.has(id)) throw new CliError('KEY_MISSING', 'a record uses a key that is missing from the copy’s keyring');
+      }
+    } finally {
+      for (const key of ring.keys.values()) key.fill(0);
+      ring.masterKey.fill(0);
+      ring.labels.clear();
+    }
+
+    const { rebuildIndex } = await import('foundry-index');
+    const { loadProjection } = await import('./derive.ts');
+    const base = await loadProjection();
+    maybeCollectGarbage();
+    if (checkRestoreHome(home, true) !== leftover) throw new CliError('NOT_EMPTY', `restore needs ${RESTORE_EMPTY}`);
+    if (leftover !== undefined) {
+      ctx.restoreLeftover = leftover;
+      removeRestoreStage(fs, home, leftover, ctx.hooks);
+      ctx.restoreLeftover = undefined;
+    }
+    const name = RESTORE_STAGE_PREFIX + randomBytes(8).toString('hex');
+    const staging = join(home, name);
+    const stagedVault = join(staging, 'vault');
+    const stagedIndex = join(staging, 'index');
+    const verifiedAnchor = { ...anchor, segment: checked.segment, manifestHash: checked.hash };
+    const anchorText = copy.anchorPayload(verifiedAnchor);
+    ctx.hooks.restoreCheckpoint?.('before-stage', staging);
+    fs.mkdirSync(staging, { mode: 0o700 });
+    let indexPublished = false;
+    try {
+      writeRestoreFile(fs, join(staging, RESTORE_MARKER), restoreMarker(name));
+      syncRestoreDirectory(fs, staging);
+      syncRestoreDirectory(fs, home);
+      ctx.hooks.restoreCheckpoint?.('before-copy', staging);
+      const keyringDir = join(stagedVault, 'keyring');
+      const segments = join(stagedVault, 'segments');
+      fs.mkdirSync(segments, { recursive: true, mode: 0o700 });
+      fs.mkdirSync(keyringDir, { mode: 0o700 });
+      const buffer = Buffer.alloc(256 * 1024);
+      const transfer = (subdir: string, file: RestoreDigest & { name: string }) =>
+        copyRestoreFile(fs, join(target, subdir, file.name), join(stagedVault, subdir, file.name), file, buffer);
+      transfer('', checked.files.metadata);
+      for (const [i, files] of checked.files.segments.entries()) {
+        const subdir = join('segments', String(i + 1).padStart(6, '0'));
+        fs.mkdirSync(join(stagedVault, subdir), { mode: 0o700 });
+        for (const file of files) transfer(subdir, file);
+        syncRestoreDirectory(fs, join(stagedVault, subdir));
+        ctx.hooks.restoreCheckpoint?.('mid-copy', staging);
+      }
+      const stagedKeyring = join(keyringDir, 'keyring.json');
+      writeRestoreFile(fs, stagedKeyring, snapshot);
+      verifyRestoreFile(fs, stagedKeyring, { bytes: snapshot.length, sha256: vault.sha256(snapshot) }, buffer);
+      // The codec's canonical HEAD field order is lexicographic.
+      writeRestoreFile(fs, join(stagedVault, 'HEAD.json'), JSON.stringify({ manifest_sha256: checked.hash, segment: checked.segment }));
+      syncRestoreDirectory(fs, keyringDir);
+      syncRestoreDirectory(fs, segments);
+      syncRestoreDirectory(fs, stagedVault);
+      ctx.hooks.restoreCheckpoint?.('before-rebuild', staging);
+      const result = rebuildIndex({
+        directory: stagedIndex, vaultDirectory: stagedVault, credential: { session }, verify: { anchor: verifiedAnchor },
+        projection: { ...base, checkpoint: () => maybeCollectGarbage() },
+      });
+      if (result.lastEventSeq !== checked.lastEventSequence) throw restoreChanged();
+      if (checkRestoreHome(home, true) !== name) throw new CliError('NOT_EMPTY', `restore needs ${RESTORE_EMPTY}`);
+      syncRestoreDirectory(fs, staging);
+      fs.renameSync(stagedVault, ctx.paths.vault);
+      ctx.restorePublished = true;
+      syncRestoreDirectory(fs, home);
+      ctx.hooks.restoreCheckpoint?.('vault-published', staging);
+      fs.renameSync(stagedIndex, ctx.paths.index);
+      syncRestoreDirectory(fs, home);
+      indexPublished = true;
+      const suggestion = kind === 'recovery' ? 'Run `foundry vault reset-passphrase` to set a new passphrase.' : null;
+      const state = `Restored state as of the verified copy anchor (segment ${checked.segment}).`;
+      const passphrase = 'The restored keyring opens with the passphrase current at the copy’s last seal.';
+      if (ctx.request.json) {
+        ctx.out({ ok: true, credential: kind, anchor: anchorText, segment: checked.segment,
+          lastEventSequence: checked.lastEventSequence, state, passphrase, suggestion });
+      } else ctx.out(`${state}\n${passphrase}\n${suggestion ? `${suggestion}\n` : ''}`);
+    } finally {
+      // Never recursively remove staging once a vault is present. When both renames succeed, only our marker remains.
+      try {
+        if (indexPublished) {
+          fs.unlinkSync(join(staging, RESTORE_MARKER));
+          fs.rmdirSync(staging);
+        } else if (!ctx.restorePublished && !fs.lstatSync(ctx.paths.vault, { throwIfNoEntry: false })) {
+          removeRestoreStage(fs, home, name, ctx.hooks);
+        } else ctx.restoreLeftover = name;
+      } catch { ctx.restoreLeftover = name; }
+      if (indexPublished && ctx.restoreLeftover) {
+        ctx.io.err(`foundry: notice: the staging folder "${name}" stays in the Foundry folder; delete it manually\n`);
+      }
+    }
+  } finally {
+    session?.dispose();
+    recovery?.fill(0);
+    snapshot.fill(0);
+  }
+}
+
+const DRILL_COMPLETED = 'drill.completed';
+const DRILL_STAGE_MARKER = 'copy-drill-stage';
+const DRILL_STAGE_FORMAT = 'foundry-drill/1\n';
+const DRILL_INDEX_FILE = /^(?:generations|writer-lock|generation-[0-9a-f]{32})\.sqlite(?:-journal|-wal|-shm)?$/u;
+const DRILL_KEYRING_FILE = /^index-keyring\.json(?:\.pending-[0-9a-f]{32}|\.lock\.sqlite(?:-journal|-wal|-shm)?)?$/u;
+
+/** Reclaim only a dead invocation's marked directory, and only known regular files. Never share a stage. */
+function clearStoppedDrills(home: string, target: string, fs: typeof import('node:fs'), insideCopy: (a: string, b: string) => boolean): void {
+  for (const name of fs.readdirSync(home)) {
+    const match = /^\.drill-([1-9][0-9]{0,9})-[A-Za-z0-9]{6}$/u.exec(name);
+    if (!match || Number(match[1]) > 0x7fff_ffff) continue;
+    try {
+      process.kill(Number(match[1]), 0);
+      continue;
+    } catch (error) {
+      if (errnoCode(error) !== 'ESRCH') continue;
+    }
+    const stage = join(home, name);
+    const index = join(stage, 'index');
+    const marker = join(stage, DRILL_STAGE_MARKER);
+    try {
+      if (!fs.lstatSync(stage, { throwIfNoEntry: false })?.isDirectory() || insideCopy(target, stage)) continue;
+      const stamp = fs.lstatSync(marker, { throwIfNoEntry: false });
+      if (!stamp?.isFile() || stamp.size !== DRILL_STAGE_FORMAT.length || fs.readFileSync(marker, 'utf8') !== DRILL_STAGE_FORMAT) continue;
+      const files = fs.readdirSync(stage).filter(file => file !== 'index' && file !== DRILL_STAGE_MARKER);
+      if (!files.every(file => DRILL_KEYRING_FILE.test(file) && fs.lstatSync(join(stage, file)).isFile())) continue;
+      const folder = fs.lstatSync(index, { throwIfNoEntry: false });
+      if (folder !== undefined && !folder.isDirectory()) continue;
+      const indexFiles = folder === undefined ? [] : fs.readdirSync(index);
+      if (!indexFiles.every(file => DRILL_INDEX_FILE.test(file) && fs.lstatSync(join(index, file)).isFile())) continue;
+      for (const file of indexFiles) fs.unlinkSync(join(index, file));
+      if (folder !== undefined) fs.rmdirSync(index);
+      for (const file of files) fs.unlinkSync(join(stage, file));
+      fs.unlinkSync(marker);
+      fs.rmdirSync(stage);
+    } catch (error) {
+      // Another drill may already be clearing this same dead invocation. Leave anything else untouched.
+      if (!['ENOENT', 'ENOTEMPTY'].includes(errnoCode(error) ?? '')) throw error;
+    }
+  }
+}
+
+/** Only called on schema-checked keyring bytes. Hash the raw recovery wrap, not the whole keyring. */
+function recoverySlotHash(bytes: Buffer): string {
+  const ring = JSON.parse(bytes.toString('utf8')) as { master: { by_recovery: string } };
+  return createHash('sha256').update(Buffer.from(ring.master.by_recovery, 'base64')).digest('hex');
+}
+
+function drillCopyRecord(vault: VaultModule, ctx: Context, id: string, copyId: string | undefined) {
+  const state = vault.loadCopyRegister(registerPath(ctx), id);
+  if (!state.readable) throw new vault.SecondCopyError('COPY_UNVERIFIABLE', 'register');
+  if (state.rebuild) throw new vault.SecondCopyError('COPY_UNVERIFIABLE', 'needs-replay');
+  const copy = state.register.copies.find(entry => entry.copy_id === copyId);
+  if (copy === undefined) throw new vault.SecondCopyError('COPY_UNVERIFIABLE', 'no-record');
+  if (copy.head === null) throw new vault.SecondCopyError('COPY_UNVERIFIABLE', 'never-sealed');
+  return { copyId: copy.copy_id, recorded: { segment: copy.head.segment, hash: copy.head.manifest_sha256 } };
+}
+
+const DRILL_WITHDRAWALS = new Set(['consent.withdrawn', 'redaction.applied', 'key.destroyed']);
+
+function checkDrillWithdrawals(
+  vault: VaultModule, ctx: Context, session: UnlockSession, comparison: KeyringComparison, copySeq: number,
+  recoveryHash?: string,
+): boolean {
+  let newest = 0;
+  let recoveryDrillPassed = false;
+  const scan = vault.openVaultReplay(ctx.paths.vault, { session });
+  try {
+    // The default capture includes the open segment. Never decrypt blobs on this working-vault check.
+    for (const item of scan.replay(recoveryHash === undefined ? { withdrawalsOnly: true } : { blobFilter: () => false })) {
+      if (item.type !== 'event') continue;
+      const { event } = item;
+      if (typeof event.kind === 'string' && DRILL_WITHDRAWALS.has(event.kind)) newest = Math.max(newest, item.seq);
+      if (recoveryHash !== undefined && event.kind === DRILL_COMPLETED && event.profile === PROFILE &&
+          event.collection === 'system') {
+        const body = event.body as { credential?: unknown; recovery_slot_sha256?: unknown } | null | undefined;
+        recoveryDrillPassed ||= body?.credential === 'recovery' && body.recovery_slot_sha256 === recoveryHash;
+      }
+    }
+  } finally {
+    scan.close();
+  }
+  const advice = '; run `foundry vault session` before drilling again';
+  if (comparison.destroyedHereStillWrapped.length > 0) {
+    throw new CliError('COPY_OLDER_THAN_WITHDRAWAL', 'the copy holds a key destroyed on this device' + advice);
+  }
+  if (copySeq < newest) {
+    throw new CliError('COPY_OLDER_THAN_WITHDRAWAL', 'the copy is older than the newest withdrawal on this device' + advice);
+  }
+  return recoveryDrillPassed;
+}
+
+async function drillCommand(ctx: Context): Promise<void> {
+  const vault = await import('vault/second-copy');
+  const { compareKeyrings, createUnlockSession, decodeRecoveryKey, insideCopy } = await import('vault');
+  const id = await vaultId(ctx);
+  const target = ctx.request.target!;
+  const selected = ctx.request.copyLabel ?? vault.readCopyIdentity(target, id);
+  const trust = drillCopyRecord(vault, ctx, id, selected);
+  const checked = vault.inspectSecondCopyRead(target, { workingVault: ctx.paths.vault, ...trust });
+  if (insideCopy(target, ctx.request.home)) throw new CliError('INSIDE_COPY', 'the staging home must be outside the copy');
+  const snapshot = vault.readSecondCopyKeyring(target);
+  const working = readKeyring(ctx);
+  let comparison: KeyringComparison;
+  try {
+    comparison = compareKeyrings(snapshot, working, id);
+  } catch (error) {
+    if (!(error instanceof vault.VaultFormatError)) throw error;
+    compareKeyrings(working, working, id); // Preserve the working-keyring error if it, too, is malformed.
+    throw new CliError('COPY_KEYRING_DAMAGED', 'the copy’s keyring is damaged');
+  }
+  const kind = ctx.request.credential === 'recovery' ? 'recovery' : 'passphrase';
+  const recovery = kind === 'recovery' ? decodeRecoveryKey(text(ctx.request.secrets.recoveryKey, 'recovery key')) : undefined;
+  const credential: VaultCredential = recovery === undefined
+    ? { passphrase: text(ctx.request.secrets.passphrase, 'passphrase') } : { recoveryKey: recovery };
+  let session: UnlockSession | undefined;
+  try {
+    session = createUnlockSession(working, id, credential);
+    checkDrillWithdrawals(vault, ctx, session, comparison, checked.lastEventSequence);
+    const { authenticateCopyKeyring, rebuildIndex } = await import('foundry-index');
+    maybeCollectGarbage();
+    const authenticated = (() => {
+      try {
+        return authenticateCopyKeyring(snapshot, id, credential);
+      } catch (error) {
+        if (!(error instanceof vault.VaultFormatError)) throw error;
+        const same = kind === 'recovery' ? comparison.recoverySlotSame : comparison.passphraseSlotSame;
+        if (error.code === 'MAC' || (error.code === 'AUTH' && same)) {
+          throw new CliError('COPY_KEYRING_DAMAGED', 'the copy’s keyring is damaged');
+        }
+        if (error.code !== 'AUTH') throw error;
+        const needed = kind === 'recovery' ? 'recovery key' : 'passphrase';
+        const other = kind === 'recovery' ? 'passphrase' : 'recovery key';
+        const otherMatches = kind === 'recovery' ? comparison.passphraseSlotSame : comparison.recoverySlotSame;
+        throw new CliError('COPY_CREDENTIAL', `the copy needs the ${needed} that was current at its last seal; `
+          + (otherMatches ? `use the current ${other}, or ` : '') + 'run `foundry vault session` and try again');
+      }
+    })();
+
+    let copy;
+    try {
+      const fs = await import('node:fs');
+      const { loadProjection } = await import('./derive.ts');
+      const base = await loadProjection();
+      maybeCollectGarbage();
+      clearStoppedDrills(ctx.request.home, target, fs, insideCopy);
+      const staging = fs.mkdtempSync(join(ctx.request.home, `.drill-${process.pid}-`));
+      try {
+        const marker = fs.openSync(join(staging, DRILL_STAGE_MARKER), 'wx', 0o600);
+        try { fs.writeSync(marker, DRILL_STAGE_FORMAT); } finally { fs.closeSync(marker); }
+        ({ copy } = rebuildIndex({
+          directory: join(staging, 'index'), vaultDirectory: target, credential,
+          projection: { ...base, checkpoint: () => { ctx.hooks.drillCheckpoint?.(staging); maybeCollectGarbage(); } },
+          secondCopy: { read: checked.read, keyring: snapshot, indexKeyring: join(staging, 'index-keyring.json'), authenticated },
+        }));
+      } finally {
+        // This invocation's private staging only. Never reset or remove another running drill's directory.
+        fs.rmSync(staging, { recursive: true, force: true });
+      }
+    } finally {
+      authenticated.dispose();
+    }
+    if (!copy || copy.segment !== checked.segment || copy.hash !== checked.hash || copy.lastEventSequence !== checked.lastEventSequence) {
+      throw new CliError('CHANGED', 'the copy changed during the drill');
+    }
+
+    // A-51: index writer already released; take home, then working vault writer. Never take the drive lock.
+    const { acquireLock, LOCK_NAME } = await import('./lock.ts');
+    const body = {
+      copy_id: trust.copyId, segment: copy.segment, head_hash: copy.hash, last_event_seq: copy.lastEventSequence,
+      credential: kind, records_checked: copy.recordsChecked, records_skipped: copy.recordsSkipped,
+      keys_without_records: copy.activeKeysWithoutRecords, recovery_slot_sha256: recoverySlotHash(snapshot),
+    };
+    const lock = acquireLock(join(ctx.request.home, LOCK_NAME), 'vault drill', ctx.io.err);
+    let recoveryDrillPassed: boolean;
+    try {
+      const current = readKeyring(ctx);
+      const currentComparison = compareKeyrings(snapshot, current, id);
+      const currentHash = recoverySlotHash(current);
+      recoveryDrillPassed = checkDrillWithdrawals(vault, ctx, session, currentComparison, checked.lastEventSequence, currentHash);
+      const still = drillCopyRecord(vault, ctx, id, trust.copyId);
+      const workingSlots = compareKeyrings(working, current, id);
+      if (still.recorded.segment !== trust.recorded.segment || still.recorded.hash !== trust.recorded.hash ||
+          !(kind === 'recovery' ? workingSlots.recoverySlotSame : workingSlots.passphraseSlotSame)) {
+        throw new CliError('CHANGED', 'the recorded seal or working credential changed during the drill; try again');
+      }
+      await refuseOlderKeyring(ctx, session);
+      await recoverVaultWriter(ctx, session, id);
+      const keyId = await systemKeyId(ctx, session, id);
+      appendCopyEventSync(vault, ctx, session, id, keyId, DRILL_COMPLETED, nowOf(ctx).toISOString(), body);
+      recoveryDrillPassed ||= kind === 'recovery' && currentHash === body.recovery_slot_sha256;
+    } finally {
+      lock.release();
+    }
+    const suggestion = recoveryDrillPassed ? null : 'Run a drill with the current recovery key.';
+    if (ctx.request.json) {
+      ctx.out({ ok: true, copyId: trust.copyId, segment: copy.segment, headHash: copy.hash, lastEventSequence: copy.lastEventSequence,
+        credential: kind, recordsChecked: copy.recordsChecked, recordsSkipped: copy.recordsSkipped,
+        keysWithoutRecords: copy.activeKeysWithoutRecords, recoveryDrillPassed, suggestion });
+    } else {
+      ctx.out(`Vault drill passed using the ${kind === 'recovery' ? 'recovery key' : kind}.\n`
+        + `${copy.recordsChecked} records checked; ${copy.recordsSkipped} skipped; ${copy.activeKeysWithoutRecords} active keys with no records.\n`
+        + (suggestion ? `No drill has passed with the current recovery key. ${suggestion}\n` : 'A drill has passed with the current recovery key.\n'));
+    }
+  } finally {
+    session?.dispose();
+    recovery?.fill(0);
+  }
+}
+
 async function statusCommand(ctx: Context): Promise<void> {
   const vault = await import('vault/second-copy');
   const id = await vaultId(ctx);
@@ -2928,6 +3427,8 @@ async function scheduleCommand(ctx: Context): Promise<void> {
 const BODIES: Readonly<Record<CommandName, (ctx: Context) => Promise<void>>> = {
   'vault copy init': copyInitCommand,
   'vault seal': sealCommand,
+  'vault drill': drillCommand,
+  'vault restore': restoreCommand,
   'vault session': sealCommand,
   'vault status': statusCommand,
   'vault reminder': reminderCommand,
@@ -3003,6 +3504,11 @@ function failureGuidance(ctx: Context): string[] {
     guidance.push(`the unfinished staging folder "${ctx.initLeftover}" stays in the Foundry folder; `
       + 'delete it before you run `foundry init` again');
   }
+  if (ctx.restoreLeftover !== undefined) {
+    guidance.push(ctx.restorePublished
+      ? `the vault was restored; run \`foundry index rebuild\` and delete the unfinished staging folder "${ctx.restoreLeftover}" in the Foundry folder`
+      : `the unfinished staging folder "${ctx.restoreLeftover}" stays in the Foundry folder`);
+  }
   return guidance;
 }
 
@@ -3034,6 +3540,9 @@ export async function executeCommand(request: CommandRequest, io: CommandIo, hoo
       const operands = p3 ? operandTexts(request) : [];
       io.err(debugText(error, [...secretTexts(request.secrets), ...operands,
         ...(ctx.rekeyPrinted !== undefined ? [ctx.rekeyPrinted] : [])]));
+    }
+    if ((request.command === 'vault drill' || request.command === 'vault restore') && request.json) {
+      ctx.out({ ok: false, code: mapped.code, reason: mapped.message });
     }
     io.err(errorLine(mapped, failureGuidance(ctx)));
     return mapped.exit;

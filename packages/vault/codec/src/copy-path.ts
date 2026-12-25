@@ -1,4 +1,4 @@
-import { realpathSync, statSync } from 'node:fs';
+import { readdirSync, realpathSync, statSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 
 function contains(root: string, target: string): boolean {
@@ -26,7 +26,7 @@ function realNearest(path: string): string {
 /**
  * P-4a (A-58, fix r1 B1, B2; fix r2 M1): true when `path` lies inside the second copy at `copyRoot`: lexically, after
  * resolving the nearest existing ancestor of `path` and the copy root through `realpath` (a link or a junction into
- * the copy counts), or when an existing ancestor of `path` is the copy root by (dev, ino). Nothing is created or written. A staging path of an in-place read must be outside the copy.
+ * the copy counts), or when an existing ancestor of `path` is a copy folder by (dev, ino). Nothing is written.
  */
 export function insideCopy(copyRoot: string, path: string): boolean {
   const root = resolve(copyRoot);
@@ -36,18 +36,37 @@ export function insideCopy(copyRoot: string, path: string): boolean {
   return sameFolderAbove(root, target);
 }
 
-/**
- * Fix r2 (M1): true when the copy root is the same file-system object (bigint `dev` and `ino`) as `target` or one of
- * its existing ancestors: another name for the copy folder that neither the names nor `realpath` reveal (a differently
- * cased path on a case-insensitive volume, a bind mount, a device path). An inode number of 0 (a file system without
- * stable file ids) is never a match.
- */
-function sameFolderAbove(root: string, target: string): boolean {
-  const copy = statSync(root, { bigint: true });
-  if (copy.ino === 0n) return false;
-  for (let probe = target; ; probe = dirname(probe)) {
-    const stat = statSync(probe, { bigint: true, throwIfNoEntry: false });
-    if (stat !== undefined && stat.dev === copy.dev && stat.ino === copy.ino) return true;
-    if (dirname(probe) === probe) return false;
+type FolderId = { dev: bigint; ino: bigint };
+
+function folderId(path: string): FolderId | undefined {
+  try {
+    const stat = statSync(path, { bigint: true, throwIfNoEntry: false });
+    return stat?.isDirectory() ? stat : undefined;
+  } catch (error) {
+    if ((error as { code?: string }).code === 'ENOTDIR') return undefined;
+    throw error;
   }
+}
+
+/** Internal identity check; inject the filesystem observations in unit tests. Inode 0 never matches. */
+export function sameFolderAbove(
+  root: string, target: string, identify = folderId,
+  children = (path: string) => readdirSync(path, { withFileTypes: true }).map(entry => entry.name),
+): boolean {
+  const ancestors = new Map<bigint, Set<bigint>>();
+  for (let probe = target; ; probe = dirname(probe)) {
+    const stat = identify(probe);
+    if (stat !== undefined && stat.ino !== 0n) {
+      let inodes = ancestors.get(stat.dev);
+      if (inodes === undefined) ancestors.set(stat.dev, inodes = new Set());
+      inodes.add(stat.ino);
+    }
+    if (dirname(probe) === probe) break;
+  }
+  const matches = (stat: FolderId | undefined) => stat !== undefined && ancestors.get(stat.dev)?.has(stat.ino) === true;
+  if (matches(identify(root)) || matches(identify(join(root, 'keyring')))) return true;
+  const segments = join(root, 'segments');
+  const segmentRoot = identify(segments);
+  if (matches(segmentRoot)) return true;
+  return segmentRoot !== undefined && children(segments).some(name => matches(identify(join(segments, name))));
 }

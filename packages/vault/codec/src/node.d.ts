@@ -103,7 +103,7 @@ declare module 'node:fs' {
   export function statSync(path: string, options: { bigint: true }): { dev: bigint; ino: bigint };
   export function statSync(
     path: string, options: { bigint: true; throwIfNoEntry: false },
-  ): { dev: bigint; ino: bigint } | undefined;
+  ): { dev: bigint; ino: bigint; isDirectory(): boolean } | undefined;
   export function statfsSync(path: string): { type: number };
   export const realpathSync: { (path: string): string; native(path: string): string };
   export function openSync(path: string, flags: 'w' | 'wx' | 'wx+' | 'r', mode?: number): number;

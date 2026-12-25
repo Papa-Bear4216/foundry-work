@@ -568,9 +568,10 @@ word: **hidden** (step 1 done), **removed from the index** (step 3 done), and **
 destroyed on N of M copies** (steps 2 and 4).
 
 **Restore rule.** A rebuild or restore first reads every withdrawal, redaction and
-key-destruction event in the vault, and only then makes any item searchable. Restoring an
-old copy can therefore never bring withdrawn data back into view. If a copy is older than
-the newest withdrawal known to the working device, the product says so before it opens the copy.
+key-destruction event in the verified history before making any item searchable. The
+guarantee extends only as far as the trust root can prove (8.2); an older anchor cannot
+reveal later withdrawals. A drill refuses a copy older than the newest withdrawal on the
+working device, including its open segment, or a copy that still holds a key destroyed there.
 
 **Tombstones.** `redaction.applied` stores `HMAC(tombstone key, original bytes)`, where the
 tombstone key is HKDF-SHA256 over the vault's signing seed (the keyring's one active
@@ -815,14 +816,31 @@ original. A damaged copy is repaired from the other copy, which is why there are
 
 ### 8.3 Restore drill
 
-The drill reads the second copy read-only, checks it against the anchor, verifies
-manifests, signatures and file hashes, authenticates every record, replays withdrawals,
-and builds a throwaway encrypted index. Nothing is published until all of that succeeds.
+`foundry vault drill <copy> [--copy <id>]` reads the second copy in place against the
+recorded seal. It verifies manifests, signatures and file hashes, authenticates records
+under live keys, counts records skipped under destroyed keys, replays withdrawals, and
+builds a throwaway encrypted index. The typed passphrase or recovery key must open both
+keyrings. Only a successful drill appends a receipt to the working vault; the copy and
+copy register are never written. A recovery drill counts only for the current recovery slot.
 Decrypted content is held in memory or in the encrypted index only; the drill never
 writes plaintext to a temp directory.
-The drill's test suite must include: missing last segment, two segments swapped, one
-flipped bit, a drive from a different vault, a copy older than the newest withdrawal, and
-a drill interrupted halfway.
+
+`foundry vault restore <copy> --anchor <text>` needs a home that holds no `vault` folder
+and nothing except an earlier restore’s `foundry.lock` (a live holder blocks restore)
+and at most one `.restore-<16hex>` folder that is marked for restore, empty, or contains
+only an incomplete restore marker. It verifies the copy
+against the required anchor, unlocks the copy’s keyring with the typed credential,
+and rebuilds the encrypted index under that home. The source is never written. A
+mounted image without a keyring cannot be restored. It restores to the verified
+committed head, within the limits of what the anchor proves (8.2). A copy of an
+earlier state cannot tell the restore about later withdrawals. After a recovery-key
+restore, the command suggests running `foundry vault reset-passphrase` to set a new passphrase.
+
+The tests cover a missing last segment, two segments swapped, one flipped bit, a
+drive from a different vault, a drill copy older than the newest withdrawal, and an
+interrupted drill or restore. A restore publishes the vault before the index; if
+interrupted between the two, a normal index rebuild repairs the missing index. The
+restore uses no plaintext staging or OS temp files.
 
 ### 8.4 Mode A (later phase)
 

@@ -76,8 +76,11 @@ export function readDocument(
   });
 }
 
-export function metadata(directory: string): VaultMetadata {
-  return decodeVaultMetadata(readDocument(join(directory, VAULT_METADATA), 'INVENTORY', 256));
+export function metadata(directory: string, digest?: (file: ManifestFile) => void): VaultMetadata {
+  const bytes = readDocument(join(directory, VAULT_METADATA), 'INVENTORY', 256);
+  const decoded = decodeVaultMetadata(bytes);
+  digest?.({ name: VAULT_METADATA, bytes: bytes.length, sha256: sha256(bytes) });
+  return decoded;
 }
 
 export function writePending(path: string, bytes: Buffer, beforeSync?: () => void): void {
@@ -275,6 +278,8 @@ export function scanSealed(
   chain?: (position: ChainPosition) => void,
   /** P-4a fix r2 (m5): a second copy read in place: a MANIFEST.json over `limit` fails `code` before it is read. */
   manifestBound?: { limit: number; code: ErrorCode },
+  /** D4: report exact-byte digests from this scan, not from a second read of any source file. */
+  digests?: (segment: number, files: readonly ManifestFile[], keyIds: readonly string[]) => void,
 ) {
   const root = join(directory, 'segments');
   check(statIfPresent(root)?.isDirectory(), 'INVENTORY');
@@ -299,7 +304,8 @@ export function scanSealed(
     check(number === position.segment + 1, 'CHAIN');
     const path = join(root, segmentName(number));
     const bytes = readDocument(join(path, MANIFEST), 'INVENTORY', manifestBound?.limit, manifestBound?.code);
-    const manifest = decodeManifest(bytes, readDocument(join(path, SIGNATURE), 'SIGNATURE', 64), publicKey);
+    const signature = readDocument(join(path, SIGNATURE), 'SIGNATURE', 64);
+    const manifest = decodeManifest(bytes, signature, publicKey);
     checkManifestLink(manifest, vault.vault_id, position);
     const names = streamNames(path, [MANIFEST, SIGNATURE]);
     check(names.length === manifest.files.length
@@ -314,6 +320,11 @@ export function scanSealed(
     if (anchor?.segment === number) check(anchor.manifestHash === position.hash, 'ANCHOR');
     chain?.(position);
     verified?.(number, manifest.files);
+    digests?.(number, [
+      { name: MANIFEST, bytes: bytes.length, sha256: position.hash },
+      { name: SIGNATURE, bytes: signature.length, sha256: sha256(signature) },
+      ...manifest.files,
+    ], manifest.key_ids);
   }
   return { position, previous, erased };
 }

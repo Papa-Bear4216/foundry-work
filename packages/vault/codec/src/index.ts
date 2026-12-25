@@ -5,7 +5,8 @@ export type { RecordFields } from './record.ts';
 export { GENESIS_HASH, decodeManifest, decodeVaultMetadata, encodeManifest, signingPublicKey, verifySegment } from './manifest.ts';
 export type { ChainPosition, Manifest, ManifestFile } from './manifest.ts';
 export {
-  blobId, collectionIdKey, compareKeyrings, createUnlockSession, decodeKeyring, encodeKeyring, isIndexOnlyKeyring, tombstoneKey,
+  blobId, collectionIdKey, compareKeyrings, createUnlockSession, decodeKeyring, encodeKeyring, isIndexOnlyKeyring,
+  snapshotCredential, tombstoneKey,
   UnlockSession,
 } from './keyring.ts';
 export type { KdfParallelism, KeyringComparison, Unlock, VaultCredential } from './keyring.ts';

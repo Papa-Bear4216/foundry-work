@@ -105,6 +105,9 @@ test('commands, default timeouts, --timeout bounds and filters', () => {
     'vault seal': 21600,
     'vault session': 21600,
     'vault export-iso': 21600,
+    // P-4b restore drill and restore commands (S5, A-58): 24-hour default.
+    'vault drill': 86400,
+    'vault restore': 86400,
   });
   for (const [argv, command] of [
     [['init'], 'init'],

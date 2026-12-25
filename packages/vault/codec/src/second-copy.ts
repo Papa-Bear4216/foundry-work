@@ -1985,10 +1985,10 @@ type DriveTrust =
   | { workingVault: string; working: VaultMetadata; recorded: { segment: number; hash: string } | null | undefined; copyId: string | undefined }
   | { anchor: VaultAnchor };
 
-function anchoredMetadata(target: string): VaultMetadata {
+function anchoredMetadata(target: string, digest?: (file: ManifestFile) => void): VaultMetadata {
   if (!statIfPresent(join(target, VAULT_METADATA))?.isFile()) throw new SecondCopyError('NOT_A_COPY');
   try {
-    return metadata(target);
+    return metadata(target, digest);
   } catch (error) {
     if (error instanceof VaultFormatError) throw new SecondCopyError('NOT_A_COPY', 'metadata');
     throw error;
@@ -2000,9 +2000,12 @@ function anchoredMetadata(target: string): VaultMetadata {
  * identity file is size-checked before it is read). With an anchor, the anchor is the trust input: the chain must
  * hold the anchored segment with the anchored hash under the anchored signing key.
  */
-function inspectDrive(target: string, trust: DriveTrust): Inspection {
+function inspectDrive(target: string, trust: DriveTrust, restore?: RestoreInventory): Inspection {
   const anchor = 'anchor' in trust ? trust.anchor : undefined;
-  const meta = 'anchor' in trust ? anchoredMetadata(target) : targetMetadata(target, trust.working);
+  const meta = 'anchor' in trust ? anchoredMetadata(target, restore && (file => { restore.metadata = file; }))
+    : targetMetadata(target, trust.working);
+  const inspectedManifestHash = (segment: number) => restore === undefined ? manifestHash(target, segment)
+    : segment === 0 ? GENESIS_HASH : restore.segments[segment - 1]?.[0]?.sha256;
   const expected = 'anchor' in trust
     ? { segment: trust.anchor.segment, hash: trust.anchor.manifestHash }
     : trust.recorded ?? { segment: 0, hash: GENESIS_HASH };
@@ -2071,7 +2074,11 @@ function inspectDrive(target: string, trust: DriveTrust): Inspection {
     checkManifestSizes(target, folders.filter(number => !uncommitted.includes(number) && (bound === undefined || number < bound)));
     exclude = bound ?? uncommitted[0] ?? partial;
     ({ position, previous } = scanSealed(target, meta, new StreamScanner(), undefined, anchor, undefined, undefined,
-      exclude));
+      exclude, undefined, undefined, restore && { limit: MAX_MANIFEST_BYTES, code: 'INVENTORY' },
+      restore && ((_, files, keyIds) => {
+        restore.segments.push(files);
+        for (const id of keyIds) restore.keyIds.add(id);
+      })));
     if (partial !== undefined) check(partial === position.segment + 1, 'INVENTORY');
   } catch (error) {
     if (error instanceof VaultFormatError) {
@@ -2095,7 +2102,7 @@ function inspectDrive(target: string, trust: DriveTrust): Inspection {
   // head, which then lies after the session's base on the same chain.
   if (session !== undefined && (published === undefined
     ? session.segment !== position.segment || session.hash !== position.hash
-    : manifestHash(target, session.segment) !== session.hash)) {
+    : inspectedManifestHash(session.segment) !== session.hash)) {
     throw new SecondCopyError('COPY_VERIFY_FAILED', 'INVENTORY');
   }
   let head: Inspection['head'];
@@ -2105,7 +2112,7 @@ function inspectDrive(target: string, trust: DriveTrust): Inspection {
       head = 'current';
     } else {
       check(recordedHead.segment >= expected.segment && recordedHead.segment < position.segment
-        && manifestHash(target, recordedHead.segment) === recordedHead.hash, 'HEAD');
+        && inspectedManifestHash(recordedHead.segment) === recordedHead.hash, 'HEAD');
       head = 'behind';
     }
   } catch (error) {
@@ -2324,6 +2331,22 @@ export interface CopyReadCheck extends CopyCheck {
   read: SecondCopyRead;
 }
 
+interface RestoreInventory {
+  metadata?: ManifestFile;
+  segments: (readonly ManifestFile[])[];
+  keyIds: Set<string>;
+}
+
+interface RestoreCopyReadCheck extends CopyReadCheck {
+  files: {
+    readonly metadata: Readonly<ManifestFile>;
+    /** Entry 0 describes segment 1. Only committed segments; each starts with its manifest and signature. */
+    readonly segments: readonly (readonly Readonly<ManifestFile>[])[];
+  };
+  readonly recordKeyIds: ReadonlySet<string>;
+  readonly signingPublicKey: string;
+}
+
 /**
  * `vault verify-copy` (R19-4): the session's bounded, read-only, keyless inspection, and nothing else. Against the
  * working vault: its identity and signing key, the selected copy id, the recorded head as an ancestor of the drive's
@@ -2344,14 +2367,24 @@ export function verifySecondCopy(
  * is behind the verified chain is accepted, and the read ends at the verified head.
  */
 export function inspectSecondCopyRead(
+  target: string, trust: { anchor: VaultAnchor; restore: true },
+): RestoreCopyReadCheck;
+export function inspectSecondCopyRead(
   target: string,
   trust: { workingVault: string; recorded: { segment: number; hash: string }; copyId: string } | { anchor: VaultAnchor },
-): CopyReadCheck {
+): CopyReadCheck;
+export function inspectSecondCopyRead(
+  target: string,
+  trust: { workingVault: string; recorded: { segment: number; hash: string }; copyId: string }
+    | { anchor: VaultAnchor; restore?: true },
+): CopyReadCheck | RestoreCopyReadCheck {
   target = resolve(target);
   let inspection: Inspection;
+  const restore: RestoreInventory | undefined = 'anchor' in trust && trust.restore
+    ? { segments: [], keyIds: new Set() } : undefined;
   if ('anchor' in trust) {
     if (!statIfPresent(target)?.isDirectory()) throw new SecondCopyError('NOT_A_COPY');
-    inspection = inspectDrive(target, { anchor: trust.anchor });
+    inspection = inspectDrive(target, { anchor: trust.anchor }, restore);
   } else {
     const workingVault = resolve(trust.workingVault);
     const working = metadata(workingVault);
@@ -2360,9 +2393,13 @@ export function inspectSecondCopyRead(
     inspection = inspectDrive(target, { workingVault, working, recorded: trust.recorded, copyId: trust.copyId });
   }
   const { segment, hash, lastEventSequence } = inspection.position;
-  return {
+  const result: CopyReadCheck = {
     segment, hash, uncommitted: inspection.uncommitted.length, lastEventSequence,
     read: { head: { segment, hash }, ...(inspection.exclude === undefined ? {} : { exclude: inspection.exclude }) },
+  };
+  return restore === undefined ? result : {
+    ...result, files: { metadata: restore.metadata!, segments: restore.segments },
+    recordKeyIds: restore.keyIds, signingPublicKey: inspection.meta.signing_public_key,
   };
 }
 
