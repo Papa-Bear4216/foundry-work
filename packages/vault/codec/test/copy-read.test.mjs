@@ -14,7 +14,9 @@ import {
   resetPassphrase, retireIndexKey, stageIndexKey, VaultWriter, writeIndexKeyring,
 } from '../src/index.ts';
 import { destroyKeyringEntries, readKeyring } from '../src/keyring.ts';
+import { sameFolderAbove } from '../src/copy-path.ts';
 import { signingPublicKey } from '../src/manifest.ts';
+import { HEADER_BYTES } from '../src/record.ts';
 import { formatRecoveryKey } from '../src/recovery.ts';
 import {
   initSecondCopy, inspectSecondCopyRead, MAX_MANIFEST_BYTES, openSecondCopySession, readSecondCopyKeyring, verifySecondCopy,
@@ -609,6 +611,24 @@ test('fix r2 M1: another name of the copy folder (other case, device path) is in
   assert.deepEqual(tree(vault.drive), before);
 });
 
+test('folder identity checks the copy root, keyring, segments and each segment even under another path', () => {
+  const root = 'copy';
+  const segments = join(root, 'segments');
+  const names = ['00000001', '00000002'];
+  const folders = [root, join(root, 'keyring'), segments, ...names.map(name => join(segments, name))];
+  const ids = new Map(folders.map((folder, index) => [folder, { dev: 5n, ino: BigInt(index + 1) }]));
+  const match = identity => sameFolderAbove(root, join('alias', 'new', 'output'),
+    path => path === 'alias' ? identity : ids.get(path), path => {
+      assert.equal(path, segments);
+      return names;
+    });
+  for (const folder of folders) assert.equal(match(ids.get(folder)), true, folder);
+  assert.equal(match({ dev: 6n, ino: 1n }), false, 'same inode on a different device');
+  assert.equal(match({ dev: 5n, ino: 999n }), false, 'same device, different inode');
+  ids.set(root, { dev: 5n, ino: 0n });
+  assert.equal(match(ids.get(root)), false, 'unknown inode does not match');
+});
+
 test('fix r2 m3: ERASED, the caller\'s header hash, a bad offset and a blobFilter error keep their own codes', t => {
   const vault = setup(t);
   vault.append([event('TEST ONLY one'), blob('TEST ONLY blob one')], true);
@@ -658,6 +678,34 @@ test('fix r2 m5: a manifest larger than the inspection allows on the capture rea
   const before = process.memoryUsage().arrayBuffers;
   assert.throws(() => capture(vault.drive, read, snapshot), { code: 'CHANGED' });
   assert.ok(process.memoryUsage().arrayBuffers - before < 8 * MAX_MANIFEST_BYTES, 'no allocation of the manifest size');
+});
+
+test('a changed record header at a replay-issued location reports CHANGED', t => {
+  const vault = setup(t);
+  const sealed = twoSegments(vault);
+  const source = capture(vault.drive, { head: sealed.head });
+  try {
+    const { location } = [...source.replay()].find(item => item.type === 'blob');
+    makeWritable(vault.drive);
+    const path = join(segmentDir(vault.drive, location.segment), location.stream);
+    const original = readFileSync(path);
+    for (const [field, change, callerCode] of [
+      ['key id', bytes => { bytes[location.offset + 5] ^= 1; }, 'FILE_HASH'],
+      ['length', bytes => {
+        const pos = location.offset + HEADER_BYTES - 8;
+        bytes.writeBigUInt64BE(bytes.readBigUInt64BE(pos) + 1n, pos);
+      }, 'LENGTH'],
+      ['magic', bytes => { bytes[location.offset] ^= 1; }, 'VERSION'],
+    ]) {
+      const changed = Buffer.from(original);
+      change(changed);
+      writeFileSync(path, changed);
+      assert.throws(() => [...source.streamBlob(location)], { code: 'CHANGED' }, field);
+      assert.throws(() => [...source.streamBlob({ ...location })], { code: callerCode }, field);
+    }
+  } finally {
+    source.close();
+  }
 });
 
 test('fix r2 m6c: a byte flipped inside a blob body after the capture: streamBlob fails CHANGED', t => {

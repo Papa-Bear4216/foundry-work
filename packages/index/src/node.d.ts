@@ -9,7 +9,10 @@ declare module 'node:buffer' {
   export interface Buffer extends Uint8Array<ArrayBuffer> {
     toString(encoding?: 'hex' | 'utf8'): string;
   }
-  export const Buffer: { from(value: Uint8Array): Buffer };
+  export const Buffer: { from(value: Uint8Array): Buffer; isBuffer(value: unknown): value is Buffer };
+}
+declare module 'node:url' {
+  export function pathToFileURL(path: string): { href: string; searchParams: { set(name: string, value: string): void } };
 }
 declare module 'node:crypto' {
   interface Digest {

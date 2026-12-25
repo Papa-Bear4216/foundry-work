@@ -1,12 +1,14 @@
 // TEST ONLY: P-4a (A-58) the throwaway index of a Mode B second copy read in place. Every vault, key and text is synthetic.
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
+import crypto, { createHash } from 'node:crypto';
 import {
-  chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempDisposableSync, readdirSync, readFileSync, renameSync,
+  chmodSync, copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempDisposableSync, readdirSync, readFileSync, renameSync,
   symlinkSync, writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
+import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { decodeKeyring, unlockVault, writeIndexKeyring } from 'vault';
 import { initSecondCopy, inspectSecondCopyRead, openSecondCopySession, readSecondCopyKeyring } from 'vault/second-copy';
@@ -330,6 +332,102 @@ test('fix r2 m7: a session credential is refused when secondCopy is set', t => {
     session.dispose();
   }
   assert.equal(existsSync(fixture.options.directory), false);
+});
+
+test('copy mode reads the credential and each getter once, before staging', t => {
+  const fixture = setup(t);
+  const recovery = Buffer.from(fixture.vault.credential.recoveryKey);
+  const reads = { credential: 0, recoveryKey: 0, session: 0 };
+  const options = {
+    ...fixture.options,
+    get credential() {
+      assert.equal(++reads.credential, 1);
+      return {
+        get recoveryKey() { assert.equal(++reads.recoveryKey, 1); return recovery; },
+        get session() { assert.equal(++reads.session, 1); return undefined; },
+      };
+    },
+    indexKeyringCheckpoint(step) {
+      if (step === 'write') recovery.fill(0);
+    },
+  };
+  assert.equal(rebuildIndex(options).copy.recordsChecked, 4);
+  assert.deepEqual(reads, { credential: 1, recoveryKey: 1, session: 1 });
+});
+
+test('the exact throwaway key buffer is wiped on return, on write failure and on a later error', t => {
+  const fixture = setup(t);
+  const stop = new Error('TEST ONLY stop');
+  const randomBytes = crypto.randomBytes;
+  let lastAllocation;
+  const spy = t.mock.method(crypto, 'randomBytes', (...args) => {
+    lastAllocation = randomBytes(...args);
+    return lastAllocation;
+  });
+  syncBuiltinESMExports();
+  try {
+    for (const failAt of [undefined, 'write', 'stage']) {
+      let observed;
+      const options = { ...fixture.options, indexKeyringCheckpoint(step) {
+        if (step === 'write') {
+          observed = lastAllocation;
+          assert.equal(observed?.length, 32);
+          assert.ok(observed.some(byte => byte !== 0));
+        }
+        if (step === failAt) throw stop;
+      } };
+      if (failAt === undefined) assert.equal(rebuildIndex(options).copy.recordsChecked, 4);
+      else assert.throws(() => rebuildIndex(options), error => error === stop);
+      assert.ok(observed?.every(byte => byte === 0), `ephemeral buffer after ${failAt ?? 'success'}`);
+    }
+  } finally {
+    spy.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
+test('copy mode resets interrupted store files but leaves a hot working catalog untouched', t => {
+  const fixture = setup(t);
+  const { options, staging, vault } = fixture;
+  // A kill after opening the lock but before opening the catalog leaves only a store-owned lock file.
+  mkdirSync(options.directory);
+  new DatabaseSync(join(options.directory, 'writer-lock.sqlite')).close();
+  assert.equal(rebuildIndex(options).copy.recordsChecked, 4);
+
+  function copyHot(source, dest) {
+    const live = new DatabaseSync(join(source, 'generations.sqlite'));
+    try {
+      live.exec('PRAGMA cache_size=1; BEGIN IMMEDIATE; UPDATE catalog SET last_seq=last_seq+1000;');
+      for (let i = 0; i < 100; i++) live.exec(`CREATE TABLE test_only_spill_${i} (x)`);
+      cpSync(source, dest, { recursive: true });
+    } finally {
+      live.close();
+    }
+    const catalog = join(dest, 'generations.sqlite');
+    assert.ok(lstatSync(`${catalog}-journal`).size > 0);
+    const readOnly = new DatabaseSync(catalog, { readOnly: true });
+    try {
+      assert.throws(() => readOnly.prepare('SELECT * FROM catalog').get(), { errcode: 776 });
+    } finally {
+      readOnly.close();
+    }
+  }
+
+  const hotCopy = join(staging, 'hot-copy');
+  copyHot(options.directory, hotCopy);
+  // Also prove recovery for a P-4a catalog (before the writer lock carried its own mark).
+  const lock = new DatabaseSync(join(hotCopy, 'writer-lock.sqlite'));
+  try { lock.exec('DROP TABLE copy_read'); } finally { lock.close(); }
+  assert.equal(rebuildIndex({ ...options, directory: hotCopy }).copy.recordsChecked, 4);
+  assert.equal(existsSync(join(hotCopy, 'generations.sqlite-journal')), false);
+
+  const working = join(staging, 'working');
+  rebuildIndex({ directory: working, vaultDirectory: vault.directory, credential: vault.credential });
+  const hotWorking = join(staging, 'hot-working');
+  copyHot(working, hotWorking);
+  const before = tree(hotWorking);
+  assert.throws(() => rebuildIndex({ ...options, directory: hotWorking }), { code: 'CONFIG' });
+  assert.deepEqual(tree(hotWorking), before);
 });
 
 test('fix r2 m8: a working index (unmarked catalog) or a non-empty folder is refused; a marked one is reset and rebuilt', t => {

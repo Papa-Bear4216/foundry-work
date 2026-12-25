@@ -364,11 +364,12 @@ export function openVaultReplay(
     }
 
     /** Fix r2 (m3): a synchronous read of the copy's bytes, with the same mapping. */
-    function mapped<T>(read: () => T): T {
+    function mapped<T>(read: () => T, mapFormatFaults = true): T {
       if (secondCopy === undefined) return read();
       try {
         return read();
       } catch (error) {
+        if (!mapFormatFaults && error instanceof VaultFormatError) throw error;
         throw toChanged(error);
       }
     }
@@ -414,6 +415,7 @@ export function openVaultReplay(
               offset = record.end;
               if (destroyed.has(keyId)) {
                 scanner.frames(fd, record, hash);
+                if (record.type === 2) issuedLocations?.add(location);
                 yield record.type === 1
                   ? { type: 'skipped', recordType: 'event', seq: Number(record.context), keyId, location }
                   : { type: 'skipped', recordType: 'blob', keyId, location };
@@ -443,6 +445,7 @@ export function openVaultReplay(
                   idKey.fill(0);
                   key.fill(0);
                 }
+                issuedLocations?.add(location);
                 yield { type: 'blob', blobId, keyId, location };
               }
             }
@@ -475,19 +478,19 @@ export function openVaultReplay(
       const stream = packBySegment.get(`${segment}/${name}`);
       check(stream, 'INVENTORY');
       check(encodedLength <= stream.bytes - offset, 'LENGTH');
-      // Fix r1 (B7), r2 (m3): in second-copy mode only the reads of the copy's bytes are mapped to CHANGED (the stream's
-      // open and size, the frames). The record start, the caller's `headerSha256` and the key state (ERASED for a
-      // destroyed key) keep their own codes, in both modes.
+      // A caller-supplied length or hash can be wrong without a copy change. Replay-issued locations describe bytes
+      // already observed in this pass. Key state (ERASED for a destroyed key) keeps its own code in both modes.
+      const observed = issuedLocations?.has(location) === true;
       const fd = mapped(() => openCapturedStream(directory, stream, openSegment));
       try {
         // V-3b review item 1: the same size rule as replay(). A sealed stream has exactly its captured length; the
         // open segment's stream may only have grown since the capture.
         const size = mapped(() => fstatSync(fd).size);
         check(stream.segment === openSegment ? size >= stream.bytes : size === stream.bytes, changed('FILE_SIZE'));
-        const record = diskRecord(fd, offset, offset + encodedLength, Buffer.alloc(HEADER_BYTES));
-        check(record && record.end === offset + encodedLength, 'LENGTH');
-        check(record.type === 2);
-        check(sha256(record.header) === headerSha256, 'FILE_HASH');
+        const record = mapped(() => diskRecord(fd, offset, offset + encodedLength, Buffer.alloc(HEADER_BYTES)), observed);
+        check(record && record.end === offset + encodedLength, observed ? 'CHANGED' : 'LENGTH');
+        check(record.type === 2, observed ? 'CHANGED' : 'SCHEMA');
+        check(sha256(record.header) === headerSha256, observed ? 'CHANGED' : 'FILE_HASH');
         check(!closed, 'KEY');
         const key = unlocked.collectionEncryptionKey(record.keyId);
         try {
@@ -507,6 +510,7 @@ export function openVaultReplay(
       }
     }
 
+    const issuedLocations = secondCopy === undefined ? undefined : new WeakSet<ReplayLocation>();
     const source = {
       boundary: {
         sealed: position,
