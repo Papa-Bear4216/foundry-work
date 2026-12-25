@@ -20,7 +20,7 @@ import type { ImportResult } from 'importers';
 import type { ErasedTargets, KeyringComparison, UnlockSession, UnlockedKeyring, VaultAppend, VaultCredential, VaultRecordLocation } from 'vault';
 // Types only (erased): the P-3 modules themselves load through `await import('vault/second-copy')` in their handlers.
 import type { CommandRunner, CopyCheckpoint, FileSystemProbe } from 'vault/second-copy';
-import { checkPathOperands, SECOND_COPY_COMMANDS } from './args.ts';
+import { checkPathOperands, RESTORE_EMPTY, SECOND_COPY_COMMANDS } from './args.ts';
 import type { CommandName, SearchFilters } from './args.ts';
 import {
   CliError, debugText, ERASE_CONSENT_NOTE, ERASE_LIMITS, errorLine, IMPORT_REFUSED_REDACTED_TEXT, isRecoveryFormatError,
@@ -149,7 +149,8 @@ export interface TestHooks {
   /** P-4b, inline only: interrupt or inspect an in-progress drill index rebuild. */
   drillCheckpoint?: (staging: string) => void;
   /** P-4b, inline only: change the source or stop at a restore phase boundary. */
-  restoreCheckpoint?: (point: 'before-copy' | 'mid-copy' | 'before-rebuild' | 'vault-published', staging: string) => void;
+  restoreCheckpoint?: (point: 'stage-entry-removed' | 'before-stage' | 'before-copy' | 'mid-copy' | 'before-rebuild' | 'vault-published',
+    staging: string) => void;
   /** P-3, inline only: records scheduler argv instead of running `schtasks`, `systemctl` or `crontab`. */
   schedulerRunner?: CommandRunner;
   /** P-3: the scheduler platform and Linux config folder to use (default: this OS and `$XDG_CONFIG_HOME`). */
@@ -268,6 +269,7 @@ class Context {
   /** `init` failed before the rename and left its staging folder (this name, inside H). */
   initLeftover: string | undefined;
   restoreLeftover: string | undefined;
+  restorePublished = false;
 
   constructor(readonly request: CommandRequest, readonly io: CommandIo, readonly hooks: TestHooks) {
     this.paths = homePaths(request.home);
@@ -2644,26 +2646,33 @@ async function verifyCopyCommand(ctx: Context): Promise<void> {
 
 const RESTORE_STAGE_PREFIX = '.restore-';
 const RESTORE_MARKER = 'restore-stage';
-const RESTORE_EMPTY = 'a home that holds no `vault` folder and nothing except this restore’s own marked staging folder';
+const RESTORE_STAGE_NAME = /^\.restore-[0-9a-f]{16}$/u;
 const restoreMarker = (name: string) => `foundry-restore/1 ${name}\n`;
 
-function ownsRestoreStage(home: string, name: string): boolean {
-  if (!/^\.restore-[0-9a-f]{16}$/u.test(name)) return false;
+function restoreStageEntries(home: string, name: string): string[] | undefined {
+  if (!RESTORE_STAGE_NAME.test(name)) return undefined;
   const folder = join(home, name);
-  if (!lstatSync(folder, { throwIfNoEntry: false })?.isDirectory()) return false;
-  const expected = restoreMarker(name);
+  if (!lstatSync(folder, { throwIfNoEntry: false })?.isDirectory()) return undefined;
+  const expected = Buffer.from(restoreMarker(name));
   const marker = readSmallRegularFile(join(folder, RESTORE_MARKER), expected.length);
-  return typeof marker !== 'string' && marker.toString('utf8') === expected;
+  // Crashes before marker creation or after marker deletion can leave an empty folder. A torn write
+  // is recoverable only if its bytes match a prefix of our marker and there is nothing else to delete.
+  const entries = readdirSync(folder);
+  if (marker === 'missing' && entries.length === 0) return entries;
+  if (typeof marker !== 'string' && marker.equals(expected.subarray(0, marker.length))
+    && (marker.length === expected.length || (entries.length === 1 && entries[0] === RESTORE_MARKER))) return entries;
+  return undefined;
 }
 
-/** The lock is transient coordination, not restore data. Only recover an earlier restore's lock with its stage. */
+/** Let acquireLock handle an earlier restore's lock, even if it never made a staging folder. */
 export function checkRestoreHome(home: string, lockHeld: boolean): string | undefined {
   const info = lstatSync(home, { throwIfNoEntry: false });
   if (!info) return undefined;
   if (!info.isDirectory()) throw new CliError('NOT_EMPTY', `restore needs ${RESTORE_EMPTY}`);
   const names = readdirSync(home);
-  const owned = names.filter(name => ownsRestoreStage(home, name));
-  const stage = owned.length === 1 ? owned[0] : undefined;
+  const stages = names.filter(name => RESTORE_STAGE_NAME.test(name));
+  const candidate = stages.length === 1 ? stages[0] : undefined;
+  const stage = candidate !== undefined && restoreStageEntries(home, candidate) !== undefined ? candidate : undefined;
   const hasVault = names.some(name => name.toLowerCase() === 'vault');
   const earlierLock = () => {
     const raw = readSmallRegularFile(join(home, RESTORE_LOCK_NAME), 4096);
@@ -2671,9 +2680,10 @@ export function checkRestoreHome(home: string, lockHeld: boolean): string | unde
     try { return JSON.parse(raw.toString('utf8'))?.command === 'vault restore'; } catch { return false; }
   };
   if (hasVault || names.some(name => name !== stage
-    && !(name === RESTORE_LOCK_NAME && (lockHeld || (stage !== undefined && earlierLock()))))) {
+    && !(name === RESTORE_LOCK_NAME && (lockHeld || earlierLock())))) {
     const leftover = hasVault && stage !== undefined
-      ? `; the unfinished staging folder "${stage}" stays in the Foundry folder; delete it manually` : '';
+      ? `; the unfinished staging folder "${stage}" stays in the Foundry folder; delete it manually`
+      : stage === undefined && stages.length > 0 ? `; check staging candidate "${stages[0]}" in the Foundry folder` : '';
     throw new CliError('NOT_EMPTY', `restore needs ${RESTORE_EMPTY}${leftover}`);
   }
   return stage;
@@ -2751,6 +2761,21 @@ function syncRestoreDirectory(fs: RestoreFs, dir: string): void {
   try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
 }
 
+function removeRestoreStage(fs: RestoreFs, home: string, name: string, hooks: TestHooks): void {
+  const entries = restoreStageEntries(home, name);
+  if (entries === undefined) throw new CliError('NOT_EMPTY', `restore needs ${RESTORE_EMPTY}`);
+  const staging = join(home, name);
+  for (const entry of entries) {
+    if (entry === RESTORE_MARKER) continue;
+    // rm unlinks symlinks rather than traversing them; the staging root itself must be a real directory.
+    fs.rmSync(join(staging, entry), { recursive: true });
+    hooks.restoreCheckpoint?.('stage-entry-removed', staging);
+  }
+  syncRestoreDirectory(fs, staging);
+  if (entries.includes(RESTORE_MARKER)) fs.unlinkSync(join(staging, RESTORE_MARKER));
+  fs.rmdirSync(staging);
+}
+
 function writeRestoreFile(fs: RestoreFs, path: string, data: string | Buffer): void {
   const fd = fs.openSync(path, 'wx', 0o600);
   try {
@@ -2815,15 +2840,19 @@ async function restoreCommand(ctx: Context): Promise<void> {
     const base = await loadProjection();
     maybeCollectGarbage();
     if (checkRestoreHome(home, true) !== leftover) throw new CliError('NOT_EMPTY', `restore needs ${RESTORE_EMPTY}`);
-    if (oldStage !== undefined) fs.rmSync(oldStage, { recursive: true });
+    if (leftover !== undefined) {
+      ctx.restoreLeftover = leftover;
+      removeRestoreStage(fs, home, leftover, ctx.hooks);
+      ctx.restoreLeftover = undefined;
+    }
     const name = RESTORE_STAGE_PREFIX + randomBytes(8).toString('hex');
     const staging = join(home, name);
     const stagedVault = join(staging, 'vault');
     const stagedIndex = join(staging, 'index');
     const verifiedAnchor = { ...anchor, segment: checked.segment, manifestHash: checked.hash };
     const anchorText = copy.anchorPayload(verifiedAnchor);
+    ctx.hooks.restoreCheckpoint?.('before-stage', staging);
     fs.mkdirSync(staging, { mode: 0o700 });
-    let published = false;
     let indexPublished = false;
     try {
       writeRestoreFile(fs, join(staging, RESTORE_MARKER), restoreMarker(name));
@@ -2862,12 +2891,12 @@ async function restoreCommand(ctx: Context): Promise<void> {
       if (checkRestoreHome(home, true) !== name) throw new CliError('NOT_EMPTY', `restore needs ${RESTORE_EMPTY}`);
       syncRestoreDirectory(fs, staging);
       fs.renameSync(stagedVault, ctx.paths.vault);
-      published = true;
+      ctx.restorePublished = true;
       syncRestoreDirectory(fs, home);
       ctx.hooks.restoreCheckpoint?.('vault-published', staging);
       fs.renameSync(stagedIndex, ctx.paths.index);
-      indexPublished = true;
       syncRestoreDirectory(fs, home);
+      indexPublished = true;
       const suggestion = kind === 'recovery' ? 'Run `foundry vault reset-passphrase` to set a new passphrase.' : null;
       const state = `Restored state as of the verified copy anchor (segment ${checked.segment}).`;
       const passphrase = 'The restored keyring opens with the passphrase current at the copy’s last seal.';
@@ -2881,8 +2910,8 @@ async function restoreCommand(ctx: Context): Promise<void> {
         if (indexPublished) {
           fs.unlinkSync(join(staging, RESTORE_MARKER));
           fs.rmdirSync(staging);
-        } else if (!published && !fs.lstatSync(ctx.paths.vault, { throwIfNoEntry: false }) && ownsRestoreStage(home, name)) {
-          fs.rmSync(staging, { recursive: true });
+        } else if (!ctx.restorePublished && !fs.lstatSync(ctx.paths.vault, { throwIfNoEntry: false })) {
+          removeRestoreStage(fs, home, name, ctx.hooks);
         } else ctx.restoreLeftover = name;
       } catch { ctx.restoreLeftover = name; }
       if (indexPublished && ctx.restoreLeftover) {
@@ -3476,7 +3505,9 @@ function failureGuidance(ctx: Context): string[] {
       + 'delete it before you run `foundry init` again');
   }
   if (ctx.restoreLeftover !== undefined) {
-    guidance.push(`the unfinished staging folder "${ctx.restoreLeftover}" stays in the Foundry folder`);
+    guidance.push(ctx.restorePublished
+      ? `the vault was restored; run \`foundry index rebuild\` and delete the unfinished staging folder "${ctx.restoreLeftover}" in the Foundry folder`
+      : `the unfinished staging folder "${ctx.restoreLeftover}" stays in the Foundry folder`);
   }
   return guidance;
 }

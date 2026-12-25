@@ -3,8 +3,9 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
-import { cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
+import { hostname } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { authenticateCopyKeyring, rebuildIndex } from 'foundry-index';
@@ -309,6 +310,28 @@ test('a withdrawal committed during projection is refused at the locked recheck'
   assert.ok(!readdirSync(f.home).some(name => name.startsWith('.drill-')));
 });
 
+test('a key destroyed during projection is refused at the locked recheck', async t => {
+  const f = await fixture(t, { imported: true });
+  const before = tree(f.drive);
+  let erased = false;
+  let staging;
+  const result = await f.run(['vault', 'drill', f.drive, '--json'], { recovery: true, hooks: {
+    drillCheckpoint: stage => {
+      if (erased) return;
+      staging = stage;
+      const erase = runBin(f.dir, ['collection', 'erase', collection, '--confirm', collection,
+        '--vault', f.home, '--recovery-key-stdin'], { stdin: `${f.recoveryKey}\n` });
+      assert.equal(erase.code, 0, erase.stderr);
+      erased = true;
+    },
+  } });
+  assert.ok(erased);
+  assertFailure(result, 'COPY_OLDER_THAN_WITHDRAWAL', /holds a key destroyed on this device/u);
+  assert.ok(!readEvents(f).some(r => r.event.kind === 'drill.completed'));
+  assert.equal(existsSync(staging), false);
+  assert.deepEqual(tree(f.drive), before);
+});
+
 test('a hard stop during projection leaves only encrypted staging; retry cleans it, leaves a foreign folder, and passes', async t => {
   const f = await fixture(t, { imported: true });
   const isolatedTemp = join(f.dir, 'temp');
@@ -517,6 +540,25 @@ test('restore names rollback, chain, file hash, signature, wrong-vault, missing-
   noPublication(home);
 });
 
+test('restore refuses a sealed copy with one flipped bit in the keyring MAC', async t => {
+  const f = await fixture(t);
+  const home = join(f.dir, 'restore');
+  const source = join(f.dir, 'damaged');
+  cpSync(f.drive, source, { recursive: true });
+  makeWritableTree(source);
+  const text = readFileSync(keyring(source), 'utf8');
+  const { mac } = JSON.parse(text);
+  const bytes = Buffer.from(mac, 'base64');
+  bytes[0] ^= 1;
+  writeFileSync(keyring(source), text.replace(mac, bytes.toString('base64')));
+  const before = tree(source);
+  const result = await restore(f, home, { source, passphrase: PASSPHRASE });
+  assertFailure(result, 'MAC', /wrong credential, or the copy’s keyring is damaged/u);
+  assert.equal(result.kdf, 1);
+  noPublication(home);
+  assert.deepEqual(tree(source), before);
+});
+
 test('restore compares transferred metadata, manifest, signature and stream bytes to inspection digests', async t => {
   const f = await fixture(t);
   const home = join(f.dir, 'restore');
@@ -597,7 +639,7 @@ test('restore projects a sealed withdrawal before exposing any matching search r
   assert.deepEqual(tree(f.drive), before);
 });
 
-function stopRestore(f, home, point, env) {
+function stopRestoreChild(f, home, point, env) {
   const js = `import { runCli } from ${JSON.stringify(new URL('../dist/cli.js', import.meta.url).href)};
     process.exitCode = await runCli(process.argv.slice(1), { inline: true, testHooks: {
       restoreCheckpoint: p => { if (p === ${JSON.stringify(point)}) process.exit(91); }
@@ -607,10 +649,90 @@ function stopRestore(f, home, point, env) {
   });
   assert.ifError(stopped.error);
   assert.equal(stopped.status, 91, stopped.stderr);
+}
+
+function stopRestore(f, home, point, env) {
+  stopRestoreChild(f, home, point, env);
   const stage = readdirSync(home).find(name => name.startsWith('.restore-'));
   assert.ok(stage);
   return stage;
 }
+
+test('restore refuses a live restore lock and retries a hard stop before staging exists', async t => {
+  const f = await fixture(t);
+  const home = join(f.dir, 'restore');
+  const lock = join(home, LOCK_NAME);
+  mkdirSync(home);
+  const live = JSON.stringify({ pid: process.pid, command: 'vault restore', started: new Date().toISOString(), host: hostname() });
+  writeFileSync(lock, live);
+  assertFailure(await restore(f, home), 'BUSY', /another foundry command is running/u);
+  assert.deepEqual(readdirSync(home), [LOCK_NAME]);
+  assert.equal(readFileSync(lock, 'utf8'), live);
+  unlinkSync(lock);
+
+  stopRestoreChild(f, home, 'before-stage');
+  assert.deepEqual(readdirSync(home), [LOCK_NAME]);
+  assert.equal(JSON.parse(readFileSync(lock, 'utf8')).command, 'vault restore');
+  const before = tree(f.drive);
+  const retry = await restore(f, home);
+  assert.equal(retry.code, 0, retry.stderr);
+  assert.match(retry.stderr, /recovered a stale lock/u);
+  assert.deepEqual(readdirSync(home).sort(), ['index', 'vault']);
+  assert.deepEqual(tree(f.drive), before);
+});
+
+test('restore removes staging contents before the marker and retries an interrupted deletion', async t => {
+  const f = await fixture(t);
+  const home = join(f.dir, 'restore');
+  const before = tree(f.drive);
+  const name = stopRestore(f, home, 'mid-copy');
+  const stage = join(home, name);
+  const markerFile = join(stage, 'restore-stage');
+  const markerText = readFileSync(markerFile, 'utf8');
+  mkdirSync(join(stage, 'index')); // Model a prior run that also began building its staging index.
+  symlinkSync(f.drive, join(stage, 'index', 'drive-link'), process.platform === 'win32' ? 'junction' : 'dir');
+  assert.deepEqual(readdirSync(stage).sort(), ['index', 'restore-stage', 'vault']);
+  assert.equal(stopRestore(f, home, 'stage-entry-removed'), name);
+  const remaining = readdirSync(stage).sort();
+  assert.equal(remaining.length, 2, 'one data entry was removed before the stop');
+  assert.ok(remaining.includes('restore-stage'));
+  assert.equal(readFileSync(markerFile, 'utf8'), markerText);
+  const retry = await restore(f, home);
+  assert.equal(retry.code, 0, retry.stderr);
+  assert.deepEqual(readdirSync(home).sort(), ['index', 'vault']);
+  assert.deepEqual(tree(f.drive), before);
+});
+
+test('restore reclaims empty and incomplete-marker stages but will not delete unmarked content', async t => {
+  const f = await fixture(t);
+  const before = tree(f.drive);
+  const name = '.restore-0101010101010101';
+  const linkedHome = join(f.dir, 'linked-stage');
+  mkdirSync(linkedHome);
+  const linkedStage = join(linkedHome, name);
+  symlinkSync(f.drive, linkedStage, process.platform === 'win32' ? 'junction' : 'dir');
+  const linked = await restore(f, linkedHome);
+  assertFailure(linked, 'NOT_EMPTY');
+  assert.ok(linked.stderr.includes(name));
+  assert.ok(lstatSync(linkedStage).isSymbolicLink());
+  for (const incomplete of [false, true]) {
+    const home = join(f.dir, incomplete ? 'partial-marker' : 'empty-stage');
+    const stage = join(home, name);
+    mkdirSync(stage, { recursive: true });
+    if (incomplete) writeFileSync(join(stage, 'restore-stage'), 'foundry-restore/1 .restore-0101');
+    const foreign = join(stage, 'keep');
+    writeFileSync(foreign, 'unowned content');
+    const refusal = await restore(f, home);
+    assertFailure(refusal, 'NOT_EMPTY');
+    assert.ok(refusal.stderr.includes(name));
+    assert.equal(readFileSync(foreign, 'utf8'), 'unowned content');
+    unlinkSync(foreign);
+    const retry = await restore(f, home);
+    assert.equal(retry.code, 0, retry.stderr);
+    assert.deepEqual(readdirSync(home).sort(), ['index', 'vault']);
+  }
+  assert.deepEqual(tree(f.drive), before);
+});
 
 test('restore retries a hard stop during copy and refuses to clean up when the home has foreign data', async t => {
   const f = await fixture(t, { imported: true, twoSegments: true });
@@ -663,6 +785,29 @@ test('vault-first interruption is usable; the next normal rebuild retires the so
   assert.equal(indexKeys().filter(key => key.state === 'active').length, 1);
   assert.equal(indexKeys().find(key => key.key_id === stranded[0].key_id)?.state, 'destroyed');
   assert.ok(existsSync(join(home, stage)), 'normal rebuild does not remove restore staging');
+  assert.deepEqual(tree(f.drive), before);
+});
+
+test('an index rename failure after vault publish names the restored vault and manual recovery steps', async t => {
+  const f = await fixture(t, { imported: true });
+  const home = join(f.dir, 'restore');
+  const before = tree(f.drive);
+  let staged;
+  const result = await restore(f, home, { hooks: {
+    restoreCheckpoint: (point, stage) => {
+      if (point !== 'vault-published') return;
+      staged = stage;
+      renameSync(join(stage, 'index'), join(stage, 'held-index'));
+    },
+  } });
+  assertFailure(result, 'IO', /ENOENT/u);
+  assert.match(result.stderr, /the vault was restored; run `foundry index rebuild` and delete the unfinished staging folder/u);
+  assert.ok(staged);
+  const stage = readdirSync(home).find(name => name.startsWith('.restore-'));
+  assert.equal(join(home, stage), staged);
+  assert.ok(result.stderr.includes(`"${stage}"`));
+  assert.equal(verifyVault(join(home, 'vault')).position.hash, f.head.manifest_sha256);
+  assert.equal(existsSync(join(home, 'index')), false);
   assert.deepEqual(tree(f.drive), before);
 });
 

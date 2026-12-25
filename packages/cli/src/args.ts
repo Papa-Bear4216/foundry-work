@@ -513,6 +513,10 @@ export function isKeyed(command: CommandName, options: { includeKeyring?: boolea
   return COMMANDS[command].keyed || (command === 'vault export-iso' && options.includeKeyring === true);
 }
 
+export const RESTORE_EMPTY = 'a home that holds no `vault` folder and nothing except an earlier restore’s `foundry.lock` '
+  + '(a live holder blocks restore) and at most one `.restore-<16hex>` folder that is marked for restore, empty, '
+  + 'or contains only an incomplete restore marker';
+
 export const HELP: Readonly<Record<CommandName | 'main', string>> = {
   main: `Usage: foundry <command> [options]
 
@@ -576,7 +580,7 @@ terminal prompt, or from stdin with --passphrase-stdin / --recovery-key-stdin.
     + '  The typed credential must open both the working vault and the registered copy. The copy is read-only.\n'
     + '  Default timeout: 86400 seconds (24 hours).\n',
   'vault restore': 'Usage: foundry vault restore <copy> --anchor <text> [--json] [--passphrase-stdin | --recovery-key-stdin]\n'
-    + '  Use a home that holds no `vault` folder and nothing except this restore’s own marked staging folder.\n'
+    + `  Use ${RESTORE_EMPTY}.\n`
     + '  The copy is read-only and must hold a keyring. Default timeout: 86400 seconds (24 hours).\n',
   'index rebuild': 'Usage: foundry index rebuild [--json] [--passphrase-stdin | --recovery-key-stdin]\n',
   'vault reset-passphrase': 'Usage: foundry vault reset-passphrase [--recovery-key-stdin] [--passphrase-stdin]\n'

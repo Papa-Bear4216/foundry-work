@@ -826,13 +826,15 @@ Decrypted content is held in memory or in the encrypted index only; the drill ne
 writes plaintext to a temp directory.
 
 `foundry vault restore <copy> --anchor <text>` needs a home that holds no `vault` folder
-and nothing except this restore’s own marked staging folder. It verifies the copy
+and nothing except an earlier restore’s `foundry.lock` (a live holder blocks restore)
+and at most one `.restore-<16hex>` folder that is marked for restore, empty, or contains
+only an incomplete restore marker. It verifies the copy
 against the required anchor, unlocks the copy’s keyring with the typed credential,
 and rebuilds the encrypted index under that home. The source is never written. A
 mounted image without a keyring cannot be restored. It restores to the verified
 committed head, within the limits of what the anchor proves (8.2). A copy of an
-earlier state cannot tell the restore about later withdrawals. The intended use
-after a recovery-key restore is to set a new passphrase with `vault reset-passphrase`.
+earlier state cannot tell the restore about later withdrawals. After a recovery-key
+restore, the command suggests running `foundry vault reset-passphrase` to set a new passphrase.
 
 The tests cover a missing last segment, two segments swapped, one flipped bit, a
 drive from a different vault, a drill copy older than the newest withdrawal, and an

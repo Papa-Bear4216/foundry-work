@@ -516,7 +516,7 @@ export async function runCli(argv: readonly string[], options: RunOptions = {}):
       const { insideCopy } = await import('vault');
       if (finished) return 2;
       withFixedFileErrors(() => {
-        checkRestoreHome(home, false);
+        checkRestoreHome(home, false); // A prior restore's lock may precede any staging; acquireLock arbitrates it below.
         if (!lstatOrNothing(run.target!)?.isDirectory()) throw new CliError('NOT_A_COPY', 'the source is not a second-copy folder');
         if (insideCopy(run.target!, home)) throw new CliError('INSIDE_COPY', 'the staging home must be outside the copy');
       });
