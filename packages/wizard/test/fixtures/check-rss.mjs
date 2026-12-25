@@ -7,7 +7,7 @@ import process from 'node:process';
 import { CHECK_PATH_VARIABLE, parseSmartctl, parseWindowsAnswer, windowsQueryScript } from '../../../cli/dist/check.js';
 import { ownPeakRssKiB } from '../../../cli/test/gates/peak-rss.mjs';
 
-export const windowsFolder = path => realpathSync(path).replace(/^\\\\\?\\(?=[A-Za-z]:\\)/u, '');
+export const windowsFolder = path => realpathSync.native(path).replace(/^\\\\\?\\(?=[A-Za-z]:\\)/u, '');
 
 // Compare stable completion/results, not fluctuating free space or SMART counters.
 export function helperResult(stdout, status, signal) {
