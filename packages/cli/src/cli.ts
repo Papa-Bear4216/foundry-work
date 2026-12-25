@@ -24,7 +24,10 @@
  * under `--debug` (`files.ts`). `H/vault` or `H/index` as a symbolic link or junction is refused (`LINKED_FOLDER`).
  * `init` refuses any `.init-*` folder in H and never deletes a folder it did not just create (`commands.ts`).
  * No child process is started, except by the P-3 second-copy commands: the file-system probe (`fsutil` on Windows)
- * and the `vault schedule` scheduler programs, always with `shell: false`. No thread outlives the command.
+ * and the `vault schedule` scheduler programs, always with `shell: false`. A-59 (P-5) adds two more: `foundry check`
+ * runs fixed read-only OS queries (PowerShell storage and graphics on Windows, `fsutil`), and `foundry wizard` runs
+ * this CLI as a child for every step and opens the default browser (detached; the only process that may outlive the
+ * command). No thread outlives the command. `check` and `wizard` take no lock, run no worker and read no secret.
  *
  * Location rule (design 4.1), first match wins: `--vault <dir>`, then `FOUNDRY_HOME`, then `<home directory>/Foundry`.
  * The home `H` holds `H/vault/`, `H/index/` and `H/foundry.lock`.
@@ -37,7 +40,7 @@ import { isAbsolute, join, relative, resolve } from 'node:path';
 import process from 'node:process';
 import { isatty } from 'node:tty';
 import { Worker } from 'node:worker_threads';
-import { HELP, isKeyed, parseCommandLine } from './args.ts';
+import { HELP, isKeyed, isTool, parseCommandLine, TOOL_HELP } from './args.ts';
 import type { ParsedCommand } from './args.ts';
 import {
   COLLECTION_REKEY_FINISHED_GUIDANCE, executeCommand, homePaths, INIT_MARKER, initMarkerContent, INIT_PREFIX,
@@ -50,6 +53,7 @@ import { acquireLock, LOCK_NAME, RECOVERY_NAME } from './lock.ts';
 import type { HeldLock } from './lock.ts';
 import { promptHidden, readOneSecret, readTwoSecrets } from './secrets.ts';
 import type { Cancellable, PromptIo, StdinRead } from './secrets.ts';
+import { runCheckCommand, runWizardCommand } from './wizard.ts';
 
 export { DEFAULT_TIMEOUTS } from './args.ts';
 export { executeCommand } from './commands.ts';
@@ -418,9 +422,12 @@ export async function runCli(argv: readonly string[], options: RunOptions = {}):
     return 0;
   }
   if (parsed.kind === 'help') {
-    io.out(HELP[parsed.command ?? 'main']);
+    io.out(isTool(parsed.command) ? TOOL_HELP[parsed.command] : HELP[parsed.command ?? 'main']);
     return 0;
   }
+  // P-5 (A-59): no home preflight, lock, worker or secret.
+  if (parsed.kind === 'check') return runCheckCommand(parsed, resolveHome(parsed.vault, env), io, env);
+  if (parsed.kind === 'wizard') return runWizardCommand(parsed, io, env, options.handleSignals === true);
   const run = parsed;
   const stdinFd = options.stdinFd ?? 0;
   try {

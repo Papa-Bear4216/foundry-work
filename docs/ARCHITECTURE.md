@@ -49,7 +49,7 @@ One repository, one workspace. Runtime target: Node.js 24 LTS or newer (pinned i
 | `packages/importers` | Archive reader and per-source importers and derivers | `vault`, `index` |
 | `packages/profiles` | Profiles, collections, consent, sensitivity rules | `vault` |
 | `packages/cli` | The `foundry` command | all of the above |
-| `packages/wizard` | Loopback web UI: static assets plus a server that lives only while open | `cli` internals |
+| `packages/wizard` | Loopback web UI: static assets plus a server that lives only while open (zero runtime deps; spawns `foundry` CLI per A-59) | Nothing in this repo: it runs the `cli` as a child process, and `cli` starts it (A-59) |
 
 Dependency policy: `vault` and `facts-ledger` have zero runtime npm dependencies. Every
 other runtime dependency needs a line in `docs/DEPENDENCIES.md` (name, license, why it
@@ -529,7 +529,7 @@ relies on the platform for protection of any copies left by the filesystem.
 
 ### 5.6 Unlocking without a daemon
 
-There is no agent process holding keys. A `KeyCache` port offers three behaviours:
+There is no background agent process holding keys; the one exception is the loopback setup wizard while it is open (A-60: holds the passphrase in one unpooled `Buffer`, wiped at once when the page's close beacon arrives, on exit, Ctrl+C, or 15 minutes without a user step action; a program running as the user can read process memory while it is open). A `KeyCache` port offers three behaviours:
 
 | Adapter | Behaviour |
 |---|---|
@@ -847,7 +847,7 @@ from the process's own peak-usage counter. A ceiling may be raised only by a rec
 | Any command that runs the passphrase KDF | 256 MiB | scrypt needs about 128 MiB for under two seconds (applies to `init`, `vault reset-passphrase`, and any passphrase-unlocked command including `search`) |
 | `import` | 256 MiB | Independent of archive size |
 | `search` (recovery key / no passphrase KDF) | 192 MiB | Full text; vectors scanned in batches (passphrase-unlocked `search` falls under the 256 MiB passphrase-KDF row above; see A-39) |
-| Wizard server | 192 MiB | Exits when the wizard closes |
+| Wizard server | 192 MiB | Exits when the wizard closes; measured at or under 128 MiB so a 256 MiB child stays within the 384 MiB tree ceiling (`foundry check` falls under the 128 MiB keyless `vault verify` row, A-59). The wizard's own peak is read inside the process; its tree is the wizard plus one step child plus that child's helper. Measured 2026-12-18 on Windows: wizard own 54.7 MiB, `check` 49.1 MiB, its PowerShell helper (CIM classes only) 86.6 MiB, `check` tree 135.8 MiB of 256 MiB, wizard tree 190.5 MiB of 384 MiB |
 | Mode A receiver | 96 MiB | |
 
 How it is measured: the operating system's own peak counter for the process (peak working
@@ -860,7 +860,7 @@ before code is written against it.
 
 Other rules: one heavy job at a time (a lock file, not a queue service); every command has
 a wall-clock limit; no command starts a process that outlives it, except a model server
-that exits after an idle timeout.
+that exits after an idle timeout and the default browser opened by `foundry wizard` (A-59).
 
 ## 10. Threat model
 
@@ -879,7 +879,9 @@ that exits after an idle timeout.
 | Supply-chain compromise of a dependency | Reduced | Minimal dependencies, pinned versions, hash-verified releases |
 
 Network exposure in v1 is zero listening ports except the loopback wizard, which binds
-`127.0.0.1` on a random port and requires a one-time token in the URL.
+`127.0.0.1` on a random port, exchanges a one-time token for an `HttpOnly` `SameSite=Strict`
+cookie named for its port, enforces `Host` and `Origin` on POST with no CORS, serves the page with
+`Referrer-Policy: same-origin` (everything else `no-referrer`), and serves a fixed endpoint list (A-59, A-60).
 
 ## 11. Relationship map and stable layout
 

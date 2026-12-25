@@ -9,7 +9,7 @@ const runtimeFields = [
 ];
 
 const root = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
-for (const name of ['facts-ledger', 'vault', 'vault/codec']) {
+for (const name of ['facts-ledger', 'vault', 'vault/codec', 'wizard']) {
   const manifest = new URL(`../packages/${name}/package.json`, import.meta.url);
   if (name === 'vault' && !existsSync(manifest)) continue;
 

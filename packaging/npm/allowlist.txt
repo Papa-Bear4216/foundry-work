@@ -1,5 +1,6 @@
 bin/foundry.mjs
 dist/args.js
+dist/check.js
 dist/classify.js
 dist/cli.js
 dist/commands.js
@@ -9,6 +10,7 @@ dist/files.js
 dist/lock.js
 dist/main.js
 dist/secrets.js
+dist/wizard.js
 dist/worker.js
 LICENSE
 node_modules/better-sqlite3-multiple-ciphers/lib/binding.js
@@ -61,6 +63,16 @@ node_modules/foundry-profiles/dist/types.js
 node_modules/foundry-profiles/dist/validation.js
 node_modules/foundry-profiles/dist/withdrawn.js
 node_modules/foundry-profiles/package.json
+node_modules/foundry-wizard/dist/body.js
+node_modules/foundry-wizard/dist/child.js
+node_modules/foundry-wizard/dist/index.js
+node_modules/foundry-wizard/dist/open.js
+node_modules/foundry-wizard/dist/passphrase.js
+node_modules/foundry-wizard/dist/server.js
+node_modules/foundry-wizard/package.json
+node_modules/foundry-wizard/static/index.html
+node_modules/foundry-wizard/static/wizard.css
+node_modules/foundry-wizard/static/wizard.js
 node_modules/importers/dist/archive/errors.js
 node_modules/importers/dist/archive/multipart.js
 node_modules/importers/dist/archive/zip-reader.js

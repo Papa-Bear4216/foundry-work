@@ -1,0 +1,48 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Foundry setup</title>
+  <link rel="stylesheet" href="/wizard.css">
+  <script src="/wizard.js" defer></script>
+</head>
+<body>
+  <header>
+    <h1>Foundry setup</h1>
+    <p>This page runs only on this computer. Closing the last setup tab stops the setup; you can start again later with
+      <code>foundry wizard</code>, and nothing you finished is lost.</p>
+  </header>
+  <main>
+    <nav aria-label="Steps">
+      <ol id="steps">
+        <li><button type="button" data-step="1" aria-current="step">1. Check</button></li>
+        <li><button type="button" data-step="2">2. Location</button></li>
+        <li><button type="button" data-step="3">3. Lock</button></li>
+        <li><button type="button" data-step="4">4. Second copy</button></li>
+        <li><button type="button" data-step="5">5. People</button></li>
+        <li><button type="button" data-step="6">6. First import</button></li>
+      </ol>
+    </nav>
+
+    <section id="step-1" data-panel="1">
+      <h2>1. Check this computer</h2>
+      <p>Foundry looks at the memory, processor, graphics, free disk space and disk health of this computer, and
+        picks the hardware tier that fits. Nothing is changed.</p>
+      <button type="button" id="run-check">Check this computer</button>
+      <p id="check-status" role="status"></p>
+      <dl id="check-result" hidden></dl>
+    </section>
+
+    <section data-panel="2" hidden><h2>2. Location</h2><p>Not built yet. Use <code>foundry init</code> for now.</p></section>
+    <section data-panel="3" hidden><h2>3. Lock</h2><p>Not built yet. Use <code>foundry init</code> for now.</p></section>
+    <section data-panel="4" hidden><h2>4. Second copy</h2><p>Not built yet. Use <code>foundry vault copy init</code> for now.</p></section>
+    <section data-panel="5" hidden><h2>5. People</h2><p>Not built yet. Use <code>foundry profile add</code> for now.</p></section>
+    <section data-panel="6" hidden><h2>6. First import</h2><p>Not built yet. Use <code>foundry import</code> for now.</p></section>
+  </main>
+  <footer>
+    <button type="button" id="finish">Finish in this tab</button>
+    <p id="closed-note" role="status" hidden>You're done in this tab. You can close it now.</p>
+  </footer>
+</body>
+</html>
