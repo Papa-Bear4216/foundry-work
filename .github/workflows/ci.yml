@@ -347,3 +347,27 @@ jobs:
         shell: bash
         run: |
           if mountpoint -q "$RUNNER_TEMP/exfat-check/mnt"; then sudo umount "$RUNNER_TEMP/exfat-check/mnt"; fi
+
+  wizard:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version-file: package.json
+          package-manager-cache: false
+      - name: Install workspace
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Build CLI and wizard
+        run: npm run build --workspace foundry-cli
+      - name: Wizard test suites (serial)
+        run: npm test --workspace foundry-wizard
+      - name: Wizard memory gate
+        run: npm run gate:memory --workspace foundry-wizard

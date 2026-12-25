@@ -1,0 +1,16 @@
+:root { color-scheme: light dark; font-family: system-ui, sans-serif; line-height: 1.5; }
+body { margin: 0 auto; max-width: 52rem; padding: 1rem 1.5rem 3rem; }
+h1 { font-size: 1.6rem; margin-bottom: 0.25rem; }
+h2 { font-size: 1.25rem; }
+code { font-family: ui-monospace, monospace; font-size: 0.95em; }
+#steps { display: flex; flex-wrap: wrap; gap: 0.5rem; list-style: none; padding: 0; }
+#steps button { border: 1px solid currentColor; border-radius: 0.4rem; background: transparent; color: inherit;
+  padding: 0.35rem 0.7rem; cursor: pointer; font: inherit; }
+#steps button[aria-current="step"] { font-weight: 700; outline: 2px solid currentColor; }
+section { border-top: 1px solid color-mix(in srgb, currentColor 25%, transparent); margin-top: 1rem; padding-top: 0.5rem; }
+#run-check, #finish { font: inherit; padding: 0.45rem 1rem; cursor: pointer; }
+dl { display: grid; grid-template-columns: max-content 1fr; gap: 0.25rem 1rem; }
+dt { font-weight: 600; }
+dd { margin: 0; }
+.warning { font-weight: 600; }
+footer { margin-top: 2rem; }

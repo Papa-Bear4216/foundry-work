@@ -110,6 +110,24 @@ const P1_STRING_OPTIONS = ['display-name', 'basis', 'note', 'child-prompts'] as 
 const P3_STRING_OPTIONS = ['label', 'copy', 'anchor-svg', 'cadence', 'anchor'] as const;
 const P3_BOOLEAN_OPTIONS = ['qr-invert', 'include-keyring-irreversible', 'verify', 'adopt'] as const;
 const P2A_STRING_OPTIONS = ['confirm'] as const;
+/** P-5 (A-59): `foundry wizard --no-browser`. */
+const TOOL_BOOLEAN_OPTIONS = ['no-browser'] as const;
+
+/**
+ * P-5 (A-59): commands outside the vault command table. They take no Foundry home lock, run no worker and read no
+ * secret: `check` reads OS facts only; `wizard` serves the loopback setup page and runs every keyed step as a child.
+ */
+export type ToolName = 'check' | 'wizard';
+const TOOLS: Readonly<Record<ToolName, readonly string[]>> = {
+  check: ['vault', 'debug', 'help', 'json'],
+  wizard: ['vault', 'timeout', 'debug', 'help', 'no-browser'],
+};
+/** Seconds: the wall-clock limit of `foundry wizard` (a first import alone may take 21600 s). */
+export const WIZARD_TIMEOUT_SECONDS = 86400;
+
+export function isTool(name: string | undefined): name is ToolName {
+  return name === 'check' || name === 'wizard';
+}
 
 const COMMANDS: Readonly<Record<CommandName, CommandSpec>> = {
   'init': { words: 1, options: [...COMMON, 'passphrase-stdin'], keyed: false },
@@ -159,7 +177,7 @@ const STRING_OPTIONS = new Set(['vault', 'timeout', ...FILTERS, ...P1_STRING_OPT
 // it as its value: that token stays a positional and is counted against the declared positionals.
 const ALL_OPTIONS: Record<string, ParseArgsOptionConfig> = Object.fromEntries(
   [...new Set([...COMMON, ...CREDENTIAL, ...FILTERS, ...P1_STRING_OPTIONS, ...P3_STRING_OPTIONS, ...P3_BOOLEAN_OPTIONS,
-    ...P2A_STRING_OPTIONS, 'json', 'reveal', 'version', 'all'])]
+    ...P2A_STRING_OPTIONS, ...TOOL_BOOLEAN_OPTIONS, 'json', 'reveal', 'version', 'all'])]
     .map(name => [name, { type: STRING_OPTIONS.has(name) ? 'string' : 'boolean' } as ParseArgsOptionConfig]),
 );
 ALL_OPTIONS.help = { type: 'boolean', short: 'h' };
@@ -175,8 +193,10 @@ export interface SearchFilters {
 }
 
 export type ParsedCommand =
-  | { kind: 'help'; command?: CommandName }
+  | { kind: 'help'; command?: CommandName | ToolName }
   | { kind: 'version' }
+  | { kind: 'check'; vault?: string; json: boolean; debug: boolean }
+  | { kind: 'wizard'; vault?: string; timeoutSeconds: number; openBrowser: boolean; debug: boolean }
   | {
     kind: 'run';
     command: CommandName;
@@ -359,6 +379,34 @@ function checkErase(command: CommandName, operand: string | undefined, confirm: 
 /** P-2c2b: the one usage line of `vault rekey` (both forms, or neither, or an unknown option). */
 const REKEY_USAGE = 'give one collection (`<profile>/<name>`) or --all, not both; see `foundry vault rekey --help`';
 
+/** P-5: parse `foundry check` / `foundry wizard` (after the secret guard). */
+function parseTool(tool: ToolName, args: readonly string[]): ParsedCommand {
+  const options: Record<string, ParseArgsOptionConfig> = {};
+  for (const name of TOOLS[tool]) options[name] = ALL_OPTIONS[name]!;
+  let parsed;
+  try {
+    parsed = parseArgs({ args: [...args], options, strict: true, allowPositionals: true });
+  } catch {
+    throw usage(`unknown option or missing value; see \`foundry ${tool} --help\``);
+  }
+  const { values, positionals } = parsed;
+  if (values.help === true) return { kind: 'help', command: tool };
+  if (positionals.length !== 1) throw usage('too many arguments');
+  const vault = textOption(values.vault);
+  if (values.vault !== undefined && !vault) throw usage('--vault needs a folder');
+  if (vault !== undefined) checkPathOperands([vault]);
+  if (tool === 'check') {
+    return { kind: 'check', ...(vault !== undefined ? { vault } : {}), json: values.json === true, debug: values.debug === true };
+  }
+  return {
+    kind: 'wizard',
+    ...(vault !== undefined ? { vault } : {}),
+    timeoutSeconds: integerOption(values.timeout, 'timeout', 1, MAX_TIMEOUT_SECONDS) ?? WIZARD_TIMEOUT_SECONDS,
+    openBrowser: values['no-browser'] !== true,
+    debug: values.debug === true,
+  };
+}
+
 /** Parse argv (without the node and script paths). Throws `CliError` (exit 1) or the guard's plain `Error`. */
 export function parseCommandLine(argv: readonly string[], env: Readonly<Record<string, string | undefined>>): ParsedCommand {
   const args = [...argv];
@@ -370,9 +418,11 @@ export function parseCommandLine(argv: readonly string[], env: Readonly<Record<s
   }
   const command = commandOf(loose.positionals);
   const spec = command === undefined ? undefined : COMMANDS[command];
+  // P-5: `check` and `wizard` declare their one command word and no operand.
+  const tool = command === undefined && isTool(loose.positionals[0]) ? loose.positionals[0] : undefined;
   // A-49: `redact` declares one positional per operand that IS an event sequence number (at most the limit), so any
   // other extra token (for example a pasted secret) still trips the guard.
-  const declared = spec === undefined ? Math.min(loose.positionals.length, 2)
+  const declared = tool !== undefined ? 1 : spec === undefined ? Math.min(loose.positionals.length, 2)
     : command === 'redact'
       ? spec.words + Math.min(loose.positionals.slice(spec.words).filter(isSeqText).length, MAX_REDACT_SEQS)
       // P-2c2b: `vault rekey` declares one collection operand only without --all (`--all <x>` still trips the guard).
@@ -380,6 +430,7 @@ export function parseCommandLine(argv: readonly string[], env: Readonly<Record<s
       : spec.words + (spec.positional ? 1 : 0);
   // Design 4.4: the secret-input guard runs first, before any other decision about the arguments.
   guardSecretInput({ tokens: loose.tokens ?? [] }, env, declared);
+  if (tool !== undefined) return parseTool(tool, args);
 
   if (command === undefined || spec === undefined) {
     if (loose.positionals.length === 0 && loose.values.version === true) return { kind: 'version' };
@@ -517,10 +568,24 @@ export const RESTORE_EMPTY = 'a home that holds no `vault` folder and nothing ex
   + '(a live holder blocks restore) and at most one `.restore-<16hex>` folder that is marked for restore, empty, '
   + 'or contains only an incomplete restore marker';
 
+/** P-5: help for `foundry check` and `foundry wizard`. */
+export const TOOL_HELP: Readonly<Record<ToolName, string>> = {
+  check: 'Usage: foundry check [--vault <dir>] [--json]\n'
+    + '  Shows memory, physical processor cores, graphics, the free space, file system and health of the volume\n'
+    + '  that holds (or will hold) the Foundry folder, and the hardware tier with its reason. Reads no key; changes\n'
+    + '  nothing. A part that cannot be read, or does not finish in time, shows as unknown.\n',
+  wizard: 'Usage: foundry wizard [--vault <dir>] [--timeout <s>] [--no-browser]\n'
+    + '  Starts the setup page on this computer only (127.0.0.1, a random port) and opens it in your browser.\n'
+    + '  The printed address holds a one-time token. Closing the last setup tab stops it; so does Ctrl+C.\n'
+    + '  --no-browser: only print the address.\n',
+};
+
 export const HELP: Readonly<Record<CommandName | 'main', string>> = {
   main: `Usage: foundry <command> [options]
 
 Commands:
+  wizard                                    Set up Foundry in a page in your browser (this computer only).
+  check                                     Check this computer (memory, processor, graphics, disk) and its tier.
   init                                      Create a new vault (asks for a new passphrase).
   import <archive|folder>                   Import a Takeout archive, then update the index.
   search <query>                            Search the index.

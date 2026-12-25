@@ -45,6 +45,7 @@ Not a target in v1: teams, businesses, multi-user servers, phones as the main de
 | 1 | 8 GiB RAM, 4 CPU cores | Tier 0 + on-demand embeddings, small local model (2–4 B parameters, 4-bit), and optional opt-in Phase 4 (`exocortexd`, write-time recap cards, channel vaults, Tauri desktop shell, Android companion) |
 | 2 | 16 GiB RAM or a discrete GPU | Tier 1 + larger local `llama.cpp` role servers, answer verifier, and optional opt-in Phase 5 (Living World Model, Cognitive Mode Gate, Active Inference, Shadow-calibrated WYSIWYS biometric actuation, Agent Mesh/Triad, Morphogenetic self-healing ladder) |
 
+RAM minimums use measured bytes (1 GiB = 2^30 bytes), without rounding or a firmware-reserved allowance.
 The wizard never enables a feature whose measured peak memory exceeds half of the
 machine's free RAM at check time. A user can lower a tier; raising one requires re-running the check.
 

@@ -91,6 +91,10 @@ declare module 'node:tty' {
 }
 
 declare module 'node:os' {
+  export function availableParallelism(): number;
+  export function cpus(): readonly unknown[];
+  export function freemem(): number;
+  export function totalmem(): number;
   export function homedir(): string;
   export function hostname(): string;
   export function tmpdir(): string;
@@ -244,8 +248,44 @@ declare module 'node:child_process' {
   export function spawnSync(
     command: string, args: readonly string[], options: { stdio: 'ignore'; windowsHide: boolean },
   ): { status: number | null };
+  /** P-5 `foundry check`: kill a helper's process tree (`taskkill /T /F`). */
+  export function spawnSync(
+    command: string, args: readonly string[],
+    options: { shell: false; windowsHide: boolean; stdio: 'ignore'; timeout: number },
+  ): { status: number | null; error?: Error };
+  /** P-5 `foundry check`: one async read-only helper (fix r1 M9: one deadline for the report). */
+  export interface ChildProcess {
+    readonly pid?: number;
+    readonly stdout: { on(event: 'data', listener: (chunk: Uint8Array) => void): void } | null;
+    kill(signal?: string): boolean;
+    on(event: 'close', listener: (code: number | null) => void): this;
+    on(event: 'error', listener: (error: Error) => void): this;
+  }
+  export function spawn(command: string, args: readonly string[], options: {
+    shell: false; windowsHide: boolean; stdio: readonly ('ignore' | 'pipe')[]; env: Record<string, string | undefined>;
+  }): ChildProcess;
+}
+
+/** P-5 `foundry check` (fix r1 M9): async file-system probes that race the report's deadline. */
+declare module 'node:fs/promises' {
+  export function access(path: string): Promise<void>;
+  export function readdir(path: string): Promise<string[]>;
+  export function readFile(path: string, encoding: 'utf8'): Promise<string>;
+  export function realpath(path: string): Promise<string>;
+  export function statfs(path: string): Promise<{ bavail: number | bigint; bsize: number | bigint }>;
 }
 
 declare function setTimeout(callback: () => void, ms: number): { unref(): void };
 declare function setInterval(callback: () => void, ms: number): unknown;
 declare function clearTimeout(handle: { unref(): void } | undefined): void;
+
+interface AbortSignal {
+  readonly aborted: boolean;
+  addEventListener(event: 'abort', listener: () => void, options: { once: true }): void;
+  removeEventListener(event: 'abort', listener: () => void): void;
+}
+
+declare class AbortController {
+  readonly signal: AbortSignal;
+  abort(): void;
+}
