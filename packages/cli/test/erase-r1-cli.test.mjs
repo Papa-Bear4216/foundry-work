@@ -340,15 +340,16 @@ test('(P-2a r1 #7) a copy sealed at a higher keyring version before a restore of
   const backup = join(h.dir, 'backup-vault');
   cpSync(join(h.home, 'vault'), backup, { recursive: true });
   const restoredVersion = workingVersion(h.home);
-  // The working keyring moves on (three key changes), then copy A is sealed with the target key still active.
+  // The working keyring moves on (four key changes, strictly above destroy + A5 orphan index retirement + new index key),
+  // then copy A is sealed with the target key still active.
   const id = vaultIdOf(h.home);
   const keyringPath = join(h.home, 'vault', 'keyring', 'keyring.json');
-  for (const name of ['me/test-source/2031', 'me/test-source/2032', 'me/test-source/2033']) {
+  for (const name of ['me/test-source/2031', 'me/test-source/2032', 'me/test-source/2033', 'me/test-source/2034']) {
     ensureCollectionKeys(keyringPath, id, { passphrase: PASSPHRASE }, 'me', [name]);
   }
   await sealCopy(h, 'copy-a');
   await nextSecond();
-  assert.ok(workingVersion(h.home) >= restoredVersion + 3);
+  assert.ok(workingVersion(h.home) >= restoredVersion + 4);
   // Restore the older working data; the copy register in the Foundry home keeps A's receipt. The index belongs to the
   // newer keyring (its keyring floor), so it goes too and is rebuilt by the erase.
   makeWritableTree(join(h.home, 'vault'));
@@ -359,7 +360,7 @@ test('(P-2a r1 #7) a copy sealed at a higher keyring version before a restore of
   const erased = await h.run(['collection', 'erase', COLLECTION_2023, '--confirm', COLLECTION_2023, '--json']);
   assert.equal(erased.code, 0, erased.stderr);
   const state = JSON.parse(erased.stdout);
-  assert.ok(workingVersion(h.home) < restoredVersion + 3, 'A\'s recorded version is above the destruction version');
+  assert.ok(workingVersion(h.home) < restoredVersion + 4, 'A\'s recorded version is above the destruction version');
   assert.deepEqual(state.keyDestroyed, { onCopies: 1, ofCopies: 2, stillHolding: ['copy-a'] });
   const text = await h.run(['erase', 'status', COLLECTION_2023]);
   assert.equal(text.code, 0, text.stderr);
