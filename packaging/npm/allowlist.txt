@@ -90,6 +90,7 @@ node_modules/importers/package.json
 node_modules/vault/dist/anchor.js
 node_modules/vault/dist/bytes.js
 node_modules/vault/dist/collection-keys.js
+node_modules/vault/dist/copy-path.js
 node_modules/vault/dist/index-keys.js
 node_modules/vault/dist/index.js
 node_modules/vault/dist/iso9660.js

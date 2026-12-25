@@ -28,17 +28,22 @@ if (process.env.FOUNDRY_RSS_TRACE && process.argv[2] === 'check') {
   const trace = [];
   const spawn = childProcess.spawn;
   childProcess.spawn = (command, args, options) => {
-    if (process.platform === 'win32') {
-      assert.match(command, /[/\\]powershell\.exe$/iu);
-      assert.deepEqual(args, ['-NoProfile', '-NonInteractive', '-Command', windowsQueryScript()]);
-      const home = process.argv.find(arg => arg.startsWith('--vault=')).slice('--vault='.length);
-      assert.equal(options.env[CHECK_PATH_VARIABLE], windowsFolder(home));
-    } else {
-      assert.match(command, /^\/(?:usr\/(?:local\/)?)?s?bin\/smartctl$/u);
-      assert.equal(args.length, 4);
-      assert.deepEqual(args.slice(0, 3), ['-H', '-n', 'standby']);
-      assert.match(args[3], /^\/dev\/(?:sd[a-z]+|hd[a-z]+|vd[a-z]+|xvd[a-z]+|nvme\d+n\d+|mmcblk\d+)$/u);
-      assert.deepEqual(options.env, { LC_ALL: 'C', PATH: '/usr/sbin:/usr/bin:/sbin:/bin' });
+    try {
+      if (process.platform === 'win32') {
+        assert.match(command, /[/\\]powershell\.exe$/iu);
+        assert.deepEqual(args, ['-NoProfile', '-NonInteractive', '-Command', windowsQueryScript()]);
+        const home = process.argv.find(arg => arg.startsWith('--vault=')).slice('--vault='.length);
+        assert.equal(options.env[CHECK_PATH_VARIABLE], windowsFolder(home));
+      } else {
+        assert.match(command, /^\/(?:usr\/(?:local\/)?)?s?bin\/smartctl$/u);
+        assert.equal(args.length, 4);
+        assert.deepEqual(args.slice(0, 3), ['-H', '-n', 'standby']);
+        assert.match(args[3], /^\/dev\/(?:sd[a-z]+|hd[a-z]+|vd[a-z]+|xvd[a-z]+|nvme\d+n\d+|mmcblk\d+)$/u);
+        assert.deepEqual(options.env, { LC_ALL: 'C', PATH: '/usr/sbin:/usr/bin:/sbin:/bin' });
+      }
+    } catch (error) {
+      process.stderr.write(`CHECK_RSS_ASSERT_FAILED: ${error instanceof Error ? error.message : String(error)}\n`);
+      throw error;
     }
     const record = { command, args };
     trace.push(record);

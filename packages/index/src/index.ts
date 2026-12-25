@@ -9,5 +9,5 @@ export {
   updateIndex,
 } from './store.ts';
 export type {
-  IndexGeneration, IndexItemKeyLookup, IndexStoreOptions, ProvenIndexGeneration, TombstoneSet,
+  IndexGeneration, IndexItemKeyLookup, IndexStoreOptions, ProvenIndexGeneration, RebuildResult, TombstoneSet,
 } from './store.ts';

@@ -36,7 +36,8 @@ const TASKKILL_TIMEOUT_MS = 10_000;
 
 /** `taskkill.exe` under a validated `SystemRoot` (the same rule as the PowerShell path of `foundry check`). */
 export function taskkillPath(env: Readonly<Record<string, string | undefined>>): string {
-  const root = env.SystemRoot ?? env.SYSTEMROOT;
+  const root = env.SystemRoot ?? env.SYSTEMROOT
+    ?? Object.entries(env).find(([key, value]) => key.toLowerCase() === 'systemroot' && value !== undefined)?.[1];
   return root !== undefined && /^[A-Za-z]:\\[^"<>|?*\u0000-\u001f]*$/u.test(root)
     ? `${root}\\System32\\taskkill.exe` : 'taskkill.exe';
 }

@@ -134,7 +134,8 @@ export type HelperRunner = (command: string, args: readonly string[], env: Reado
   timeoutMs: number, signal?: AbortSignal) => Promise<HelperResult>;
 
 function systemRoot(env: Readonly<Record<string, string | undefined>>): string | undefined {
-  const root = env.SystemRoot ?? env.SYSTEMROOT;
+  const root = env.SystemRoot ?? env.SYSTEMROOT
+    ?? Object.entries(env).find(([key, value]) => key.toLowerCase() === 'systemroot' && value !== undefined)?.[1];
   return root !== undefined && /^[A-Za-z]:\\[^"<>|?*\u0000-\u001f]*$/u.test(root) ? root : undefined;
 }
 

@@ -44,14 +44,25 @@ async function drive(url) {
   }
   const page = randomBytes(16).toString('hex'); // the page-instance id (fix r1 B2)
   const post = path => http(port, 'POST', path, { Host: host, Origin: origin, Cookie: cookie }, page);
-  if ((await post('/api/heartbeat')).status !== 204) throw new Error('heartbeat');
-  const step1 = await post('/api/step/1');
-  const result = JSON.parse(step1.body);
-  if (step1.status !== 200 || result.ok !== true || result.check.partial
-    || !result.check.disk.fileSystem || !Number.isSafeInteger(result.check.disk.freeBytes)) throw new Error('incomplete step 1');
-  if ((await post('/api/heartbeat')).status !== 204) throw new Error('heartbeat 2');
-  if ((await post('/api/close')).status !== 204) throw new Error('close');
-  process.stderr.write('DRIVER_DONE\n');
+  let closedSent = false;
+  try {
+    if ((await post('/api/heartbeat')).status !== 204) throw new Error('heartbeat');
+    const step1 = await post('/api/step/1');
+    const result = JSON.parse(step1.body);
+    if (step1.status !== 200 || result.ok !== true || result.check.partial
+      || !result.check.disk.fileSystem || !Number.isSafeInteger(result.check.disk.freeBytes)) {
+      const detail = `status=${step1.status} ok=${String(result.ok)} partial=${String(result.check?.partial)} `
+        + `fs=${String(result.check?.disk?.fileSystem)} free=${String(result.check?.disk?.freeBytes)} `
+        + `err=${String(result.error ?? '')}`;
+      throw new Error(`incomplete step 1 (${detail})`);
+    }
+    if ((await post('/api/heartbeat')).status !== 204) throw new Error('heartbeat 2');
+    closedSent = true;
+    if ((await post('/api/close')).status !== 204) throw new Error('close');
+    process.stderr.write('DRIVER_DONE\n');
+  } finally {
+    if (!closedSent) await post('/api/close').catch(() => {});
+  }
 }
 
 const write = process.stdout.write.bind(process.stdout);

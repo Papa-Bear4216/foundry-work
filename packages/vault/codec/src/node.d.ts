@@ -100,7 +100,10 @@ declare module 'node:fs' {
   export function readFileSync(path: string, encoding: 'utf8'): string;
   export function writeFileSync(path: string, data: Uint8Array | string): void;
   export function statSync(path: string): Stats;
-  export function statSync(path: string, options: { bigint: true }): { dev: bigint };
+  export function statSync(path: string, options: { bigint: true }): { dev: bigint; ino: bigint };
+  export function statSync(
+    path: string, options: { bigint: true; throwIfNoEntry: false },
+  ): { dev: bigint; ino: bigint } | undefined;
   export function statfsSync(path: string): { type: number };
   export const realpathSync: { (path: string): string; native(path: string): string };
   export function openSync(path: string, flags: 'w' | 'wx' | 'wx+' | 'r', mode?: number): number;
