@@ -32,6 +32,7 @@ const allowLoopback = process.env.CLI_OFFLINE_ALLOW_LOOPBACK === '1';
 
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', '::1']);
 const LISTEN_KEYS = new Set(['port', 'host', 'exclusive', 'backlog', 'ipv6Only']);
+const CONNECT_KEYS = new Set(['port', 'host']);
 
 function validPort(value) {
   const port = typeof value === 'string' && /^[0-9]+$/u.test(value) ? Number(value) : value;
@@ -61,24 +62,45 @@ function loopbackListenArgs(server, args) {
     if (proto !== Object.prototype && proto !== null) return undefined; // a Server, a handle, a socket
     const keys = Reflect.ownKeys(first);
     if (keys.some(key => typeof key !== 'string' || !LISTEN_KEYS.has(key))) return undefined;
-    const port = validPort(first.port);
-    if (port === undefined || !LOOPBACK_HOSTS.has(first.host)) return undefined;
-    options = { port, host: first.host };
-    if (first.exclusive !== undefined) options.exclusive = first.exclusive === true;
-    if (first.ipv6Only !== undefined) options.ipv6Only = first.ipv6Only === true;
-    if (first.backlog !== undefined) {
-      if (!Number.isInteger(first.backlog)) return undefined;
-      options.backlog = first.backlog;
+    const { port: rawPort, host, exclusive, ipv6Only, backlog } = first;
+    const port = validPort(rawPort);
+    if (port === undefined || !LOOPBACK_HOSTS.has(host)) return undefined;
+    options = { __proto__: null, port, host };
+    if (exclusive !== undefined) options.exclusive = exclusive === true;
+    if (ipv6Only !== undefined) options.ipv6Only = ipv6Only === true;
+    if (backlog !== undefined) {
+      if (!Number.isInteger(backlog)) return undefined;
+      options.backlog = backlog;
     }
   } else {
     const port = validPort(first);
     if (port === undefined || !LOOPBACK_HOSTS.has(rest[1]) || rest.length > 3) return undefined;
-    options = { port, host: rest[1] };
+    options = { __proto__: null, port, host: rest[1] };
     if (rest.length === 3) {
       if (!Number.isInteger(rest[2])) return undefined;
       options.backlog = rest[2];
     }
   }
+  return callback === undefined ? [options] : [options, callback];
+}
+
+function loopbackConnectArgs(args) {
+  const last = args.at(-1);
+  const callback = typeof last === 'function' ? last : undefined;
+  const rest = callback === undefined ? args : args.slice(0, -1);
+  let [rawPort, host] = rest;
+  if (rawPort !== null && typeof rawPort === 'object') {
+    if (rest.length !== 1 || Array.isArray(rawPort)) return undefined;
+    const proto = Object.getPrototypeOf(rawPort);
+    if (proto !== Object.prototype && proto !== null) return undefined;
+    if (Reflect.ownKeys(rawPort).some(key => !CONNECT_KEYS.has(key))) return undefined;
+    ({ port: rawPort, host } = rawPort);
+  } else if (rest.length !== 2) {
+    return undefined;
+  }
+  const port = validPort(rawPort);
+  if (host !== '127.0.0.1' || port === undefined) return undefined;
+  const options = { __proto__: null, host, port };
   return callback === undefined ? [options] : [options, callback];
 }
 
@@ -112,12 +134,9 @@ if (allowLoopback) {
   // 127.0.0.1 is allowed.
   const origConnect = netMod.Socket.prototype.connect;
   netMod.Socket.prototype.connect = function guardedLoopbackConnect(...args) {
-    const first = args[0];
-    const host = typeof first === 'object' && first !== null ? first.host : args[1];
-    if (host !== '127.0.0.1' || (typeof first === 'object' && first !== null && first.path !== undefined)) {
-      block('net.Socket.connect:non-loopback');
-    }
-    return origConnect.apply(this, args);
+    const forward = loopbackConnectArgs(args);
+    if (forward === undefined) block('net.Socket.connect:non-loopback');
+    return origConnect.apply(this, forward);
   };
   const httpMod = require('node:http');
   if (Object.hasOwn(httpMod.Server.prototype, 'listen')) {

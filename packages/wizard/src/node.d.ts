@@ -24,6 +24,8 @@ declare module 'node:crypto' {
 declare module 'node:fs' {
   import type { Buffer } from 'node:buffer';
   export function readFileSync(path: string | URL): Buffer;
+  export function readFileSync(path: string, encoding: 'utf8'): string;
+  export function readdirSync(path: string): string[];
 }
 
 declare module 'node:url' {
@@ -102,7 +104,7 @@ declare module 'node:process' {
     platform: string;
     on(event: string, listener: (...args: unknown[]) => void): void;
     off(event: string, listener: (...args: unknown[]) => void): void;
-    kill(pid: number, signal?: string): true;
+    kill(pid: number, signal?: string | number): true;
   };
   export default process;
 }

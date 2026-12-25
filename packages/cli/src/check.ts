@@ -18,10 +18,10 @@
  * success gives the health; anything else (no permission, no disk behind the volume, a sleeping disk) is "not
  * readable". A failed query is "unknown", never "none" (M9).
  *
- * One deadline for the whole report (M9): every probe runs concurrently and asynchronously; at the deadline the report
- * is built from what has finished (`partial: true`), and a helper still running is killed WITH its descendants
- * (Windows `taskkill /T /F`; Linux the helper's descendants from `/proc`, then the helper). Helpers are not detached,
- * so the wizard's process-group kill of this CLI reaches them too (B3).
+ * One deadline for the whole report (M9): independent probes run asynchronously. At the deadline the report uses
+ * facts that finished (`partial: true`), stops launching helpers and kills and reaps active helpers before returning.
+ * Cancellation includes descendants (Windows `taskkill /T /F`; Linux `/proc`). Helpers are not detached, so the
+ * wizard's process-group kill of this CLI reaches them too (B3).
  *
  * Tiers (M8): physical cores, never logical threads. A graphics card counts as separate only when it is verified (a
  * known separate vendor or model); anything else is "unknown", which never raises the tier. Unknown cores never meet
@@ -32,7 +32,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
 import { readdirSync, readFileSync } from 'node:fs';
 import { access, readdir, readFile, realpath, statfs } from 'node:fs/promises';
-import { availableParallelism, freemem, totalmem } from 'node:os';
+import { cpus, freemem, totalmem } from 'node:os';
 import { dirname, resolve } from 'node:path';
 import process from 'node:process';
 
@@ -65,18 +65,17 @@ const SMARTCTL_TIMEOUT_MS = 5000;
 const MAX_HELPER_OUTPUT = 1024 * 1024;
 const TASKKILL_TIMEOUT_MS = 10_000;
 
-/** Whole GiB: firmware reserves part of the installed memory, so a 16 GiB machine reports about 15.7 GiB. */
+/** Whole GiB for display only, not eligibility. */
 export function wholeGib(bytes: number): number {
   return Math.round(bytes / GIB);
 }
 
 /** PRODUCT_SPEC 4 tiers. Tier 2 builds on tier 1, so it needs tier 1's minimum too. Pure, for unit tests. */
 export function tierFor(totalBytes: number, cores: number | null, discreteGpu: boolean | null): { tier: 0 | 1 | 2 | null; reason: string } {
-  const gib = wholeGib(totalBytes);
-  const has = `${gib} GiB of memory and ${cores === null ? 'an unknown number of' : cores} processor cores`;
-  if (gib < 4) return { tier: null, reason: `${has}: below the 4 GiB minimum for Foundry` };
-  if (gib < 8 || cores === null || cores < 4) return { tier: 0, reason: `${has}: tier 1 needs 8 GiB and 4 cores` };
-  if (gib >= 16) return { tier: 2, reason: `${has}: tier 2 needs 16 GiB or a separate graphics card` };
+  const has = `${gibText(totalBytes)} of memory and ${cores === null ? 'an unknown number of' : cores} processor cores`;
+  if (totalBytes < 4 * GIB) return { tier: null, reason: `${has}: below the 4 GiB minimum for Foundry` };
+  if (totalBytes < 8 * GIB || cores === null || cores < 4) return { tier: 0, reason: `${has}: tier 1 needs 8 GiB and 4 cores` };
+  if (totalBytes >= 16 * GIB) return { tier: 2, reason: `${has}: tier 2 needs 16 GiB or a separate graphics card` };
   if (discreteGpu === true) return { tier: 2, reason: `${has} and a separate graphics card: tier 2 needs 16 GiB or a separate graphics card` };
   return { tier: 1, reason: `${has}: tier 2 needs 16 GiB or a separate graphics card` };
 }
@@ -111,13 +110,20 @@ export function summariseGpus(adapters: readonly GpuAdapter[]): { present: boole
 
 /** Physical cores from `/proc/cpuinfo`: distinct (physical id, core id) pairs. Undefined when not listed. */
 export function physicalCoresFromCpuinfo(text: string): number | undefined {
+  return cpuinfoTopology(text).cores;
+}
+
+function cpuinfoTopology(text: string): { cores: number | undefined; logical: number } {
   const pairs = new Set<string>();
+  const threads = new Set<string>();
   for (const block of text.split(/\n\s*\n/u)) {
+    const thread = /^processor\s*:\s*(\d+)\s*$/mu.exec(block)?.[1];
     const socket = /^physical id\s*:\s*(\d+)\s*$/mu.exec(block)?.[1];
     const core = /^core id\s*:\s*(\d+)\s*$/mu.exec(block)?.[1];
+    if (thread !== undefined) threads.add(thread);
     if (core !== undefined) pairs.add(`${socket ?? '0'}:${core}`);
   }
-  return pairs.size > 0 ? pairs.size : undefined;
+  return { cores: pairs.size || undefined, logical: threads.size };
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -125,7 +131,7 @@ export function physicalCoresFromCpuinfo(text: string): number | undefined {
 
 export interface HelperResult { status: number | null; stdout: string; timedOut: boolean }
 export type HelperRunner = (command: string, args: readonly string[], env: Readonly<Record<string, string | undefined>>,
-  timeoutMs: number) => Promise<HelperResult>;
+  timeoutMs: number, signal?: AbortSignal) => Promise<HelperResult>;
 
 function systemRoot(env: Readonly<Record<string, string | undefined>>): string | undefined {
   const root = env.SystemRoot ?? env.SYSTEMROOT;
@@ -190,7 +196,11 @@ export function killHelperTree(pid: number, env: Readonly<Record<string, string 
 }
 
 /** The default helper runner: async `spawn`, `shell: false`, stdout only (bounded); the tree is killed on timeout. */
-export const runHelper: HelperRunner = (command, args, env, timeoutMs) => new Promise<HelperResult>(resolveRun => {
+export const runHelper: HelperRunner = (command, args, env, timeoutMs, signal) => new Promise<HelperResult>(resolveRun => {
+  if (signal?.aborted) {
+    resolveRun({ status: null, stdout: '', timedOut: true });
+    return;
+  }
   let child: ChildProcess;
   try {
     child = spawn(command, args, { shell: false, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'], env: { ...env } });
@@ -201,25 +211,26 @@ export const runHelper: HelperRunner = (command, args, env, timeoutMs) => new Pr
   const chunks: Uint8Array[] = [];
   let size = 0;
   let timedOut = false;
-  let done = false;
-  const timer = setTimeout(() => {
+  const cancel = () => {
+    if (timedOut) return;
     timedOut = true;
     if (child.pid !== undefined) killHelperTree(child.pid, env);
     child.kill('SIGKILL');
-  }, Math.max(1, timeoutMs));
+  };
+  const timer = setTimeout(cancel, Math.max(1, timeoutMs));
+  signal?.addEventListener('abort', cancel, { once: true });
   child.stdout?.on('data', chunk => {
     if (size + chunk.length <= MAX_HELPER_OUTPUT) chunks.push(chunk);
     size += chunk.length;
   });
-  const finish = (status: number | null) => {
-    if (done) return;
-    done = true;
+  // `close` follows process exit (reaping) and stdout EOF, even on a failed spawn.
+  child.on('error', () => {});
+  child.on('close', status => {
     clearTimeout(timer);
+    signal?.removeEventListener('abort', cancel);
     const stdout = size <= MAX_HELPER_OUTPUT ? new TextDecoder().decode(concat(chunks)) : '';
     resolveRun({ status: timedOut ? null : status, stdout, timedOut });
-  };
-  child.on('error', () => finish(null));
-  child.on('close', code => finish(code));
+  });
 });
 
 function concat(chunks: readonly Uint8Array[]): Uint8Array {
@@ -249,9 +260,9 @@ export function windowsQueryScript(): string {
   return [
     "$ErrorActionPreference = 'Stop'",
     "$ns = 'root/Microsoft/Windows/Storage'",
-    '$r = @{ gpus = $null; cores = $null; volume = $null }',
-    'try { $r.gpus = @(Get-CimInstance -ClassName Win32_VideoController | ForEach-Object { @{ name = [string]$_.Name; pnp = [string]$_.PNPDeviceID } }) } catch { }',
-    'try { $n = 0; foreach ($c in @(Get-CimInstance -ClassName Win32_Processor)) { $n += [int]$c.NumberOfCores }; if ($n -gt 0) { $r.cores = $n } } catch { }',
+    'function Emit($fact) { [Console]::WriteLine(($fact | ConvertTo-Json -Compress -Depth 4)) }',
+    'try { Emit @{ gpus = @(Get-CimInstance -ClassName Win32_VideoController | ForEach-Object { @{ name = [string]$_.Name; pnp = [string]$_.PNPDeviceID } }) } } catch { }',
+    'try { $n = 0; $l = 0; foreach ($c in @(Get-CimInstance -ClassName Win32_Processor)) { $n += [int]$c.NumberOfCores; $l += [int]$c.NumberOfLogicalProcessors }; Emit @{ cores = $n; logical = $l } } catch { }',
     'try {',
     `  $path = [string]$env:${CHECK_PATH_VARIABLE}`,
     '  if ($path) {',
@@ -268,14 +279,15 @@ export function windowsQueryScript(): string {
     "      $ids = @(@($best.AccessPaths) | Where-Object { $_ -and ([string]$_).StartsWith('\\\\?\\Volume{') } | ForEach-Object { ([string]$_).TrimEnd('\\').ToLowerInvariant() })",
     '      $v = $null; $k = $null',
     "      try { $v = @(Get-CimInstance -Namespace $ns -ClassName MSFT_Volume | Where-Object { $_.Path -and $ids -contains ([string]$_.Path).TrimEnd('\\').ToLowerInvariant() })[0] } catch { }",
-    "      try { $k = @(Get-CimInstance -Namespace $ns -ClassName MSFT_Disk | Where-Object { [uint32]$_.Number -eq [uint32]$best.DiskNumber })[0] } catch { }",
+    '      Emit @{ volume = @{ fs = $v.FileSystem; free = $(if ($null -ne $v.SizeRemaining) { [int64]$v.SizeRemaining }) } }',
+    "      try { $k = @(Get-CimInstance -Namespace $ns -ClassName MSFT_Disk | Where-Object { $null -ne $_.Number -and $null -ne $best.DiskNumber -and $_.Number -eq $best.DiskNumber })[0] } catch { }",
     '      $h = $null',
-    "      if ($k) { $h = switch ([int]$k.HealthStatus) { 0 { 'Healthy' } 1 { 'Warning' } 2 { 'Unhealthy' } default { $null } } }",
-    '      $r.volume = @{ fs = $(if ($v) { [string]$v.FileSystem } else { $null }); free = $(if ($v) { [int64]$v.SizeRemaining } else { $null }); health = $h }',
+    "      if ($null -ne $k.HealthStatus) { $h = switch ([int]$k.HealthStatus) { 0 { 'Healthy' } 1 { 'Warning' } 2 { 'Unhealthy' } default { $null } } }",
+    '      Emit @{ health = $h }',
     '    }',
     '  }',
     '} catch { }',
-    '$r | ConvertTo-Json -Compress -Depth 4',
+    'Emit @{ complete = $true }',
   ].join('\n');
 }
 
@@ -283,6 +295,7 @@ export interface WindowsFacts {
   /** Undefined when the graphics query failed (unknown). */
   adapters: GpuAdapter[] | undefined;
   cores: number | undefined;
+  logical?: number;
   /** Undefined when the backing partition could not be resolved. */
   volume: { fileSystem: string | undefined; freeBytes: number | undefined; health: DiskHealth } | undefined;
 }
@@ -290,34 +303,41 @@ export interface WindowsFacts {
 interface WindowsAnswer {
   gpus?: { name?: string; pnp?: string }[] | { name?: string; pnp?: string } | null;
   cores?: unknown;
+  logical?: unknown;
+  health?: unknown;
   volume?: { fs?: unknown; free?: unknown; health?: unknown } | null;
 }
 
-/** Parse the Windows query's JSON (exported for tests). Software adapters are left out. */
+/** Parse independently emitted facts. A cut-off final record does not discard earlier ones. */
 export function parseWindowsAnswer(text: string): WindowsFacts {
-  let answer: WindowsAnswer;
-  try {
-    answer = JSON.parse(text) as WindowsAnswer;
-  } catch {
-    return { adapters: undefined, cores: undefined, volume: undefined };
+  const answer: WindowsAnswer = {};
+  for (const line of text.split(/\r?\n/u)) {
+    try {
+      const record = JSON.parse(line) as WindowsAnswer;
+      if (record !== null && typeof record === 'object') Object.assign(answer, record);
+    } catch {
+      // The helper can be killed mid-write.
+    }
   }
-  if (answer === null || typeof answer !== 'object') return { adapters: undefined, cores: undefined, volume: undefined };
   const raw = answer.gpus;
   const list = raw === null || raw === undefined ? undefined : Array.isArray(raw) ? raw : [raw];
   const adapters = list?.filter(gpu => gpu !== null && typeof gpu === 'object' && typeof gpu.pnp === 'string'
       && !gpu.pnp.toUpperCase().startsWith('ROOT\\') && !/^Microsoft (Basic|Remote) Display/iu.test(gpu.name ?? ''))
     .map(gpu => ({ vendor: /VEN_([0-9A-F]{4})/iu.exec(gpu.pnp ?? '')?.[1]?.toLowerCase(), name: gpu.name ?? '' }));
   const cores = typeof answer.cores === 'number' && Number.isSafeInteger(answer.cores) && answer.cores > 0 ? answer.cores : undefined;
+  const logical = typeof answer.logical === 'number' && Number.isSafeInteger(answer.logical) && answer.logical >= (cores ?? 1)
+    ? answer.logical : undefined;
   let volume: WindowsFacts['volume'];
   const v = answer.volume;
   if (v !== null && v !== undefined && typeof v === 'object') {
     const fileSystem = typeof v.fs === 'string' && /^[A-Za-z0-9]{2,16}$/u.test(v.fs) ? v.fs.toLowerCase() : undefined;
     const freeBytes = typeof v.free === 'number' && Number.isSafeInteger(v.free) && v.free >= 0 ? v.free : undefined;
-    const health: DiskHealth = v.health === 'Healthy' ? 'healthy' : v.health === 'Warning' ? 'warning'
-      : v.health === 'Unhealthy' ? 'unhealthy' : 'not-readable';
+    const rawHealth = answer.health ?? v.health;
+    const health: DiskHealth = rawHealth === 'Healthy' ? 'healthy' : rawHealth === 'Warning' ? 'warning'
+      : rawHealth === 'Unhealthy' ? 'unhealthy' : 'not-readable';
     volume = { fileSystem, freeBytes, health };
   }
-  return { adapters, cores, volume };
+  return { adapters, cores, volume, ...(logical === undefined ? {} : { logical }) };
 }
 
 /** `realpath` gives `\\?\C:\...` for long paths: the drive form matches the partition's access path. */
@@ -369,27 +389,40 @@ export function parseSmartctl(status: number | null, stdout: string): DiskHealth
 
 const SMARTCTL_PATHS = ['/usr/sbin/smartctl', '/usr/bin/smartctl', '/sbin/smartctl', '/usr/local/sbin/smartctl'];
 
-async function linuxPhysicalCores(): Promise<{ cores: number; method: 'cpuinfo' | 'sysfs' } | undefined> {
+async function linuxCpuTopology(): Promise<CheckReport['cpu'] | undefined> {
+  let onlineThreads = 0;
   try {
-    const cores = physicalCoresFromCpuinfo(await readFile('/proc/cpuinfo', 'utf8'));
-    if (cores !== undefined) return { cores, method: 'cpuinfo' };
+    const { cores, logical } = cpuinfoTopology(await readFile('/proc/cpuinfo', 'utf8'));
+    if (cores !== undefined && logical >= cores) return { cores, logical, method: 'cpuinfo' };
+    onlineThreads = logical;
   } catch {
     // Try the topology below.
   }
   try {
     const groups = new Set<string>();
-    for (const name of await readdir('/sys/devices/system/cpu')) {
-      if (!/^cpu[0-9]+$/u.test(name)) continue;
+    let logical = 0;
+    for (const name of (await readdir('/sys/devices/system/cpu')).filter(name => /^cpu[0-9]+$/u.test(name))) {
+      let siblings: string;
       try {
-        groups.add((await readFile(`/sys/devices/system/cpu/${name}/topology/core_cpus_list`, 'utf8')).trim());
+        siblings = await readFile(`/sys/devices/system/cpu/${name}/topology/core_cpus_list`, 'utf8');
       } catch {
-        groups.add((await readFile(`/sys/devices/system/cpu/${name}/topology/thread_siblings_list`, 'utf8')).trim());
+        try {
+          siblings = await readFile(`/sys/devices/system/cpu/${name}/topology/thread_siblings_list`, 'utf8');
+        } catch {
+          continue; // Offline CPUs have no topology files.
+        }
+      }
+      if (siblings.trim()) {
+        groups.add(siblings.trim());
+        logical += 1;
       }
     }
-    return groups.size > 0 ? { cores: groups.size, method: 'sysfs' } : undefined;
+    // Do not report a partial core total if sysfs omitted any CPUs visible in cpuinfo.
+    if (groups.size > 0 && logical >= onlineThreads) return { cores: groups.size, logical, method: 'sysfs' };
   } catch {
-    return undefined;
+    // The hardware thread count may still be known.
   }
+  return onlineThreads > 0 ? { cores: null, logical: onlineThreads, method: 'none' } : undefined;
 }
 
 async function linuxAdapters(): Promise<GpuAdapter[] | undefined> {
@@ -411,16 +444,39 @@ async function linuxAdapters(): Promise<GpuAdapter[] | undefined> {
   return adapters;
 }
 
-async function linuxHealth(device: string, run: HelperRunner): Promise<{ health: DiskHealth; method: 'smartctl' | 'none' }> {
-  const none = { health: 'not-readable' as const, method: 'none' as const };
-  let disk: string | undefined;
-  try {
-    const sysfs = await realpath(`/sys/dev/block/${device}`);
+/** A dm volume is queryable only if every backing branch resolves to the same whole disk. */
+export async function linuxBackingDisk(device: string, sysDevBlock = '/sys/dev/block'): Promise<string | undefined> {
+  if (!/^\d+:\d+$/u.test(device)) return undefined;
+  const leaves = new Set<string>();
+  async function visit(path: string, ancestors: ReadonlySet<string>): Promise<boolean> {
+    const sysfs = await realpath(path);
+    if (ancestors.has(sysfs)) return false;
+    if (/\/dm-\d+$/u.test(sysfs)) {
+      const slaves = await readdir(`${sysfs}/slaves`);
+      if (slaves.length === 0) return false;
+      const nested = new Set([...ancestors, sysfs]);
+      for (const slave of slaves) {
+        if (!await visit(`${sysfs}/slaves/${slave}`, nested) || leaves.size > 1) return false;
+      }
+      return true;
+    }
     const isPartition = await access(`${sysfs}/partition`).then(() => true, () => false);
-    disk = diskFromSysfs(sysfs, isPartition);
-  } catch {
-    return none;
+    const disk = diskFromSysfs(sysfs, isPartition);
+    if (disk === undefined) return false;
+    leaves.add(disk);
+    return true;
   }
+  try {
+    if (await visit(`${sysDevBlock}/${device}`, new Set())) return leaves.values().next().value;
+  } catch {
+    // A missing or unreadable branch cannot establish an unambiguous backing disk.
+  }
+  return undefined;
+}
+
+async function linuxHealth(device: string, run: HelperRunner): Promise<{ health: DiskHealth; method: 'smartctl' | 'none'; timedOut?: boolean }> {
+  const none = { health: 'not-readable' as const, method: 'none' as const };
+  const disk = await linuxBackingDisk(device);
   if (disk === undefined) return none;
   let smartctl: string | undefined;
   for (const candidate of SMARTCTL_PATHS) {
@@ -434,7 +490,7 @@ async function linuxHealth(device: string, run: HelperRunner): Promise<{ health:
   const result = await run(smartctl, ['-H', '-n', 'standby', `/dev/${disk}`],
     { LC_ALL: 'C', PATH: '/usr/sbin:/usr/bin:/sbin:/bin' }, SMARTCTL_TIMEOUT_MS);
   const health = parseSmartctl(result.status, result.stdout);
-  return { health, method: health === 'not-readable' ? 'none' : 'smartctl' };
+  return { health, method: health === 'not-readable' ? 'none' : 'smartctl', timedOut: result.timedOut };
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -452,7 +508,7 @@ async function existingAncestor(path: string): Promise<string> {
 }
 
 let stalled = 0;
-/** How many probes of this process passed the deadline and may still hold the event loop (the bin then exits). */
+/** Probes that may still hold the event loop after the deadline. The bin checks only after owned helpers are reaped. */
 export function stalledProbes(): number {
   return stalled;
 }
@@ -460,7 +516,7 @@ export function stalledProbes(): number {
 export interface GatherOptions {
   /** The report's deadline. Default `CHECK_DEADLINE_MS`. */
   deadlineMs?: number;
-  /** TEST ONLY: replace the helper runner (a stalled probe). */
+  /** TEST ONLY: replace the helper runner with a synthetic probe, never an owning process runner. */
   run?: HelperRunner;
 }
 
@@ -478,24 +534,34 @@ const UNKNOWN_DISK: DiskFacts = { freeBytes: null, fileSystem: null, fileSystemM
 export async function gatherCheck(vaultHome: string, env: Readonly<Record<string, string | undefined>> = process.env,
   platform: string = process.platform, options: GatherOptions = {}): Promise<CheckReport> {
   const deadlineMs = options.deadlineMs ?? CHECK_DEADLINE_MS;
-  const run = options.run ?? runHelper;
-  const started = Date.now();
-  const remaining = () => Math.max(1, deadlineMs - (Date.now() - started));
+  const until = Date.now() + deadlineMs;
+  const controller = new AbortController();
+  const owned = new Set<Promise<HelperResult>>();
+  const run: HelperRunner = (command, args, helperEnv, timeoutMs) => {
+    if (controller.signal.aborted || Date.now() >= until) return Promise.resolve({ status: null, stdout: '', timedOut: true });
+    if (options.run !== undefined) return options.run(command, args, helperEnv, timeoutMs, controller.signal);
+    const task = runHelper(command, args, helperEnv, timeoutMs, controller.signal);
+    owned.add(task);
+    void task.then(() => owned.delete(task), () => owned.delete(task));
+    return task;
+  };
   const totalBytes = totalmem();
   const freeBytes = freemem();
-  const logical = availableParallelism();
 
   let partial = false;
   let deadlineTimer: { unref(): void } | undefined;
-  const deadline = new Promise<'deadline'>(resolveDeadline => {
-    deadlineTimer = setTimeout(() => resolveDeadline('deadline'), deadlineMs);
+  const expired = Symbol('deadline');
+  const deadline = new Promise<typeof expired>(resolveDeadline => {
+    deadlineTimer = setTimeout(() => {
+      resolveDeadline(expired);
+      controller.abort();
+    }, deadlineMs);
   });
   /** Race one probe against the shared deadline; a late probe gives `fallback` and marks the report partial. */
   const bounded = async <T>(probe: Promise<T>, fallback: T): Promise<T> => {
-    let settled = false;
-    const guarded = probe.then(value => { settled = true; return value; }, () => { settled = true; return fallback; });
+    const guarded = probe.catch(() => fallback);
     const winner = await Promise.race([guarded, deadline]);
-    if (winner === 'deadline' && !settled) {
+    if (winner === expired) {
       partial = true;
       stalled += 1;
       void guarded.then(() => { stalled -= 1; });
@@ -504,7 +570,7 @@ export async function gatherCheck(vaultHome: string, env: Readonly<Record<string
     return winner as T;
   };
 
-  let cpu: Pick<CheckReport['cpu'], 'cores' | 'method'> = { cores: null, method: 'none' };
+  let cpu: CheckReport['cpu'] = { cores: null, logical: cpus().length || 1, method: 'none' };
   let adapters: GpuAdapter[] | undefined;
   let gpuMethod: CheckReport['gpu']['method'] = 'none';
   let disk: DiskFacts = UNKNOWN_DISK;
@@ -512,16 +578,20 @@ export async function gatherCheck(vaultHome: string, env: Readonly<Record<string
   let fileSystemRefused = false;
 
   try {
-    const folder = await bounded(existingAncestor(vaultHome).then(found => realpath(found)), undefined);
+    const resolvedFolder = bounded(existingAncestor(vaultHome).then(found => realpath(found)), undefined);
     if (platform === 'win32') {
-      const answer = await bounded(run(powershellPath(env), ['-NoProfile', '-NonInteractive', '-Command', windowsQueryScript()],
-        { ...env, [CHECK_PATH_VARIABLE]: folder === undefined ? '' : plainWindowsPath(folder) }, remaining()), undefined);
-      const facts = answer !== undefined && answer.status === 0 && !answer.timedOut
-        ? parseWindowsAnswer(answer.stdout.trim()) : { adapters: undefined, cores: undefined, volume: undefined };
+      const folder = await resolvedFolder;
+      const query = run(powershellPath(env), ['-NoProfile', '-NonInteractive', '-Command', windowsQueryScript()],
+        { ...env, [CHECK_PATH_VARIABLE]: folder === undefined ? '' : plainWindowsPath(folder) }, deadlineMs);
+      // The real helper has been cancelled at the deadline. Wait for its close to collect facts it emitted.
+      const answer = await bounded(query, undefined) ?? (options.run === undefined ? await query : undefined);
+      const facts = parseWindowsAnswer(answer !== undefined && (answer.status === 0 || answer.timedOut) ? answer.stdout : '');
       if (answer?.timedOut === true) partial = true;
       adapters = facts.adapters;
       if (adapters !== undefined) gpuMethod = 'cim';
-      if (facts.cores !== undefined) cpu = { cores: facts.cores, method: 'cim' };
+      const logical = facts.logical ?? cpu.logical;
+      if (facts.cores !== undefined && facts.cores <= logical) cpu = { cores: facts.cores, logical, method: 'cim' };
+      else cpu.logical = logical;
       if (facts.volume !== undefined && folder !== undefined) {
         disk = {
           freeBytes: facts.volume.freeBytes ?? null,
@@ -532,41 +602,45 @@ export async function gatherCheck(vaultHome: string, env: Readonly<Record<string
         };
       }
     } else if (platform === 'linux') {
-      const [cores, found, volume] = await Promise.all([
-        bounded(linuxPhysicalCores(), undefined),
+      const [topology, found] = await Promise.all([
+        bounded(linuxCpuTopology(), undefined),
         bounded(linuxAdapters(), undefined),
-        folder === undefined ? Promise.resolve(undefined) : bounded((async () => {
-          const mount = mountFor(folder, await readFile('/proc/self/mountinfo', 'utf8'));
-          if (mount === undefined) return undefined;
-          const stats = await statfs(folder);
-          const health = await linuxHealth(mount.device, (command, args, helperEnv, timeoutMs) =>
-            run(command, args, helperEnv, Math.min(timeoutMs, remaining())));
-          return { mount, free: Number(stats.bavail) * Number(stats.bsize), health };
-        })(), undefined),
+        (async () => {
+          const folder = await resolvedFolder;
+          if (folder === undefined) return;
+          const mount = await bounded(readFile('/proc/self/mountinfo', 'utf8').then(text => mountFor(folder, text)), undefined);
+          if (mount === undefined) return;
+          // Space and health are independent once the backing mount is known.
+          const [free, health] = await Promise.all([
+            bounded(statfs(folder).then(stats => Number(stats.bavail) * Number(stats.bsize)), null),
+            bounded(linuxHealth(mount.device, run), undefined),
+          ]);
+          if (health?.timedOut) partial = true;
+          disk = {
+            freeBytes: Number.isSafeInteger(free) ? free : null,
+            fileSystem: mount.fileSystem,
+            fileSystemMethod: 'mountinfo',
+            health: health?.health ?? UNKNOWN_DISK.health,
+            healthMethod: health?.method ?? UNKNOWN_DISK.healthMethod,
+          };
+        })(),
       ]);
-      if (cores !== undefined) cpu = cores;
+      if (topology !== undefined) cpu = topology;
       adapters = found;
       if (adapters !== undefined) gpuMethod = 'sysfs';
-      if (volume !== undefined) {
-        disk = {
-          freeBytes: Number.isSafeInteger(volume.free) ? volume.free : null,
-          fileSystem: volume.mount.fileSystem,
-          fileSystemMethod: 'mountinfo',
-          health: volume.health.health,
-          healthMethod: volume.health.method,
-        };
-      }
-    }
+    } else await resolvedFolder;
     fileSystemRefused = await fat(disk.fileSystem ?? undefined);
   } finally {
     clearTimeout(deadlineTimer);
+    controller.abort();
+    await Promise.allSettled(owned);
   }
 
   const gpu = adapters === undefined ? { present: null, discrete: null } : summariseGpus(adapters);
   const tier = tierFor(totalBytes, cpu.cores, gpu.discrete);
   return {
     ram: { totalBytes, freeBytes },
-    cpu: { cores: cpu.cores, logical, method: cpu.method },
+    cpu,
     gpu: { ...gpu, method: gpuMethod },
     disk: { ...disk, fileSystemRefused },
     tier: { ...tier, halfFreeRamBytes: Math.floor(freeBytes / 2) },

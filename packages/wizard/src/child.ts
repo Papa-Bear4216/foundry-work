@@ -22,6 +22,7 @@
 import { Buffer } from 'node:buffer';
 import { spawn, spawnSync } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
+import { readdirSync, readFileSync } from 'node:fs';
 import process from 'node:process';
 
 /** The commands the wizard may run (P-5a). Later steps add theirs here, each by a recorded ruling. */
@@ -64,6 +65,36 @@ export function killProcessTree(pid: number, signal: 'SIGTERM' | 'SIGKILL',
     // ESRCH: the whole group has already ended.
   }
 }
+function groupExists(pid: number): boolean {
+  try {
+    return process.kill(-pid, 0);
+  } catch {
+    return false;
+  }
+}
+
+/** An orphan zombie awaits reaping by its adopter but cannot run or retain open resources. */
+function groupHasLiveMembers(pid: number): boolean {
+  if (!groupExists(pid)) return false;
+  if (process.platform !== 'linux') return true;
+  try {
+    for (const name of readdirSync('/proc')) {
+      if (!/^\d+$/u.test(name)) continue;
+      try {
+        const stat = readFileSync(`/proc/${name}/stat`, 'utf8');
+        const [state, , group] = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
+        if (Number(group) === pid && state !== 'Z' && state !== 'X') return true;
+      } catch {
+        // A process that disappeared no longer keeps the group alive.
+      }
+    }
+    return false;
+  } catch {
+    return groupExists(pid);
+  }
+}
+
+const pauseForExit = () => new Promise<void>(done => { setTimeout(done, 25); });
 const MAX_STDERR_BYTES = 64 * 1024;
 
 export interface ChildRequest {
@@ -112,6 +143,8 @@ export class ChildRunner {
   readonly #cliEntry: string;
   readonly #env: Record<string, string | undefined>;
   readonly #running = new Set<ChildProcess>();
+  /** Group ownership is independent of the child handle and survives its `close`. */
+  readonly #groups = new Map<number, Promise<void> | undefined>();
   #stopped = false;
 
   constructor(cliEntry: string, env: Record<string, string | undefined> = process.env) {
@@ -151,6 +184,8 @@ export class ChildRunner {
         return;
       }
       this.#running.add(child);
+      const group = process.platform === 'win32' ? undefined : child.pid;
+      if (group !== undefined) this.#groups.set(group, undefined);
       const out: Buffer[] = [];
       let outBytes = 0;
       const errs: Buffer[] = [];
@@ -177,6 +212,7 @@ export class ChildRunner {
         if (settled) return;
         settled = true;
         this.#running.delete(child);
+        if (group !== undefined && this.#groups.has(group)) void this.#stopGroup(group);
         secret?.bytes.fill(0);
         const stdout = outBytes <= MAX_STDOUT_BYTES ? Buffer.concat(out).toString('utf8') : '';
         const stderr = Buffer.concat(errs).toString('utf8');
@@ -198,25 +234,47 @@ export class ChildRunner {
     });
   }
 
+  #stopGroup(pid: number): Promise<void> {
+    const stopping = this.#groups.get(pid);
+    if (stopping !== undefined) return stopping;
+    const task = (async () => {
+      if (!groupHasLiveMembers(pid)) return;
+      killProcessTree(pid, 'SIGTERM', this.#env);
+      const deadline = Date.now() + GROUP_KILL_GRACE_MS;
+      while (groupExists(pid) && Date.now() < deadline) await pauseForExit();
+      if (!groupHasLiveMembers(pid)) return;
+      killProcessTree(pid, 'SIGKILL', this.#env);
+      // Signal delivery is asynchronous. Keep the event loop alive until remaining members have stopped.
+      while (groupHasLiveMembers(pid)) await pauseForExit();
+    })().finally(() => this.#groups.delete(pid));
+    this.#groups.set(pid, task);
+    return task;
+  }
+
   /**
    * Stop: refuse new runs and kill every running child WITH its descendants (B3). `force` (the synchronous process
    * `exit` path) sends SIGKILL at once; otherwise the group gets SIGTERM and, after a short wait, SIGKILL. Windows always
    * uses `taskkill /T /F`. Safe to call more than once.
    */
-  killAll(force = false): void {
+  killAll(force = false): Promise<void> {
     this.#stopped = true;
+    if (process.platform !== 'win32') {
+      if (force) {
+        for (const pid of this.#groups.keys()) killProcessTree(pid, 'SIGKILL', this.#env);
+        return Promise.resolve();
+      }
+      return Promise.all([...this.#groups.keys()].map(pid => this.#stopGroup(pid))).then(() => {});
+    }
     for (const child of this.#running) {
       const pid = child.pid;
       if (pid === undefined) continue;
-      killProcessTree(pid, force ? 'SIGKILL' : 'SIGTERM', this.#env);
-      if (!force && process.platform !== 'win32') {
-        setTimeout(() => killProcessTree(pid, 'SIGKILL', this.#env), GROUP_KILL_GRACE_MS).unref();
-      }
+      killProcessTree(pid, 'SIGKILL', this.#env);
       try {
-        child.kill(force ? 'SIGKILL' : 'SIGTERM');
+        child.kill('SIGKILL');
       } catch {
         // Best effort: the child may already be gone.
       }
     }
+    return Promise.resolve();
   }
 }

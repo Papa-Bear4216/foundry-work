@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { Buffer } from 'node:buffer';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { request as httpRequest } from 'node:http';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
@@ -265,6 +265,50 @@ describe('Wizard lifecycle (B3, W3; fix r1 B2, B3, M11)', () => {
       assert.equal(alive, false, `Ctrl+C must end process ${pid === pids[0] ? 'child' : 'grandchild'} too`);
     }
     rmSync(pidDir, { recursive: true, force: true });
+  });
+
+  it('Linux shutdown waits for a TERM-resistant helper with no CLI pipes, even after the leader exits', {
+    skip: process.platform !== 'linux',
+  }, () => {
+    const dir = mkdtempSync(join(tmpdir(), 'foundry-wiz-resistant-'));
+    const pidFile = join(dir, 'pids');
+    try {
+      const result = spawnSync(process.execPath, ['--input-type=module', '-e', `
+        import { readFileSync } from 'node:fs';
+        import { startWizard } from ${JSON.stringify(SERVER_URL)};
+        const h = await startWizard({ cliEntry: ${JSON.stringify(FAKE_CLI)}, handleSignals: true });
+        const run = h.children.run({ command: 'check' });
+        const readyBy = Date.now() + 5000;
+        while (true) {
+          try { if (/^\\d+ \\d+$/.test(readFileSync(process.env.FAKE_CLI_PID_FILE, 'utf8'))) break; } catch {}
+          if (Date.now() > readyBy) throw new Error('resistant helper did not start');
+          await new Promise(done => setTimeout(done, 10));
+        }
+        process.kill(process.pid, 'SIGTERM');
+        const child = await run;
+        if (child.code !== null || !child.killed) throw new Error('leader did not stop');
+        if (await h.closed !== 'interrupted') throw new Error('wizard did not finish shutdown');
+        // Inspect synchronously on wizard exit, rather than allowing late escalation in the test process.
+        process.on('exit', () => {
+          const [, pid] = readFileSync(process.env.FAKE_CLI_PID_FILE, 'utf8').split(' ');
+          try {
+            const stat = readFileSync('/proc/' + pid + '/stat', 'utf8');
+            if (!['Z', 'X'].includes(stat.slice(stat.lastIndexOf(')') + 2)[0])) process.exitCode = 91;
+          } catch (error) {
+            if (error.code !== 'ENOENT') throw error;
+          }
+        });
+      `], { env: { ...process.env, FAKE_CLI_MODE: 'resistant-tree', FAKE_CLI_PID_FILE: pidFile }, encoding: 'utf8', timeout: 12_000 });
+      assert.ifError(result.error);
+      assert.equal(result.status, 0, `the helper must be gone at wizard exit: ${result.stderr}`);
+      assert.match(readFileSync(pidFile, 'utf8'), /^\d+ \d+$/u);
+    } finally {
+      if (existsSync(pidFile)) {
+        const [leader] = readFileSync(pidFile, 'utf8').split(' ').map(Number);
+        if (leader > 0) try { process.kill(-leader, 'SIGKILL'); } catch { /* group already gone */ }
+      }
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it('a direct process.exit() still wipes the held passphrase and kills the child tree (M11)', async () => {

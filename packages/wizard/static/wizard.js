@@ -10,8 +10,8 @@ function newPageId() {
 }
 let pageId = newPageId();
 
-function post(path) {
-  return fetch(path, { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'text/plain' }, body: pageId });
+function post(path, keepalive = false) {
+  return fetch(path, { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'text/plain' }, body: pageId, keepalive });
 }
 
 function beat() {
@@ -21,7 +21,7 @@ function beat() {
 function sendClose() {
   // A string body: the beacon is a no-cors POST. The page is served with Referrer-Policy same-origin, so it carries
   // the real Origin (B1).
-  navigator.sendBeacon('/api/close', pageId);
+  return navigator.sendBeacon('/api/close', pageId);
 }
 
 function gib(bytes) {
@@ -93,15 +93,17 @@ async function runCheck() {
   } catch {
     status.textContent = 'The setup is not running any more. Run foundry wizard again.';
   } finally {
-    button.disabled = false;
+    button.disabled = stopped;
   }
 }
 
 function finish() {
+  if (stopped) return;
   stopped = true;
-  sendClose();
+  if (!sendClose()) void post('/api/close', true).catch(() => {});
   document.getElementById('closed-note').hidden = false;
   document.getElementById('finish').disabled = true;
+  document.getElementById('run-check').disabled = true;
 }
 
 document.addEventListener('DOMContentLoaded', () => {
@@ -115,7 +117,7 @@ document.addEventListener('DOMContentLoaded', () => {
   setInterval(beat, HEARTBEAT_MS);
 });
 
-// Page close (B3): the beacon asks the server to stop and ends this page instance. A reload is a new instance and
+// Page close (B3): the beacon ends this page instance; the server can stop if no other tab is live. A reload is a new instance and
 // comes back within the server's grace period.
 window.addEventListener('pagehide', () => {
   if (!stopped) sendClose();

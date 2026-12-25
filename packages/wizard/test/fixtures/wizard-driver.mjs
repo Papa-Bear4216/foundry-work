@@ -11,9 +11,10 @@ import { randomBytes } from 'node:crypto';
 import { writeSync } from 'node:fs';
 import { request } from 'node:http';
 import process from 'node:process';
+import { ownPeakRssKiB } from '../../../cli/test/gates/peak-rss.mjs';
 
 process.on('exit', () => {
-  writeSync(2, `WIZARD_OWN_PEAK_KIB=${process.resourceUsage().maxRSS}\n`);
+  writeSync(2, `WIZARD_OWN_PEAK_KIB=${ownPeakRssKiB()}\n`);
 });
 
 function http(port, method, path, headers, body = '') {
@@ -45,7 +46,9 @@ async function drive(url) {
   const post = path => http(port, 'POST', path, { Host: host, Origin: origin, Cookie: cookie }, page);
   if ((await post('/api/heartbeat')).status !== 204) throw new Error('heartbeat');
   const step1 = await post('/api/step/1');
-  if (step1.status !== 200 || JSON.parse(step1.body).ok !== true) throw new Error('step 1');
+  const result = JSON.parse(step1.body);
+  if (step1.status !== 200 || result.ok !== true || result.check.partial
+    || !result.check.disk.fileSystem || !Number.isSafeInteger(result.check.disk.freeBytes)) throw new Error('incomplete step 1');
   if ((await post('/api/heartbeat')).status !== 204) throw new Error('heartbeat 2');
   if ((await post('/api/close')).status !== 204) throw new Error('close');
   process.stderr.write('DRIVER_DONE\n');

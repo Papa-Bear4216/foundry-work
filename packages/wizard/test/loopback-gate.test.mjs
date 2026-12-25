@@ -41,6 +41,8 @@ describe('Loopback-only offline test gate (W2)', () => {
         ['dns.lookup', "import dns from 'node:dns'; dns.lookup('example.com', () => {});"],
         ['socket-connect', "import net from 'node:net'; new net.Socket().connect(80, '192.0.2.1');"],
         ['socket-connect-options', "import net from 'node:net'; new net.Socket().connect({ port: 80, host: '192.0.2.1' });"],
+        ['accessor-bind-denied', "import net from 'node:net'; new net.Server().listen({ port: 0, get host() { return '0.0.0.0'; } });"],
+        ['accessor-connect-denied', "import net from 'node:net'; new net.Socket().connect({ port: 80, get host() { return '192.0.2.1'; } });"],
         // B4: Node takes the socket from `handle`, `_handle` or `fd`, so a loopback `host` next to them must not pass.
         ['handle-option', "import http from 'node:http'; http.createServer().listen({ port: 0, host: '127.0.0.1', handle: {} });"],
         ['_handle-option', "import http from 'node:http'; http.createServer().listen({ port: 0, host: '127.0.0.1', _handle: {} });"],
@@ -107,5 +109,31 @@ describe('Loopback-only offline test gate (W2)', () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it('never reads a validated bind or connect option again and uses only literal loopback options', () => {
+    const res = spawnSync(process.execPath, ['--import', PRELOAD_URL, '--input-type=module', '-e', `
+      import assert from 'node:assert/strict';
+      import net from 'node:net';
+      import { once } from 'node:events';
+      function oneRead(values) {
+        return Object.defineProperties({}, Object.fromEntries(Object.entries(values).map(([k, value]) => {
+          let reads = 0;
+          return [k, { enumerable: true, get() { assert.equal(++reads, 1, k + ' read twice'); return value; } }];
+        })));
+      }
+      const server = new net.Server(client => client.end());
+      server.listen(oneRead({ port: 0, host: '127.0.0.1', exclusive: true, backlog: 5, ipv6Only: false }));
+      await once(server, 'listening');
+      assert.equal(server.address().address, '127.0.0.1');
+      const socket = new net.Socket();
+      socket.connect(oneRead({ port: server.address().port, host: '127.0.0.1' }));
+      await once(socket, 'connect');
+      assert.equal(socket.remoteAddress, '127.0.0.1');
+      await once(socket, 'close');
+      await new Promise(done => server.close(done));
+    `], { encoding: 'utf8', env: { ...process.env, CLI_OFFLINE_ALLOW_LOOPBACK: '1' }, windowsHide: true, timeout: 5000 });
+    assert.ifError(res.error);
+    assert.equal(res.status, 0, res.stderr);
   });
 });

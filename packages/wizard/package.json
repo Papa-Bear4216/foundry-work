@@ -11,7 +11,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "npm --prefix ../cli run build && node --test --test-concurrency=1 test/passphrase.test.mjs test/child.test.mjs test/security.test.mjs test/lifecycle.test.mjs test/loopback-gate.test.mjs",
+    "test": "npm --prefix ../cli run build && node --test --test-concurrency=1 test/passphrase.test.mjs test/child.test.mjs test/security.test.mjs test/lifecycle.test.mjs test/loopback-gate.test.mjs test/wizard-script.test.mjs",
     "gate:memory": "node test/memory-gate.mjs"
   }
 }

@@ -59,7 +59,7 @@ export async function runWizardCommand(run: WizardRun, io: CommandIo,
   }
   io.out('Foundry setup is running on this computer only. Open this address in your browser:\n\n'
     + `    ${handle.url}\n\n`
-    + 'The address works once. Closing the page stops the setup; Ctrl+C stops it here.\n');
+    + 'The address works once. Closing the last setup tab stops the setup; Ctrl+C stops it here.\n');
   if (run.openBrowser) wizard.openBrowser(handle.url);
   const reason = await handle.closed;
   switch (reason) {

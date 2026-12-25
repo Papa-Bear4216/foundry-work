@@ -1,18 +1,20 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import process from 'node:process';
 import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
-  adapterDiscrete, CHECK_PATH_VARIABLE, checkText, diskFromSysfs, gatherCheck, mountFor, parseSmartctl,
+  adapterDiscrete, CHECK_PATH_VARIABLE, checkText, diskFromSysfs, gatherCheck, linuxBackingDisk, mountFor, parseSmartctl,
   parseWindowsAnswer, physicalCoresFromCpuinfo, runHelper, summariseGpus, tierFor, wholeGib, windowsQueryScript,
 } from '../dist/check.js';
 
 const BIN = fileURLToPath(new URL('../bin/foundry.mjs', import.meta.url));
 const FAKE_CLI = fileURLToPath(new URL('../../wizard/test/fixtures/fake-cli.mjs', import.meta.url));
+const DEADLINE_PRELOAD = new URL('./fixtures/check-deadline.mjs', import.meta.url).href;
+const CHECK_MODULE = new URL('../dist/check.js', import.meta.url).href;
 const GIB = 1024 ** 3;
 
 function alive(pid) {
@@ -73,13 +75,18 @@ describe('foundry check & wizard CLI (W8, A-59; fix r1 B3, B5, M7, M8, M9, M12)'
   it('tiers use physical cores; unknown cores or an unverified card never raise the tier', () => {
     assert.equal(wholeGib(15.7 * GIB), 16);
     assert.equal(tierFor(3.0 * GIB, 4, null).tier, null);
+    assert.equal(tierFor(4 * GIB - 1, 4, null).tier, null);
     assert.equal(tierFor(4 * GIB, 2, null).tier, 0);
     assert.equal(tierFor(8 * GIB, 2, null).tier, 0, 'two physical cores (four threads) stay below tier 1');
     assert.equal(tierFor(8 * GIB, null, null).tier, 0, 'unknown cores never meet the 4-core minimum');
     assert.match(tierFor(8 * GIB, null, null).reason, /an unknown number of processor cores/u);
     assert.equal(tierFor(8 * GIB, 4, null).tier, 1);
+    assert.equal(tierFor(7.5 * GIB, 4, true).tier, 0);
+    assert.equal(tierFor(8 * GIB - 1, 4, null).tier, 0);
     assert.equal(tierFor(8 * GIB, 4, true).tier, 2);
     assert.equal(tierFor(16 * GIB, 4, null).tier, 2);
+    assert.equal(tierFor(15.5 * GIB, 4, null).tier, 1);
+    assert.equal(tierFor(16 * GIB - 1, 4, null).tier, 1);
 
     // Physical cores from /proc/cpuinfo: 2 cores with 2 threads each count as 2.
     const twoCoreFourThread = [0, 1, 2, 3].map(n => `processor\t: ${n}\nphysical id\t: 0\ncore id\t\t: ${n % 2}\n`).join('\n');
@@ -141,6 +148,26 @@ describe('foundry check & wizard CLI (W8, A-59; fix r1 B3, B5, M7, M8, M9, M12)'
     assert.equal(parseWindowsAnswer(JSON.stringify({ volume: { fs: 'NTFS', free: 1, health: 'Unknown' } })).volume.health, 'not-readable');
   });
 
+  it('Windows: the real PowerShell query preserves null CIM properties on a known mounted volume', {
+    skip: process.platform !== 'win32',
+  }, () => {
+    const provider = readFileSync(new URL('./fixtures/check-cim.ps1', import.meta.url), 'utf8');
+    const exe = join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+    for (const [mode, freeBytes, health] of [['null', undefined, 'not-readable'], ['known', 1234, 'healthy'], ['zero', 0, 'healthy']]) {
+      const result = spawnSync(exe, ['-NoProfile', '-NonInteractive', '-Command', provider + '\n' + windowsQueryScript()], {
+        env: { ...process.env, [CHECK_PATH_VARIABLE]: 'T:\\mount\\foundry', CHECK_CIM_MODE: mode },
+        encoding: 'utf8', windowsHide: true, timeout: 10_000,
+      });
+      assert.ifError(result.error);
+      assert.equal(result.status, 0, result.stderr);
+      assert.deepEqual(JSON.parse(result.stdout.trim().split('\n').at(-1)), { complete: true });
+      const parsed = parseWindowsAnswer(result.stdout);
+      assert.deepEqual(parsed.volume, { fileSystem: 'ntfs', freeBytes, health });
+      assert.equal(parsed.cores, 4);
+      assert.equal(parsed.logical, 8);
+    }
+  });
+
   it('Linux: the mount and disk behind the path, and a read-only smartctl health parse', () => {
     const mountinfo = [
       '22 1 8:2 / / rw,relatime - ext4 /dev/sda2 rw',
@@ -166,6 +193,34 @@ describe('foundry check & wizard CLI (W8, A-59; fix r1 B3, B5, M7, M8, M9, M12)'
     assert.equal(parseSmartctl(2, 'Smartctl open device: /dev/sda failed: Permission denied\n'), 'not-readable');
     assert.equal(parseSmartctl(null, ''), 'not-readable');
     assert.equal(parseSmartctl(0, 'Device is in STANDBY mode, exit(2)\n'), 'not-readable');
+  });
+
+  it('Linux: nested dm mappings can share one disk, but ambiguous or unresolved branches are unreadable', {
+    skip: process.platform !== 'linux',
+  }, async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'foundry-sysfs-'));
+    try {
+      for (const name of ['dev-block', 'dm-0/slaves', 'dm-1/slaves', 'sda/sda1', 'sda/sda2', 'sdb']) {
+        mkdirSync(join(dir, name), { recursive: true });
+      }
+      const link = (target, at) => symlinkSync(join(dir, target), join(dir, at));
+      writeFileSync(join(dir, 'sda/sda1/partition'), '1');
+      writeFileSync(join(dir, 'sda/sda2/partition'), '2');
+      link('dm-0', 'dev-block/253:0');
+      link('dm-1', 'dm-0/slaves/dm-1');
+      link('sda/sda1', 'dm-1/slaves/sda1');
+      const root = join(dir, 'dev-block');
+      assert.equal(await linuxBackingDisk('253:0', root), 'sda');
+      link('sda/sda2', 'dm-0/slaves/sda2');
+      assert.equal(await linuxBackingDisk('253:0', root), 'sda');
+      link('sdb', 'dm-1/slaves/sdb');
+      assert.equal(await linuxBackingDisk('253:0', root), undefined);
+      rmSync(join(dir, 'dm-1/slaves/sdb'));
+      link('dm-0', 'dm-1/slaves/dm-0');
+      assert.equal(await linuxBackingDisk('253:0', root), undefined);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it('one deadline: a stalled helper gives a partial report on time, all unknown (M9)', async () => {
@@ -194,6 +249,88 @@ describe('foundry check & wizard CLI (W8, A-59; fix r1 B3, B5, M7, M8, M9, M12)'
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  function checkSharedDeadline(forceExit) {
+    const dir = mkdtempSync(join(tmpdir(), 'foundry-check-deadline-'));
+    const log = join(dir, 'events');
+    let helperPid;
+    try {
+      const result = spawnSync(process.execPath, ['--import', DEADLINE_PRELOAD, BIN, 'check', '--json', '--vault', dir], {
+        encoding: 'utf8', windowsHide: true, timeout: 18_000,
+        env: { ...process.env, CHECK_TEST_LOG: log, CHECK_TEST_STUCK: forceExit ? '1' : '0' },
+      });
+      const events = readFileSync(log, 'utf8').trim().split('\n');
+      helperPid = Number(/^spawn (\d+)$/u.exec(events[0])?.[1]);
+      assert.ifError(result.error);
+      assert.equal(result.status, 0, result.stderr);
+      assert.ok(helperPid > 0, 'a helper was started');
+      assert.deepEqual(events.slice(1), ['deadline', 'close', 'report']);
+      assert.equal(alive(helperPid), false, 'no helper remained at CLI exit');
+      const report = JSON.parse(result.stdout);
+      assertReport(report);
+      assert.equal(report.partial, true);
+      assert.equal(report.disk.health, 'not-readable');
+      if (process.platform === 'win32') {
+        assert.deepEqual(report.cpu, { cores: 4, logical: 8, method: 'cim' });
+        assert.deepEqual(report.gpu, { present: true, discrete: true, method: 'cim' });
+        assert.equal(report.disk.fileSystem, 'ntfs');
+        assert.equal(report.disk.freeBytes, 1234);
+      } else {
+        assert.equal(report.disk.fileSystem, 'xfs');
+        assert.ok(Number.isSafeInteger(report.disk.freeBytes) && report.disk.freeBytes > 0);
+      }
+    } finally {
+      if (helperPid > 0 && alive(helperPid)) process.kill(helperPid, 'SIGKILL');
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  it('the CLI shared deadline reaps the helper before reporting and preserves finished facts when only health stalls',
+    () => checkSharedDeadline(false));
+
+  it('the CLI shared deadline reaps the helper even when an unrelated probe forces process exit',
+    { skip: process.platform !== 'linux' }, () => checkSharedDeadline(true));
+
+  it('no helper starts if its Linux device probe resolves after report cancellation', { skip: process.platform !== 'linux' }, () => {
+    const dir = mkdtempSync(join(tmpdir(), 'foundry-check-no-late-'));
+    try {
+      const log = join(dir, 'events');
+      // Keep this subprocess alive after gatherCheck returns so the late filesystem probe really does resolve.
+      const result = spawnSync(process.execPath, ['--import', DEADLINE_PRELOAD, '--input-type=module', '-e', `
+        import { gatherCheck } from ${JSON.stringify(CHECK_MODULE)};
+        const report = await gatherCheck(${JSON.stringify(dir)});
+        console.log(JSON.stringify(report));
+      `], { encoding: 'utf8', env: { ...process.env, CHECK_TEST_LOG: log, CHECK_TEST_LATE: '1' }, timeout: 8000 });
+      assert.ifError(result.error);
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(JSON.parse(result.stdout).partial, true);
+      assert.deepEqual(readFileSync(log, 'utf8').trim().split('\n'), ['deadline', 'report', 'late-probe-resolved']);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('Linux hardware threads and cores are unchanged under single-CPU pinning', { skip: process.platform !== 'linux' }, () => {
+    const allowed = /^Cpus_allowed_list:\s*(\d+)/mu.exec(readFileSync('/proc/self/status', 'utf8'))?.[1];
+    assert.notEqual(allowed, undefined);
+    const args = ['--input-type=module', '-e', `
+      import { availableParallelism } from 'node:os';
+      import { gatherCheck } from ${JSON.stringify(CHECK_MODULE)};
+      console.log(JSON.stringify({ available: availableParallelism(), cpu: (await gatherCheck('.')).cpu }));
+    `];
+    const opts = { encoding: 'utf8', timeout: 25_000 };
+    const normal = spawnSync(process.execPath, args, opts);
+    const pinned = spawnSync('taskset', ['-c', allowed, process.execPath, ...args], opts);
+    for (const result of [normal, pinned]) {
+      assert.ifError(result.error);
+      assert.equal(result.status, 0, result.stderr);
+    }
+    const host = JSON.parse(normal.stdout);
+    const one = JSON.parse(pinned.stdout);
+    assert.equal(one.available, 1);
+    assert.deepEqual(one.cpu, host.cpu);
+    assert.ok(one.cpu.cores === null || one.cpu.logical >= one.cpu.cores);
   });
 
   it('a helper past its time limit is killed with the process it started (B3)', async () => {
@@ -226,6 +363,10 @@ describe('foundry check & wizard CLI (W8, A-59; fix r1 B3, B5, M7, M8, M9, M12)'
       assert.equal(jsonRun.stderr.includes(marker), false);
       const report = JSON.parse(jsonRun.stdout);
       assertReport(report);
+      if (process.platform === 'win32') {
+        assert.equal(report.disk.fileSystemMethod, 'storage-cim', 'the real local test volume is known');
+        assert.ok(Number.isSafeInteger(report.disk.freeBytes), 'the real local test volume reports its free space');
+      }
       assert.equal(strings(report).some(text => text.includes(marker)), false, 'no decoded value holds the folder');
 
       const textRun = spawnSync(process.execPath, [BIN, 'check', '--vault', join(dir, 'home')], { encoding: 'utf8', windowsHide: true });

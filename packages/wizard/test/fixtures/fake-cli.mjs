@@ -1,5 +1,5 @@
 // TEST ONLY: a stand-in for `bin/foundry.mjs`. ChildRunner passes a fixed argument list, so the behaviour is chosen by
-// the environment: FAKE_CLI_MODE (ok | sleep | tree | stdin-sha256 | echo-stdin-len | bad-json | fail), FAKE_CLI_MS
+// the environment: FAKE_CLI_MODE (ok | sleep | tree | resistant-tree | stdin-sha256 | echo-stdin-len | bad-json | fail), FAKE_CLI_MS
 // (sleep length), FAKE_CLI_PID_FILE (this process writes its pid there first; `tree` writes "<pid> <grandchild pid>")
 // and FAKE_CLI_STDIN_SHA256 (`stdin-sha256`: the expected digest of the exact stdin bytes, so no secret is in the
 // environment; the answer holds only the match and the length).
@@ -28,6 +28,14 @@ if (mode === 'sleep') {
   });
   if (process.env.FAKE_CLI_PID_FILE) writeFileSync(process.env.FAKE_CLI_PID_FILE, `${process.pid} ${grandchild.pid}`, 'utf8');
   setTimeout(() => process.exit(0), Number(process.env.FAKE_CLI_MS ?? '60000'));
+} else if (mode === 'resistant-tree') {
+  // Linux regression: the group leader dies on TERM; this helper ignores it and keeps no CLI pipe open.
+  spawn(process.execPath, ['--input-type=module', '-e', `
+    import { writeFileSync } from 'node:fs';
+    process.on('SIGTERM', () => {});
+    writeFileSync(process.env.FAKE_CLI_PID_FILE, process.ppid + ' ' + process.pid);
+    setTimeout(() => {}, 60000);
+  `], { stdio: 'ignore' });
 } else if (mode === 'stdin-sha256') {
   const chunks = [];
   process.stdin.on('data', c => chunks.push(c));

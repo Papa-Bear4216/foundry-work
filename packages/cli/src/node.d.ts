@@ -92,6 +92,7 @@ declare module 'node:tty' {
 
 declare module 'node:os' {
   export function availableParallelism(): number;
+  export function cpus(): readonly unknown[];
   export function freemem(): number;
   export function totalmem(): number;
   export function homedir(): string;
@@ -277,3 +278,14 @@ declare module 'node:fs/promises' {
 declare function setTimeout(callback: () => void, ms: number): { unref(): void };
 declare function setInterval(callback: () => void, ms: number): unknown;
 declare function clearTimeout(handle: { unref(): void } | undefined): void;
+
+interface AbortSignal {
+  readonly aborted: boolean;
+  addEventListener(event: 'abort', listener: () => void, options: { once: true }): void;
+  removeEventListener(event: 'abort', listener: () => void): void;
+}
+
+declare class AbortController {
+  readonly signal: AbortSignal;
+  abort(): void;
+}

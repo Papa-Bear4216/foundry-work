@@ -560,7 +560,7 @@ export const TOOL_HELP: Readonly<Record<ToolName, string>> = {
     + '  nothing. A part that cannot be read, or does not finish in time, shows as unknown.\n',
   wizard: 'Usage: foundry wizard [--vault <dir>] [--timeout <s>] [--no-browser]\n'
     + '  Starts the setup page on this computer only (127.0.0.1, a random port) and opens it in your browser.\n'
-    + '  The printed address holds a one-time token. Closing the page stops the setup; so does Ctrl+C.\n'
+    + '  The printed address holds a one-time token. Closing the last setup tab stops it; so does Ctrl+C.\n'
     + '  --no-browser: only print the address.\n',
 };
 

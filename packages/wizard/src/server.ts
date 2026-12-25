@@ -358,26 +358,27 @@ export async function startWizard(options: WizardOptions): Promise<WizardHandle>
   // Synchronous: a direct `process.exit()` skips `stop()`, so the wipe and the tree kill happen here too (M11).
   const onExit = () => {
     passphrase.wipe();
-    children.killAll(true);
+    void children.killAll(true);
   };
 
   async function stop(reason: CloseReason): Promise<CloseReason> {
     if (closing) return closed;
     closing = true;
     passphrase.wipe();
-    children.killAll();
+    const stoppingChildren = children.killAll();
     clearTimeout(closeTimer);
     clearTimeout(wallTimer);
     clearInterval(beatTimer);
-    if (options.handleSignals) {
-      process.off('SIGINT', onSignal);
-      process.off('SIGTERM', onSignal);
-    }
     server.close();
     server.closeAllConnections();
+    await stoppingChildren;
     const deadline = Date.now() + CHILD_STOP_WAIT_MS;
     while (children.running > 0 && Date.now() < deadline) {
       await new Promise<void>(done => { setTimeout(done, 25); });
+    }
+    if (options.handleSignals) {
+      process.off('SIGINT', onSignal);
+      process.off('SIGTERM', onSignal);
     }
     process.off('exit', onExit);
     resolveClosed(reason);
