@@ -824,9 +824,21 @@ keyrings. Only a successful drill appends a receipt to the working vault; the co
 copy register are never written. A recovery drill counts only for the current recovery slot.
 Decrypted content is held in memory or in the encrypted index only; the drill never
 writes plaintext to a temp directory.
-The drill's test suite must include: missing last segment, two segments swapped, one
-flipped bit, a drive from a different vault, a copy older than the newest withdrawal, and
-a drill interrupted halfway.
+
+`foundry vault restore <copy> --anchor <text>` needs a home that holds no `vault` folder
+and nothing except this restore’s own marked staging folder. It verifies the copy
+against the required anchor, unlocks the copy’s keyring with the typed credential,
+and rebuilds the encrypted index under that home. The source is never written. A
+mounted image without a keyring cannot be restored. It restores to the verified
+committed head, within the limits of what the anchor proves (8.2). A copy of an
+earlier state cannot tell the restore about later withdrawals. The intended use
+after a recovery-key restore is to set a new passphrase with `vault reset-passphrase`.
+
+The tests cover a missing last segment, two segments swapped, one flipped bit, a
+drive from a different vault, a drill copy older than the newest withdrawal, and an
+interrupted drill or restore. A restore publishes the vault before the index; if
+interrupted between the two, a normal index rebuild repairs the missing index. The
+restore uses no plaintext staging or OS temp files.
 
 ### 8.4 Mode A (later phase)
 

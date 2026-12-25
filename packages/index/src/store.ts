@@ -692,6 +692,17 @@ function rebuildLocked(ctx: Context, input: Capture, hiddenChanged = false): Pro
     discarded = id;
     id = null;
   }
+  // A5: a restored vault may arrive before its index. Without a published catalog generation, any active index
+  // key not owned by this catalog's staged generation is an orphan. This also covers the staged restore itself.
+  // Retire before allocating another key, so a stop anywhere here is retryable even without the restore marker.
+  // A catalog that names a published generation retains the existing rekeyAll spare-key reuse rule.
+  if (state.active === null && ctx.options.secondCopy === undefined) {
+    for (const key of input.indexRing.keyring.keys) {
+      if (key.kind === 'index' && key.state === 'active' && key.key_id !== id && key.key_id !== discarded) {
+        retireIndexKey(indexKeyringPath(ctx, 'retire'), ctx.vaultId, ctx.indexCredential, key.key_id);
+      }
+    }
+  }
   if (!id) {
     // P-2c1b: after rekeyAll the catalog still names the old generation whose index key is destroyed, and
     // the keyring holds exactly one new active index key. Reuse that id so stageIndexKey unwraps it instead
@@ -701,7 +712,7 @@ function rebuildLocked(ctx: Context, input: Capture, hiddenChanged = false): Pro
     const catalogLive = indexKeys.some(key => key.key_id === state.active && key.state === 'active');
     const spare = indexKeys.filter(key => key.state === 'active'
       && key.key_id !== state.retiring && key.key_id !== discarded);
-    id = !catalogLive && spare.length === 1 ? spare[0]!.key_id : randomBytes(16).toString('hex');
+    id = state.active !== null && !catalogLive && spare.length === 1 ? spare[0]!.key_id : randomBytes(16).toString('hex');
     ctx.catalog.prepare('UPDATE catalog SET staged=?, staged_snapshot=?, staged_version=? WHERE singleton=1')
       .run(id, input.stamp, version);
   }

@@ -2,13 +2,15 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import fs from 'node:fs';
 import { cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { authenticateCopyKeyring, rebuildIndex } from 'foundry-index';
 import { syntheticEmail, writeZipArchive } from 'importers/fixtures';
-import { decodeRecoveryKey, ensureCollectionKeys, openVaultReplay, readVaultMetadata } from 'vault';
-import { inspectSecondCopyRead, replayCopyRegister } from 'vault/second-copy';
+import { decodeRecoveryKey, ensureCollectionKeys, openVaultReplay, readVaultMetadata, stageIndexKey, verifyVault } from 'vault';
+import { anchorPayload, chainAnchor, inspectSecondCopyRead, replayCopyRegister } from 'vault/second-copy';
 import { parseCommandLine } from '../dist/args.js';
 import { REGISTER_NAME } from '../dist/commands.js';
 import { LOCK_NAME } from '../dist/lock.js';
@@ -377,6 +379,313 @@ test('the shipped CLI stays within the OS peak RSS gate with either credential',
     assert.ok(peakMiB <= 256 * 0.95, 'existing CLI gates require five percent headroom');
     noMarker(isolatedTemp);
     assert.ok(!readdirSync(f.home).some(name => name.startsWith('.drill-')));
+    assert.deepEqual(tree(f.drive), before);
+  }
+});
+
+function restoreAnchor(f) {
+  return anchorPayload(chainAnchor(f.id, readVaultMetadata(f.vault).signing_public_key,
+    { segment: f.head.segment, hash: f.head.manifest_sha256 }));
+}
+
+function restoreArgs(f, home, { source = f.drive, anchor = restoreAnchor(f), passphrase, json = true } = {}) {
+  return ['vault', 'restore', source, '--anchor', anchor, '--vault', home,
+    passphrase === undefined ? '--recovery-key-stdin' : '--passphrase-stdin', ...(json ? ['--json'] : [])];
+}
+
+function restore(f, home, options = {}) {
+  return runInline(f.dir, restoreArgs(f, home, options), {
+    stdin: `${options.passphrase ?? f.recoveryKey}\n`, hooks: options.hooks,
+  });
+}
+
+function noPublication(home) {
+  if (existsSync(home)) assert.deepEqual(readdirSync(home), []);
+}
+
+test('restore requires an anchor and an empty home; foreign staging and a target inside the copy are refused', async t => {
+  const f = await fixture(t);
+  const home = join(f.dir, 'restore');
+  const args = restoreArgs(f, home);
+  assert.equal(parseCommandLine(args, {}).timeoutSeconds, 86400);
+  assert.throws(() => parseCommandLine(args.filter((_, i) => i !== 3 && i !== 4), {}), /requires --anchor/u);
+  assert.throws(() => parseCommandLine([...args, '--passphrase-stdin'], {}));
+  const malformed = await restore(f, home, { anchor: 'invalid-anchor' });
+  assert.match(malformed.stderr, /\[USAGE\]/u);
+  assert.equal(malformed.kdf, 0);
+  assert.equal(existsSync(home), false);
+  const foreign = join(home, '.restore-0101010101010101');
+  mkdirSync(foreign, { recursive: true });
+  writeFileSync(join(foreign, 'restore-stage'), 'unrelated');
+  const before = tree(home);
+  assertFailure(await restore(f, home), 'NOT_EMPTY', /no `vault` folder and nothing except/u);
+  assert.deepEqual(tree(home), before);
+  const inside = join(f.drive, 'not-created');
+  assertFailure(await restore(f, inside), 'INSIDE_COPY');
+  assert.equal(existsSync(inside), false);
+  const nested = join(foreign, 'copy');
+  writeFileSync(join(foreign, 'restore-stage'), 'foundry-restore/1 .restore-0101010101010101\n');
+  cpSync(f.drive, nested, { recursive: true });
+  const overlap = tree(home);
+  assertFailure(await restore(f, home, { source: nested }), 'INSIDE_COPY');
+  assert.deepEqual(tree(home), overlap);
+});
+
+test('restore verifies the sealed keyring snapshot, retires orphan keys and resumes the same registered copy without adopt', async t => {
+  const f = await fixture(t, { imported: true });
+  const home = join(f.dir, 'restore');
+  const raw = decodeRecoveryKey(f.recoveryKey);
+  try {
+    for (const id of ['aa'.repeat(16), 'bb'.repeat(16)]) stageIndexKey(keyring(f.vault), f.id, { recoveryKey: raw }, id).fill(0);
+  } finally { raw.fill(0); }
+  const sealed = JSON.parse((await f.seal()).stdout);
+  const snapshot = readFileSync(keyring(f.drive));
+  const orphanIds = JSON.parse(snapshot).keys.filter(key => key.kind === 'index' && key.state === 'active').map(key => key.key_id);
+  assert.ok(orphanIds.length >= 2);
+  const origDrive = tree(f.drive);
+  let checkedSnapshot = false;
+  const result = await restore(f, home, { anchor: sealed.anchor, passphrase: PASSPHRASE, hooks: {
+    restoreCheckpoint: (phase, stage) => {
+      if (phase !== 'before-rebuild') return;
+      assert.deepEqual(readFileSync(keyring(join(stage, 'vault'))), snapshot);
+      checkedSnapshot = true;
+    },
+  } });
+  assert.equal(result.code, 0, result.stderr);
+  assert.equal(result.kdf, 1);
+  assert.equal(checkedSnapshot, true);
+  assert.equal(JSON.parse(result.stdout).suggestion, null);
+  assert.deepEqual(readdirSync(home).sort(), ['index', 'vault']);
+  const keys = JSON.parse(readFileSync(keyring(join(home, 'vault')))).keys.filter(key => key.kind === 'index');
+  assert.equal(keys.filter(key => key.state === 'active').length, 1);
+  for (const id of orphanIds) assert.equal(keys.find(key => key.key_id === id)?.state, 'destroyed');
+  assert.deepEqual(tree(f.drive), origDrive);
+  const search = await runInline(f.dir, ['search', marker, '--vault', home, '--recovery-key-stdin', '--json'], { stdin: `${f.recoveryKey}\n` });
+  assert.equal(search.code, 0, search.stderr);
+  assert.match(search.stdout, new RegExp(marker, 'u'));
+  const session = await runInline(f.dir, ['vault', 'session', f.drive, '--vault', home, '--recovery-key-stdin', '--json'], {
+    stdin: `${f.recoveryKey}\n`, hooks: ntfs,
+  });
+  assert.equal(session.code, 0, session.stderr);
+  assert.equal(JSON.parse(readFileSync(join(home, REGISTER_NAME))).copies[0].copy_id, f.copyId);
+});
+
+function flip(path, offset = 0) {
+  const bytes = readFileSync(path);
+  bytes[offset < 0 ? bytes.length + offset : offset] ^= 1;
+  writeFileSync(path, bytes);
+}
+
+const firstStream = root => join(segment(root, 1), readdirSync(segment(root, 1)).find(name => name.endsWith('.fvr')));
+
+test('restore names rollback, chain, file hash, signature, wrong-vault, missing-keyring and authentication refusals', async t => {
+  const f = await fixture(t, { twoSegments: true });
+  const home = join(f.dir, 'restore');
+  const other = await fixture(t);
+  for (const [name, code, change, reason] of [
+    ['missing', 'ANCHOR', root => rmSync(segment(root, 2), { recursive: true })],
+    ['swapped', 'COPY_VERIFY_FAILED', root => {
+      const tmp = join(f.dir, 'swap');
+      renameSync(segment(root, 1), tmp);
+      renameSync(segment(root, 2), segment(root, 1));
+      renameSync(tmp, segment(root, 2));
+    }, /CHAIN/u],
+    ['stream', 'COPY_VERIFY_FAILED', root => flip(firstStream(root), -1), /FILE_HASH/u],
+    ['signature', 'COPY_VERIFY_FAILED', root => flip(join(segment(root, 1), 'MANIFEST.sig')), /SIGNATURE/u],
+    ['mounted-iso', 'COPY_NO_KEYRING', root => {
+      rmSync(join(root, 'keyring'), { recursive: true });
+      rmSync(join(root, 'COPY.json'));
+    }, /this copy holds no keyring; a restore needs one/u],
+  ]) {
+    const source = join(f.dir, name);
+    cpSync(f.drive, source, { recursive: true });
+    makeWritableTree(source);
+    change(source);
+    const before = tree(source);
+    const result = await restore(f, home, { source, passphrase: PASSPHRASE });
+    assertFailure(result, code, reason);
+    assert.equal(result.kdf, 0);
+    noPublication(home);
+    assert.deepEqual(tree(source), before);
+  }
+  const before = tree(other.drive);
+  assertFailure(await restore(f, home, { source: other.drive }), 'ANCHOR');
+  assert.deepEqual(tree(other.drive), before);
+  const wrong = await restore(f, home, { passphrase: nextPass });
+  assertFailure(wrong, 'AUTH', /wrong credential, or the copy’s keyring is damaged/u);
+  assert.equal(wrong.kdf, 1);
+  noPublication(home);
+});
+
+test('restore compares transferred metadata, manifest, signature and stream bytes to inspection digests', async t => {
+  const f = await fixture(t);
+  const home = join(f.dir, 'restore');
+  const source = join(f.dir, 'changed');
+  cpSync(f.drive, source, { recursive: true });
+  makeWritableTree(source);
+  const before = tree(source);
+  for (const path of [join(source, 'VAULT.json'), join(segment(source, 1), 'MANIFEST.json'),
+    join(segment(source, 1), 'MANIFEST.sig'), firstStream(source)]) {
+    const expected = readFileSync(path);
+    const result = await restore(f, home, { source, hooks: {
+      restoreCheckpoint: point => { if (point === 'before-copy') flip(path); },
+    } });
+    assertFailure(result, 'CHANGED', /changed after inspection/u);
+    assert.notDeepEqual(readFileSync(path), expected);
+    writeFileSync(path, expected);
+    assert.deepEqual(tree(source), before);
+    noPublication(home);
+  }
+});
+
+test('restore writes a fresh verified HEAD and excludes an unfinished segment', async t => {
+  const f = await fixture(t);
+  const oldHead = readFileSync(join(f.drive, 'HEAD.json'));
+  const sealed = JSON.parse((await f.seal()).stdout);
+  const newHead = readFileSync(join(f.drive, 'HEAD.json'));
+  const source = join(f.dir, 'behind');
+  cpSync(f.drive, source, { recursive: true });
+  makeWritableTree(source);
+  writeFileSync(join(source, 'HEAD.json'), oldHead);
+  mkdirSync(segment(source, 3));
+  const before = tree(source);
+  const home = join(f.dir, 'restore');
+  const manifest = join(segment(source, 1), 'MANIFEST.json');
+  const snapshot = keyring(source);
+  const opens = { inspection: 0, transfer: 0, snapshot: 0 };
+  const open = fs.openSync;
+  let transfer = false;
+  let result;
+  fs.openSync = (path, ...args) => {
+    if (path === manifest) opens[transfer ? 'transfer' : 'inspection']++;
+    if (path === snapshot) opens.snapshot++;
+    return open(path, ...args);
+  };
+  syncBuiltinESMExports();
+  try {
+    result = await restore(f, home, { source, hooks: {
+      restoreCheckpoint: point => { if (point === 'before-copy') transfer = true; },
+    } });
+  } finally {
+    fs.openSync = open;
+    syncBuiltinESMExports();
+  }
+  assert.equal(result.code, 0, result.stderr);
+  assert.deepEqual(opens, { inspection: 1, transfer: 1, snapshot: 1 });
+  assert.equal(JSON.parse(result.stdout).anchor, sealed.anchor);
+  assert.deepEqual(readFileSync(join(home, 'vault', 'HEAD.json')), newHead);
+  assert.equal(existsSync(segment(join(home, 'vault'), 3)), false);
+  assert.deepEqual(tree(source), before);
+});
+
+test('restore projects a sealed withdrawal before exposing any matching search result', async t => {
+  const f = await fixture(t, { imported: true });
+  const item = readEvents(f).find(r => r.event.kind === 'item.imported');
+  assert.ok(item);
+  const seq = String(item.seq);
+  await f.ok(['redact', seq, '--confirm', seq], { recovery: true });
+  const { anchor } = JSON.parse((await f.seal()).stdout);
+  const before = tree(f.drive);
+  const home = join(f.dir, 'restore');
+  const result = await restore(f, home, { anchor });
+  assert.equal(result.code, 0, result.stderr);
+  const search = await runInline(f.dir, ['search', marker, '--vault', home, '--recovery-key-stdin', '--json'], {
+    stdin: `${f.recoveryKey}\n`,
+  });
+  assert.equal(search.code, 0, search.stderr);
+  assert.doesNotMatch(search.stdout, new RegExp(marker, 'u'));
+  assert.deepEqual(tree(f.drive), before);
+});
+
+function stopRestore(f, home, point, env) {
+  const js = `import { runCli } from ${JSON.stringify(new URL('../dist/cli.js', import.meta.url).href)};
+    process.exitCode = await runCli(process.argv.slice(1), { inline: true, testHooks: {
+      restoreCheckpoint: p => { if (p === ${JSON.stringify(point)}) process.exit(91); }
+    } });`;
+  const stopped = spawnSync(process.execPath, ['--input-type=module', '-e', js, '--', ...restoreArgs(f, home)], {
+    input: `${f.recoveryKey}\n`, encoding: 'utf8', env: cleanEnv(env), timeout: 60000, windowsHide: true,
+  });
+  assert.ifError(stopped.error);
+  assert.equal(stopped.status, 91, stopped.stderr);
+  const stage = readdirSync(home).find(name => name.startsWith('.restore-'));
+  assert.ok(stage);
+  return stage;
+}
+
+test('restore retries a hard stop during copy and refuses to clean up when the home has foreign data', async t => {
+  const f = await fixture(t, { imported: true, twoSegments: true });
+  const home = join(f.dir, 'restore');
+  const isolatedTemp = join(f.dir, 'temp');
+  mkdirSync(isolatedTemp);
+  const before = tree(f.drive);
+  const stage = stopRestore(f, home, 'mid-copy', { TMPDIR: isolatedTemp, TEMP: isolatedTemp, TMP: isolatedTemp });
+  assert.equal(existsSync(join(home, 'vault')), false);
+  assert.equal(existsSync(join(home, 'index')), false);
+  noMarker(join(home, stage));
+  noMarker(isolatedTemp);
+  const unrelated = join(home, 'foreign');
+  writeFileSync(unrelated, 'keep');
+  assertFailure(await restore(f, home), 'NOT_EMPTY');
+  assert.equal(readFileSync(unrelated, 'utf8'), 'keep');
+  assert.ok(existsSync(join(home, stage)));
+  unlinkSync(unrelated);
+  const retry = await restore(f, home, { json: false });
+  assert.equal(retry.code, 0, retry.stderr);
+  assert.match(retry.stdout, /state as of the verified copy anchor/u);
+  assert.match(retry.stdout, /passphrase current at the copy’s last seal/u);
+  assert.match(retry.stdout, /foundry vault reset-passphrase/u);
+  assert.deepEqual(readdirSync(home).sort(), ['index', 'vault']);
+  assert.deepEqual(tree(f.drive), before);
+});
+
+test('vault-first interruption is usable; the next normal rebuild retires the sole stranded index key', async t => {
+  const f = await fixture(t, { imported: true });
+  const home = join(f.dir, 'restore');
+  const isolatedTemp = join(f.dir, 'temp');
+  mkdirSync(isolatedTemp);
+  const before = tree(f.drive);
+  const stage = stopRestore(f, home, 'vault-published', { TMPDIR: isolatedTemp, TEMP: isolatedTemp, TMP: isolatedTemp });
+  const vault = join(home, 'vault');
+  assert.equal(verifyVault(vault).position.hash, f.head.manifest_sha256);
+  assert.equal(existsSync(join(home, 'index')), false);
+  noMarker(join(home, stage));
+  noMarker(isolatedTemp);
+  const indexKeys = () => JSON.parse(readFileSync(keyring(vault))).keys.filter(key => key.kind === 'index');
+  const stranded = indexKeys().filter(key => key.state === 'active');
+  assert.equal(stranded.length, 1);
+  const interrupted = tree(home);
+  const refused = await restore(f, home);
+  assertFailure(refused, 'NOT_EMPTY');
+  assert.ok(refused.stderr.includes(stage));
+  assert.deepEqual(tree(home), interrupted);
+  const rebuilt = await runInline(f.dir, ['index', 'rebuild', '--vault', home, '--recovery-key-stdin'], { stdin: `${f.recoveryKey}\n` });
+  assert.equal(rebuilt.code, 0, rebuilt.stderr);
+  assert.equal(indexKeys().filter(key => key.state === 'active').length, 1);
+  assert.equal(indexKeys().find(key => key.key_id === stranded[0].key_id)?.state, 'destroyed');
+  assert.ok(existsSync(join(home, stage)), 'normal rebuild does not remove restore staging');
+  assert.deepEqual(tree(f.drive), before);
+});
+
+test('the shipped restore CLI passes the OS peak RSS gate and leaves no plaintext in either credential mode', async t => {
+  const f = await fixture(t, { imported: true });
+  const isolatedTemp = join(f.dir, 'temp');
+  mkdirSync(isolatedTemp);
+  const before = tree(f.drive);
+  for (const kind of ['passphrase', 'recovery']) {
+    const home = join(f.dir, `restore-${kind}`);
+    const passphrase = kind === 'passphrase' ? PASSPHRASE : undefined;
+    const result = measureCliPeakRss(restoreArgs(f, home, { passphrase }), {
+      stdin: `${passphrase ?? f.recoveryKey}\n`, env: { TMPDIR: isolatedTemp, TEMP: isolatedTemp, TMP: isolatedTemp },
+    });
+    assert.equal(result.status, 0, result.stderr);
+    const report = JSON.parse(result.stdout);
+    assert.equal(report.credential, kind);
+    if (kind === 'recovery') assert.match(report.suggestion, /foundry vault reset-passphrase/u);
+    const peakMiB = result.externalPeakKiB / 1024;
+    t.diagnostic(`${process.platform} Node ${process.versions.node}: vault restore ${kind} peak RSS = ${peakMiB.toFixed(2)} MiB`);
+    assert.ok(peakMiB <= 256 * 0.95, 'existing CLI gates require five percent headroom');
+    noMarker(home);
+    noMarker(isolatedTemp);
     assert.deepEqual(tree(f.drive), before);
   }
 });

@@ -41,7 +41,7 @@ import { HELP, isKeyed, parseCommandLine } from './args.ts';
 import type { ParsedCommand } from './args.ts';
 import {
   COLLECTION_REKEY_FINISHED_GUIDANCE, executeCommand, homePaths, INIT_MARKER, initMarkerContent, INIT_PREFIX,
-  REKEY_POST_PUBLISH_GUIDANCE,
+  REKEY_POST_PUBLISH_GUIDANCE, checkRestoreHome, parseRestoreAnchor,
 } from './commands.ts';
 import type { CommandIo, CommandRequest, CommandSecrets, TestHooks } from './commands.ts';
 import { CliError, debugText, errorLine, mapError, usage } from './errors.ts';
@@ -509,8 +509,18 @@ export async function runCli(argv: readonly string[], options: RunOptions = {}):
     // R19-4: `vault verify-copy --anchor` trusts only the printed anchor, so it needs no Foundry home (no home
     // preflight, no lock): a person with only the drive and the anchor can run it.
     const anchorOnly = run.command === 'vault verify-copy' && run.anchor !== undefined;
+    const restoring = run.command === 'vault restore';
     // Fixed text for file-system errors here: the path may hold a secret pasted into --vault or FOUNDRY_HOME.
-    if (!anchorOnly) withFixedFileErrors(() => checkHome(run, home));
+    if (restoring) {
+      await parseRestoreAnchor(run.anchor);
+      const { insideCopy } = await import('vault');
+      if (finished) return 2;
+      withFixedFileErrors(() => {
+        checkRestoreHome(home, false);
+        if (!lstatOrNothing(run.target!)?.isDirectory()) throw new CliError('NOT_A_COPY', 'the source is not a second-copy folder');
+        if (insideCopy(run.target!, home)) throw new CliError('INSIDE_COPY', 'the staging home must be outside the copy');
+      });
+    } else if (!anchorOnly) withFixedFileErrors(() => checkHome(run, home));
     // P-2d fix r1 (M7): the keyring export's output checks run here too, so a bad destination is refused before any
     // credential is read.
     const keyringExport = run.command === 'vault export-iso' && run.includeKeyring === true;
@@ -529,9 +539,10 @@ export async function runCli(argv: readonly string[], options: RunOptions = {}):
     // A4: the drill takes the home lock itself, only after releasing its throwaway index writer.
     if (!anchorOnly && !readOnlyStatus && run.command !== 'vault drill') {
       withFixedFileErrors(() => {
-        if (run.command === 'init') mkdirSync(home, { recursive: true, mode: 0o700 });
+        if (run.command === 'init' || restoring) mkdirSync(home, { recursive: true, mode: 0o700 });
         lock = acquireLock(join(home, LOCK_NAME), run.command, io.err);
-        checkHome(run, home); // again under the lock
+        if (restoring) checkRestoreHome(home, true);
+        else checkHome(run, home); // again under the lock
       });
     }
     const credential = await readSecrets(run, stdinFd, terminal, secrets, read => { pendingRead = read; }, trackPrompt);
@@ -544,7 +555,7 @@ export async function runCli(argv: readonly string[], options: RunOptions = {}):
   };
   const report = (error: unknown): number => {
     const mapped = mapError(error);
-    if (!finished && run.command === 'vault drill' && run.json) {
+    if (!finished && (run.command === 'vault drill' || run.command === 'vault restore') && run.json) {
       io.out(JSON.stringify({ ok: false, code: mapped.code, reason: mapped.message }) + '\n');
     }
     if (!finished && run.debug) {
@@ -580,7 +591,7 @@ export async function runCli(argv: readonly string[], options: RunOptions = {}):
     // Programmatic: cancel a pending stdin read before the unbounded wait for the worker (the pre-R37 order).
     if (!options.exitOnTimeout) pendingRead?.cancel();
     await stopWorker(handle, options.exitOnTimeout === true);
-    if (run.command === 'vault drill' && run.json) {
+    if ((run.command === 'vault drill' || run.command === 'vault restore') && run.json) {
       io.out(JSON.stringify({ ok: false, code: result.code, reason: result.message }) + '\n');
     }
     io.err(errorLine({ code: result.code, message: result.message, exit: 2 }, postPublishGuidance(handle)));
