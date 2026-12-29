@@ -1014,3 +1014,50 @@ as a consumer, with a one-time migration that is planned separately and is not p
 | Fail closed | The index opens unencrypted without the explicit `plain` choice |
 | Index at rest | A planted marker string is found in the index file, its write-ahead log, a journal or a spill file |
 | Identifier scan | A personal name, hostname, home path, token or key appears in the tree **or in a release archive** |
+
+## 16. Opt-in live contextual memory (Phase 4, Tier 1+, A-61)
+
+Tier 0 stays strictly zero-daemon (section 5.6, section 9). When a user on a Tier 1 or
+Tier 2 machine explicitly opts into Phase 4 (`E-1` to `E-6`), live contextual memory
+follows six bounded engineering principles so activity capture produces intent-level
+continuity without monolithic resource overhead:
+
+1. **Single lightweight event-driven observer with adaptive backpressure.**
+   Live desktop observation runs through one small, OS-native helper process (bounded to
+   <= 32 MiB working set and <= 8 OS threads, capped inside an OS resource job/cgroup),
+   never by spawning a shell per poll interval and never by hosting multiple embedded
+   language runtimes inside one monolith. Capture subscribes to foreground focus, lock,
+   and idle transitions (exponential backoff 2 s -> 15 s when idle, paused when locked or
+   under memory/commit pressure) and keeps visual OCR strictly opt-in and memory-gated.
+2. **Multi-source window-scoped grounding.**
+   Before synthesizing a session recap for `[started_at, ended_at]`, the reducer joins
+   four cheap local sources inside that exact window: (a) active window/document context,
+   (b) sanitized clipboard deltas (sequence-number deduped, secret/blocklist filtered,
+   RAM-only), (c) read-only local browser visit history stripped of query strings and
+   credentials, and (d) local repository commits/dirty status and vault calendar entries.
+3. **First-class corroborated intent signals.**
+   Rather than storing only raw window titles or screen frames, the write-time pipeline
+   distills recurring work into typed signal nodes (`task`, `intent`, `problem`,
+   `decision`, `artifact`) persisted in the existing `graph_nodes`, `graph_edges`, and
+   `graph_edge_evidence` tables (section 6.1, section 11). Non-primary signals require a
+   multi-event corroboration floor (`>= 2` supporting observations) before promotion into
+   a recap, and recurring signals merge across sessions to preserve continuity across
+   interruptions.
+4. **Two-pass structured synthesis, empty-work suppression, and deterministic verification.**
+   Recap generation extracts structured fields first, aborts silently without writing a
+   card when all substantive work fields are empty, and feeds up to 15 relevant tags from
+   a persistent per-profile canonical tag registry so terminology stays consistent across
+   days. Before any card is saved, a deterministic verifier enforces groundings against
+   the window's fact sheet: unverified tags, fabricated file paths, already-resolved next
+   steps, and invented URLs are rejected or degraded (preserving only grounded hostnames).
+5. **Write-time retrieval hints instead of raw-frame vector bloat.**
+   Each saved recap card stores 3 to 5 concise, natural-language retrieval questions
+   ("hints") grounded strictly in the card's own title, goal, decisions, and next steps,
+   indexed in `chunks_fts` (and `vectors` `q8` on Tier 1+). Indexing cards, signals, and
+   hints instead of tens of thousands of raw screen frames delivers conversational recall
+   at roughly 1-2% of the storage and vector footprint.
+6. **Hardware-agnostic lazy models and zero idle background loops.**
+   Embedding and summarization models load strictly on demand and exit after idle timeout
+   (section 12). Local inference must never hard-block integrated GPUs or CPU-only Tier 1
+   hosts; it selects the runtime from measured memory headroom and never runs unindexed
+   periodic table scans or mandatory cloud broker reconnect loops.
