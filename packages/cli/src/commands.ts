@@ -9,7 +9,7 @@
 import { Buffer } from 'node:buffer';
 import { spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { lstatSync, readFileSync, readdirSync } from 'node:fs';
+import { lstatSync, readFileSync, readdirSync, realpathSync } from 'node:fs';
 import { join, resolve as resolvePath } from 'node:path';
 import process from 'node:process';
 import { setFlagsFromString } from 'node:v8';
@@ -126,6 +126,8 @@ export interface TestHooks {
    * whose message and `path` quote the marker path.
    */
   failInitMarkerWrite?: boolean;
+  /** P-5b (W5), inline only: crash point inside owned `.init-*` leftover cleanup. */
+  initCleanupCheckpoint?: (point: 'after-claim' | 'after-entry' | 'after-marker', staging: string) => void;
   /** `import`: the final index update throws an errno-style error whose message quotes every secret. */
   failFinalIndexUpdate?: boolean;
   /** `import`: Run B throws an errno-style error at its start (after any archive check, before it stores). */
@@ -407,14 +409,200 @@ function lineageKeyIdsOf(
   return [current, ...rest.filter(id => id !== current)];
 }
 
-/** Names in H that start with this make `init` refuse (its staging folders, a leftover, or a look-alike). */
+/** Names in H that start with this are init staging folders or look-alikes. */
 export const INIT_PREFIX = '.init-';
 /** The marker `init` writes first into every staging folder it creates (it names the folder as init's own). */
 export const INIT_MARKER = '.foundry-init-owner';
+const INIT_STAGE_NAME = /^\.init-[0-9a-f]{16}$/u;
+const INIT_MARKER_TEXT = 'foundry init staging folder\n';
 
-/** The exact marker content for the staging folder `name`: a fixed line and the folder's own random name. */
-export function initMarkerContent(name: string): string {
-  return `foundry init staging folder\n${name}\n`;
+/**
+ * The exact marker content for an init staging folder (W5, A-62): fixed text without the folder name, so
+ * claim-before-delete renaming remains valid if interrupted.
+ */
+export function initMarkerContent(_name?: string): string {
+  return INIT_MARKER_TEXT;
+}
+
+type InitInspectFs = Pick<typeof import('node:fs'), 'lstatSync' | 'readdirSync' | 'realpathSync'>;
+
+function sameRealPath(a: string, b: string): boolean {
+  return process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
+}
+
+function isAnchoredRealDir(parent: string, name: string, fs: InitInspectFs): string | undefined {
+  const folder = join(parent, name);
+  let stat;
+  try {
+    stat = fs.lstatSync(folder);
+  } catch {
+    return undefined;
+  }
+  if (stat.isSymbolicLink() || !stat.isDirectory()) return undefined;
+  try {
+    const realParent = fs.realpathSync.native(parent);
+    const realFolder = fs.realpathSync.native(folder);
+    if (!sameRealPath(realFolder, join(realParent, name))) return undefined;
+    return realFolder;
+  } catch {
+    return undefined;
+  }
+}
+
+/** True when `dir` itself (already verified anchored) and every descendant are real files/dirs with zero links. */
+function treeHasNoLinks(dir: string, realDir: string, fs: InitInspectFs): boolean {
+  let entries: string[];
+  try {
+    entries = fs.readdirSync(dir);
+  } catch {
+    return false;
+  }
+  for (const entry of entries) {
+    const child = join(dir, entry);
+    let stat;
+    try {
+      stat = fs.lstatSync(child);
+    } catch {
+      return false;
+    }
+    if (stat.isSymbolicLink()) return false;
+    if (stat.isDirectory()) {
+      let realChild: string;
+      try {
+        realChild = fs.realpathSync.native(child);
+        if (!sameRealPath(realChild, join(realDir, entry))) return false;
+      } catch {
+        return false;
+      }
+      if (!treeHasNoLinks(child, realChild, fs)) return false;
+    } else if (!stat.isFile()) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function matchesInitMarker(folder: string): boolean {
+  const current = Buffer.from(INIT_MARKER_TEXT, 'utf8');
+  const marker = readSmallRegularFile(join(folder, INIT_MARKER), current.length);
+  return typeof marker !== 'string' && marker.equals(current);
+}
+
+export interface InitLeftover {
+  name: string;
+  kind: 'empty' | 'marked';
+}
+
+const DEFAULT_INSPECT_FS: InitInspectFs = { lstatSync, readdirSync, realpathSync };
+
+/**
+ * Inspect a single `.init-*` entry in `home` for W5 recovery.
+ * Returns `{ name, kind }` ONLY when `name` matches `^\.init-[0-9a-f]{16}$`, is a real non-linked directory
+ * anchored directly under `home`, and is either empty or holds an exact regular `.foundry-init-owner` marker
+ * (fixed text without folder name; pre-P-5b leftovers with folder-name markers stay refused `NOT_EMPTY` for manual
+ * removal) with zero symlinks/junctions inside.
+ */
+export function inspectInitLeftover(
+  home: string,
+  name: string,
+  fs: InitInspectFs = DEFAULT_INSPECT_FS,
+): InitLeftover | undefined {
+  if (!INIT_STAGE_NAME.test(name)) return undefined;
+  const realFolder = isAnchoredRealDir(home, name, fs);
+  if (realFolder === undefined) return undefined;
+  const folder = join(home, name);
+  let entries: string[];
+  try {
+    entries = fs.readdirSync(folder);
+  } catch {
+    return undefined;
+  }
+  if (entries.length === 0) return { name, kind: 'empty' };
+  if (!matchesInitMarker(folder)) return undefined;
+  if (!treeHasNoLinks(folder, realFolder, fs)) return undefined;
+  return { name, kind: 'marked' };
+}
+
+/**
+ * Claim and remove a verified owned/empty `.init-<16hex>` leftover under `foundry.lock` (W5, A-62).
+ * Follows the same threat model and non-following `rmSync` rule as P-4b's `removeRestoreStage` (local processes under
+ * the user's own account are trusted; `foundry.lock` serializes concurrent Foundry commands; Node exposes no `unlinkat`
+ * dirfd API), plus re-verifies the claimed root's `(dev, ino)` identity and anchored realpath before every deletion.
+ */
+function removeClaimedInitLeftover(
+  home: string,
+  leftover: InitLeftover,
+  fs: typeof import('node:fs'),
+  hooks: TestHooks,
+): void {
+  const notEmptyLeftover = () => new CliError('NOT_EMPTY',
+    'the target folder holds a `.init-*` folder; if it is a leftover of an interrupted `foundry init`, delete it and try again');
+
+  // Re-verify no vault exists before claiming.
+  const namesBefore = fs.readdirSync(home);
+  if (namesBefore.some(n => n.toLowerCase() === 'vault')) {
+    throw new CliError('NOT_EMPTY', 'the target folder exists and is not empty; choose another folder with --vault');
+  }
+  // Claim before deleting: rename to a fresh `.init-<16hex>`. If rename fails, refuse and delete nothing.
+  const claimedName = `${INIT_PREFIX}${randomBytes(8).toString('hex')}`;
+  const source = join(home, leftover.name);
+  const claimed = join(home, claimedName);
+  try {
+    fs.renameSync(source, claimed);
+  } catch {
+    throw notEmptyLeftover();
+  }
+  hooks.initCleanupCheckpoint?.('after-claim', claimed);
+
+  // Re-check vault absence and verify the claimed root itself is still a real anchored directory under `home`.
+  if (fs.readdirSync(home).some(n => n.toLowerCase() === 'vault')) {
+    throw new CliError('NOT_EMPTY', 'the target folder exists and is not empty; choose another folder with --vault');
+  }
+  const claimedReal = isAnchoredRealDir(home, claimedName, fs);
+  if (claimedReal === undefined) throw notEmptyLeftover();
+  const claimedStat = fs.lstatSync(claimed, { bigint: true });
+  if (claimedStat.isSymbolicLink() || !claimedStat.isDirectory()) throw notEmptyLeftover();
+
+  const assertClaimedUnchanged = () => {
+    if (isAnchoredRealDir(home, claimedName, fs) === undefined) throw notEmptyLeftover();
+    const now = fs.lstatSync(claimed, { bigint: true });
+    if (now.isSymbolicLink() || !now.isDirectory()) throw notEmptyLeftover();
+    if (claimedStat.ino !== 0n && (now.dev !== claimedStat.dev || now.ino !== claimedStat.ino)) throw notEmptyLeftover();
+  };
+
+  if (leftover.kind === 'empty') {
+    const entries = fs.readdirSync(claimed);
+    if (entries.length !== 0) throw notEmptyLeftover();
+    assertClaimedUnchanged();
+    fs.rmdirSync(claimed);
+    return;
+  }
+
+  // Re-verify marker and symlink-free tree inside claimed folder before deleting any entry.
+  if (!matchesInitMarker(claimed) || !treeHasNoLinks(claimed, claimedReal, fs)) {
+    throw notEmptyLeftover();
+  }
+
+  const entries = fs.readdirSync(claimed).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  for (const entry of entries) {
+    if (entry === INIT_MARKER) continue;
+    assertClaimedUnchanged();
+    // Node `rmSync` unlinks symlinks rather than traversing them; root identity and link-free tree were verified above.
+    fs.rmSync(join(claimed, entry), { recursive: true });
+    hooks.initCleanupCheckpoint?.('after-entry', claimed);
+  }
+  assertClaimedUnchanged();
+  // Confirm no unexpected entries appeared before removing the marker and directory.
+  const remaining = fs.readdirSync(claimed);
+  if (remaining.length !== 1 || remaining[0] !== INIT_MARKER) throw notEmptyLeftover();
+  syncRestoreDirectory(fs, claimed);
+  const markerPath = join(claimed, INIT_MARKER);
+  const markerStat = fs.lstatSync(markerPath);
+  if (markerStat.isSymbolicLink() || !markerStat.isFile()) throw notEmptyLeftover();
+  fs.unlinkSync(markerPath);
+  hooks.initCleanupCheckpoint?.('after-marker', claimed);
+  assertClaimedUnchanged();
+  fs.rmdirSync(claimed);
 }
 
 /** TEST ONLY: the Node-style error of a failed staging-marker write; its message and `path` quote the marker path. */
@@ -464,6 +652,27 @@ async function init(ctx: Context): Promise<void> {
   const { createVault } = await import('vault');
   const { randomBytes } = await import('node:crypto');
   const fs = await import('node:fs');
+  // P-5b (W5, A-62): fail-closed re-check under the lock and remove a single verified owned/empty `.init-<16hex>` leftover.
+  withFixedFileErrors(() => {
+    const existing = fs.readdirSync(ctx.request.home);
+    const hasVault = existing.some(entry => entry.toLowerCase() === 'vault');
+    if (hasVault) {
+      throw new CliError('NOT_EMPTY', 'the target folder exists and is not empty; choose another folder with --vault');
+    }
+    const candidates = existing.filter(entry => entry.startsWith(INIT_PREFIX));
+    if (candidates.length > 1) {
+      throw new CliError('NOT_EMPTY',
+        'the target folder holds a `.init-*` folder; if it is a leftover of an interrupted `foundry init`, delete it and try again');
+    }
+    if (candidates.length === 1) {
+      const leftover = inspectInitLeftover(ctx.request.home, candidates[0]!, fs);
+      if (leftover === undefined) {
+        throw new CliError('NOT_EMPTY',
+          'the target folder holds a `.init-*` folder; if it is a leftover of an interrupted `foundry init`, delete it and try again');
+      }
+      removeClaimedInitLeftover(ctx.request.home, leftover, fs, ctx.hooks);
+    }
+  });
   const name = `${INIT_PREFIX}${randomBytes(8).toString('hex')}`;
   const staging = join(ctx.request.home, name);
   const marker = join(staging, INIT_MARKER);
@@ -498,10 +707,53 @@ async function init(ctx: Context): Promise<void> {
     ctx.io.err(`foundry: notice: the staging folder "${name}" stays in the Foundry folder; delete it\n`);
   }
   // Fixed text: never echo the home path (a secret may have been pasted into --vault or FOUNDRY_HOME).
+  // W4 (P-5b): reveal the recovery key ONLY after `H/vault` is published.
+  if (ctx.request.json) {
+    ctx.out({ ok: true, recoveryKey: identity.recoveryKey });
+    return;
+  }
   ctx.out('Created a new Foundry vault.\n\n'
     + 'RECOVERY KEY. Write this down now and keep it somewhere safe. It is shown only this once:\n\n'
     + `    ${identity.recoveryKey}\n\n`
     + 'You need the recovery key to set a new passphrase if you forget the current one.\n');
+}
+
+/**
+ * P-5b (W4, A-62): `foundry vault verify-recovery [--recovery-key-stdin] [--json]`.
+ * Strictly read-only, 0 KDF: verifies the recovery key opens the vault keyring, zeroes all key buffers in `finally`,
+ * and maps wrong/malformed keys to `RECOVERY_KEY_INVALID` while keeping missing/corrupt vault errors distinct.
+ */
+async function verifyRecovery(ctx: Context): Promise<void> {
+  const { compareKeyrings, createUnlockSession, decodeRecoveryKey, readVaultMetadata, VaultFormatError } = await import('vault');
+  const raw = asBuffer(ctx.request.secrets.recoveryKey);
+  const recoveryText = raw?.toString('utf8') ?? '';
+  // Validate vault metadata AND keyring structure BEFORE decoding the supplied recovery key, so a corrupt keyring
+  // is always reported as its distinct vault error even when combined with malformed recovery input (A-62).
+  const meta = withHomeSystemErrors(() => readVaultMetadata(ctx.paths.vault));
+  const keyringBytes = withFixedFileErrors(() => readFileSync(ctx.paths.keyring));
+  compareKeyrings(keyringBytes, keyringBytes, meta.vault_id);
+  let recoveryBytes: Buffer | undefined;
+  let session: UnlockSession | undefined;
+  try {
+    try {
+      recoveryBytes = decodeRecoveryKey(recoveryText);
+    } catch {
+      throw new CliError('RECOVERY_KEY_INVALID', 'the recovery key is invalid or does not match this vault', 2);
+    }
+    try {
+      session = createUnlockSession(keyringBytes, meta.vault_id, { recoveryKey: recoveryBytes });
+    } catch (error) {
+      if (error instanceof VaultFormatError && error.code === 'AUTH') {
+        throw new CliError('RECOVERY_KEY_INVALID', 'the recovery key is invalid or does not match this vault', 2);
+      }
+      throw error;
+    }
+  } finally {
+    recoveryBytes?.fill(0);
+    session?.dispose();
+  }
+  if (ctx.request.json) ctx.out({ ok: true });
+  else ctx.out('Recovery key OK.\n');
 }
 
 async function verify(ctx: Context): Promise<void> {
@@ -3441,6 +3693,7 @@ const BODIES: Readonly<Record<CommandName, (ctx: Context) => Promise<void>>> = {
   'import': importCommand,
   'search': search,
   'vault verify': verify,
+  'vault verify-recovery': verifyRecovery,
   'index rebuild': rebuild,
   'vault reset-passphrase': resetPassphraseCommand,
   'vault rekey': rekeyCommand,

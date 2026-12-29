@@ -83,6 +83,7 @@ test('commands, default timeouts, --timeout bounds and filters', () => {
     'collection prompt-policy': 120,
     'collection list': 120,
     'vault verify': 3600,
+    'vault verify-recovery': 120,
     'import': 21600,
     'index rebuild': 21600,
     // P-2a erase commands (A-48): an erasure ends with a full index rebuild.
@@ -114,6 +115,7 @@ test('commands, default timeouts, --timeout bounds and filters', () => {
     [['import', 'a.zip'], 'import'],
     [['search', 'q'], 'search'],
     [['vault', 'verify'], 'vault verify'],
+    [['vault', 'verify-recovery'], 'vault verify-recovery'],
     [['index', 'rebuild'], 'index rebuild'],
     [['vault', 'reset-passphrase'], 'vault reset-passphrase'],
     [['vault', 'rekey', '--all'], 'vault rekey'],
@@ -167,7 +169,7 @@ test('usage errors exit 1 and never quote argv text', () => {
   const cases = [
     [], ['frobnicate'], ['search'], ['import'], ['vault', 'verify', '--json', `--x${marker}`],
     ['search', 'q', '--limit', '0'], ['search', 'q', '--limit', '1001'], ['search', 'q', '--from', marker],
-    ['import', 'a', '--passphrase-stdin', '--recovery-key-stdin'], ['init', '--json'], ['vault', 'verify', '--timeout'],
+    ['import', 'a', '--passphrase-stdin', '--recovery-key-stdin'], ['vault', 'reset-passphrase', '--json'], ['vault', 'verify', '--timeout'],
     ['profile'], ['profile', 'add'], ['consent', 'record'], ['consent', 'record', 'partner'],
     ['collection', 'prompt-policy'], ['collection', 'prompt-policy', 'child/a/2024'],
     ['collection', 'prompt-policy', 'child/a/2024', '--child-prompts', marker],

@@ -96,7 +96,7 @@ describe('Wizard HTTP security & opener (W2, B1, B2)', () => {
       assert.equal(nullOrigin.status, 403);
 
       // Unknown paths 404
-      for (const [m, p] of [['GET', '/etc/passwd'], ['GET', '/?foo=bar'], ['POST', '/api/erase'], ['POST', '/api/step/2']]) {
+      for (const [m, p] of [['GET', '/etc/passwd'], ['GET', '/?foo=bar'], ['POST', '/api/erase'], ['POST', '/api/step/4']]) {
         const res = await rawHttp(port, {
           method: m, path: p, headers: { Host: host, Origin: origin, Cookie: cookie }, body: m === 'POST' ? PAGE : '',
         });

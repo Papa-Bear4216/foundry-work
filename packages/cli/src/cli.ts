@@ -44,9 +44,10 @@ import { HELP, isKeyed, isTool, parseCommandLine, TOOL_HELP } from './args.ts';
 import type { ParsedCommand } from './args.ts';
 import {
   COLLECTION_REKEY_FINISHED_GUIDANCE, executeCommand, homePaths, INIT_MARKER, initMarkerContent, INIT_PREFIX,
-  REKEY_POST_PUBLISH_GUIDANCE, checkRestoreHome, parseRestoreAnchor,
+  inspectInitLeftover, REKEY_POST_PUBLISH_GUIDANCE, checkRestoreHome, parseRestoreAnchor,
 } from './commands.ts';
 import type { CommandIo, CommandRequest, CommandSecrets, TestHooks } from './commands.ts';
+import { HOME_POINTER_ERROR_CODE, HOME_POINTER_ERROR_MESSAGE, HomePointerError, readHomePointer } from 'foundry-wizard/pointer';
 import { CliError, debugText, errorLine, mapError, usage } from './errors.ts';
 import { withFixedFileErrors } from './files.ts';
 import { acquireLock, LOCK_NAME, RECOVERY_NAME } from './lock.ts';
@@ -78,9 +79,24 @@ export interface RunOptions {
   testHooks?: TestHooks;
 }
 
-export function resolveHome(vault: string | undefined, env: Readonly<Record<string, string | undefined>>): string {
+export function resolveHome(
+  vault: string | undefined,
+  env: Readonly<Record<string, string | undefined>>,
+  platform: string = process.platform,
+): string {
+  if (vault !== undefined) return resolve(vault);
   const fromEnv = env.FOUNDRY_HOME;
-  return resolve(vault ?? (fromEnv ? fromEnv : join(homedir(), 'Foundry')));
+  if (fromEnv) return resolve(fromEnv);
+  try {
+    const pointed = readHomePointer(env, platform);
+    if (pointed !== undefined) return pointed;
+  } catch (error) {
+    if (error instanceof HomePointerError) {
+      throw new CliError(HOME_POINTER_ERROR_CODE, HOME_POINTER_ERROR_MESSAGE, 2);
+    }
+    throw error;
+  }
+  return resolve(join(homedir(), 'Foundry'));
 }
 
 function version(): string {
@@ -147,6 +163,11 @@ async function readSecrets(run: Run, fd: number, terminal: PromptIo, secrets: Co
     case 'init':
       secrets.newPassphrase = run.passphraseStdin ? await readOneSecret(fd, track) : await promptNew(terminal, trackPrompt);
       return undefined;
+    case 'vault verify-recovery':
+      secrets.recoveryKey = run.recoveryKeyStdin
+        ? await readOneSecret(fd, track)
+        : await promptHidden('Recovery key: ', terminal, trackPrompt);
+      return 'recovery';
     case 'vault reset-passphrase':
       if (run.recoveryKeyStdin && run.passphraseStdin) {
         [secrets.recoveryKey, secrets.newPassphrase] = await readTwoSecrets(fd, track);
@@ -202,9 +223,15 @@ function refuseTerminalStdin(run: Run, fd: number, isTerminal: (fd: number) => b
     + 'omit the flag to be prompted');
 }
 
-/** Names in H that do not make it "not empty" for `init`: the lock and its recovery file. Nothing else. */
-function ignoredByInit(name: string): boolean {
-  return name === LOCK_NAME || name === RECOVERY_NAME;
+/** Regular pre-init wizard files ignored by `init` at the home root (A-62: exact names, regular non-symlink only). */
+const PRE_INIT_FILES = new Set(['settings.json', 'wizard-state.json']);
+
+/** Names in H that do not make it "not empty" for `init`: lock, recovery, and regular pre-init wizard files. */
+function ignoredByInit(home: string, name: string): boolean {
+  if (name === LOCK_NAME || name === RECOVERY_NAME) return true;
+  if (!PRE_INIT_FILES.has(name)) return false;
+  const info = lstatOrNothing(join(home, name));
+  return info !== undefined && !info.isSymbolicLink() && info.isFile();
 }
 
 /** `lstat` that treats a missing path, or a home that is not a folder, as "nothing there". */
@@ -259,17 +286,25 @@ function checkHome(run: Run, home: string): void {
   if (run.command === 'init') {
     if (!existsSync(home)) return;
     const names = readdirSync(home).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-    // init never deletes a folder: any `.init-*` folder is refused. Only quote a generated hex staging folder whose
-    // ownership marker is a regular file with exact content; any other `.init-*` folder gets fixed text so a secret
-    // in a directory name (even a 16-hex one) is never echoed.
-    const leftover = names.find(name => name.startsWith(INIT_PREFIX) && lstatOrNothing(join(home, name))?.isDirectory());
-    if (leftover !== undefined) {
-      const detail = isOwnedInitStaging(home, leftover)
-        ? `the target folder holds the folder ${JSON.stringify(leftover)}; if it is a leftover of an interrupted \`foundry init\`, delete it and try again`
-        : 'the target folder holds a `.init-*` folder; if it is a leftover of an interrupted `foundry init`, delete it and try again';
-      throw new CliError('NOT_EMPTY', detail);
+    const hasVault = names.some(name => name.toLowerCase() === 'vault');
+    const initCandidates = names.filter(name => name.startsWith(INIT_PREFIX));
+    let recoverableInit: string | undefined;
+    if (initCandidates.length === 1 && !hasVault) {
+      const candidate = initCandidates[0]!;
+      const inspection = inspectInitLeftover(home, candidate);
+      if (inspection !== undefined) {
+        recoverableInit = candidate;
+      } else {
+        const detail = isOwnedInitStaging(home, candidate)
+          ? `the target folder holds the folder ${JSON.stringify(candidate)}; if it is a leftover of an interrupted \`foundry init\`, delete it and try again`
+          : 'the target folder holds a `.init-*` folder; if it is a leftover of an interrupted `foundry init`, delete it and try again';
+        throw new CliError('NOT_EMPTY', detail);
+      }
+    } else if (initCandidates.length > 0) {
+      throw new CliError('NOT_EMPTY',
+        'the target folder holds a `.init-*` folder; if it is a leftover of an interrupted `foundry init`, delete it and try again');
     }
-    if (names.some(name => !ignoredByInit(name))) {
+    if (names.some(name => name !== recoverableInit && !ignoredByInit(home, name))) {
       throw new CliError('NOT_EMPTY', 'the target folder exists and is not empty; choose another folder with --vault');
     }
     return;
@@ -426,7 +461,17 @@ export async function runCli(argv: readonly string[], options: RunOptions = {}):
     return 0;
   }
   // P-5 (A-59): no home preflight, lock, worker or secret.
-  if (parsed.kind === 'check') return runCheckCommand(parsed, resolveHome(parsed.vault, env), io, env);
+  if (parsed.kind === 'check') {
+    let checkHomeDir: string;
+    try {
+      checkHomeDir = resolveHome(parsed.vault, env);
+    } catch (error) {
+      const mapped = mapError(error);
+      io.err(errorLine(mapped));
+      return mapped.exit;
+    }
+    return runCheckCommand(parsed, checkHomeDir, io, env);
+  }
   if (parsed.kind === 'wizard') return runWizardCommand(parsed, io, env, options.handleSignals === true);
   const run = parsed;
   const stdinFd = options.stdinFd ?? 0;
@@ -437,7 +482,14 @@ export async function runCli(argv: readonly string[], options: RunOptions = {}):
     io.err(errorLine(mapped));
     return mapped.exit;
   }
-  const home = resolveHome(run.vault, env);
+  let home: string;
+  try {
+    home = resolveHome(run.vault, env);
+  } catch (error) {
+    const mapped = mapError(error);
+    io.err(errorLine(mapped));
+    return mapped.exit;
+  }
   const secrets: CommandSecrets = {};
   const handle: WorkerHandle = {};
   let lock: HeldLock | undefined;
@@ -541,10 +593,11 @@ export async function runCli(argv: readonly string[], options: RunOptions = {}):
     // (and so no stale-lock recovery). They read without coordination; their proof fails closed, so a status that
     // races a writer reports "not yet" (`rebuild-needed` or `recovery-needed`), never done.
     const readOnlyStatus = run.command === 'redact status' || run.command === 'erase status';
+    const lockFreeReadOnly = readOnlyStatus || run.command === 'vault verify-recovery';
     // R34-3: the supervisor (this thread) creates and owns status' temporary folder, outside the home only.
     if (readOnlyStatus) request.statusScratch = withFixedFileErrors(() => statusScratchOutside(home, folder => { scratch = folder; }));
     // A4: the drill takes the home lock itself, only after releasing its throwaway index writer.
-    if (!anchorOnly && !readOnlyStatus && run.command !== 'vault drill') {
+    if (!anchorOnly && !lockFreeReadOnly && run.command !== 'vault drill') {
       withFixedFileErrors(() => {
         if (run.command === 'init' || restoring) mkdirSync(home, { recursive: true, mode: 0o700 });
         lock = acquireLock(join(home, LOCK_NAME), run.command, io.err);

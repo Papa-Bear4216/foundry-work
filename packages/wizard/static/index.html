@@ -19,9 +19,9 @@
         <li><button type="button" data-step="1" aria-current="step">1. Check</button></li>
         <li><button type="button" data-step="2">2. Location</button></li>
         <li><button type="button" data-step="3">3. Lock</button></li>
-        <li><button type="button" data-step="4">4. Second copy</button></li>
-        <li><button type="button" data-step="5">5. People</button></li>
-        <li><button type="button" data-step="6">6. First import</button></li>
+        <li><button type="button" data-step="4" disabled>4. Second copy</button></li>
+        <li><button type="button" data-step="5" disabled>5. People</button></li>
+        <li><button type="button" data-step="6" disabled>6. First import</button></li>
       </ol>
     </nav>
 
@@ -34,8 +34,106 @@
       <dl id="check-result" hidden></dl>
     </section>
 
-    <section data-panel="2" hidden><h2>2. Location</h2><p>Not built yet. Use <code>foundry init</code> for now.</p></section>
-    <section data-panel="3" hidden><h2>3. Lock</h2><p>Not built yet. Use <code>foundry init</code> for now.</p></section>
+    <section id="step-2" data-panel="2" hidden>
+      <h2>2. Location</h2>
+      <p>Choose the local folder on this computer where Foundry stores your encrypted vault and index.</p>
+      <p id="location-override-note" hidden>A folder was set by <code>--vault</code> or <code>FOUNDRY_HOME</code>. This setup is locked to that folder and will not change your saved default pointer.</p>
+      <div id="pointer-invalid-box" class="callout" hidden>
+        <p id="pointer-invalid-text"></p>
+        <label id="pointer-replace-label" hidden>
+          <input type="checkbox" id="pointer-replace-check"> Replace the invalid home pointer file with this folder
+        </label>
+      </div>
+      <form id="location-form">
+        <label for="home-path">Foundry folder</label>
+        <input type="text" id="home-path" autocomplete="off" spellcheck="false">
+        <div id="cloud-warning-box" class="callout warning-box" hidden>
+          <p id="cloud-warning-text"></p>
+          <div class="actions">
+            <button type="button" id="cloud-choose-another">Choose another</button>
+            <button type="button" id="cloud-continue-anyway">Continue anyway</button>
+          </div>
+        </div>
+        <div class="actions">
+          <button type="submit" id="save-location">Save location</button>
+        </div>
+      </form>
+      <p id="location-status" role="status"></p>
+    </section>
+
+    <section id="step-3" data-panel="3" hidden>
+      <h2>3. Lock your vault</h2>
+      <p class="note">While this setup page is open, Foundry keeps your passphrase in memory so you only type it once; another program running under your account could read process memory while setup is open.</p>
+      <p id="lock-needs-step2" hidden>Finish Step 2 (Location) before creating or unlocking your vault.</p>
+
+      <div id="lock-create-box" hidden>
+        <form id="init-form">
+          <label for="init-pass">New passphrase</label>
+          <input type="password" id="init-pass" autocomplete="new-password">
+          <label for="init-pass-confirm">Repeat passphrase</label>
+          <input type="password" id="init-pass-confirm" autocomplete="new-password">
+          <div class="actions">
+            <button type="submit" id="init-submit">Create vault</button>
+          </div>
+        </form>
+      </div>
+
+      <div id="recovery-display-box" class="callout" hidden>
+        <h3>Save your recovery key now</h3>
+        <p><strong>Write this down by hand first</strong> and store it somewhere safe. It is shown only this once.</p>
+        <p class="warning">Avoid printing unless you trust the printer: print queues and shared printers can keep copies.</p>
+        <pre id="recovery-key-value"></pre>
+        <div class="actions">
+          <button type="button" id="recovery-written-btn">I wrote it down — check four groups</button>
+        </div>
+      </div>
+
+      <div id="recovery-groups-box" class="callout" hidden>
+        <h3>Confirm four groups from your recovery key</h3>
+        <p>Enter the four requested 4-character groups (groups are numbered 1 to 14 after the leading <code>1-</code>). Steps 4 to 6 stay locked until this check passes.</p>
+        <form id="groups-form">
+          <div id="groups-inputs"></div>
+          <div class="actions">
+            <button type="submit" id="groups-submit">Confirm recovery key</button>
+          </div>
+        </form>
+      </div>
+
+      <div id="recovery-restart-box" class="callout" hidden>
+        <h3>Confirm your recovery key to unlock Steps 4 to 6</h3>
+        <p>Your vault already exists, but the recovery key check has not passed yet. Enter your full recovery key (starting with <code>1-</code>) to confirm you have it.</p>
+        <form id="verify-recovery-form">
+          <label for="full-recovery-key">Full recovery key</label>
+          <input type="text" id="full-recovery-key" autocomplete="off" spellcheck="false">
+          <div class="actions">
+            <button type="submit" id="verify-recovery-submit">Verify recovery key</button>
+          </div>
+        </form>
+
+        <details id="lost-key-details">
+          <summary>Lost your recovery key?</summary>
+          <p>The only way to issue a new recovery key is rotating all vault keys (<code>foundry vault rekey --all</code>). Enter your current passphrase and choose a new passphrase.</p>
+          <form id="rekey-form">
+            <label for="rekey-current">Current passphrase</label>
+            <input type="password" id="rekey-current" autocomplete="current-password">
+            <label for="rekey-new">New passphrase</label>
+            <input type="password" id="rekey-new" autocomplete="new-password">
+            <label for="rekey-new-confirm">Repeat new passphrase</label>
+            <input type="password" id="rekey-new-confirm" autocomplete="new-password">
+            <div class="actions">
+              <button type="submit" id="rekey-submit">Rotate keys and create new recovery key</button>
+            </div>
+          </form>
+        </details>
+      </div>
+
+      <div id="lock-done-box" hidden>
+        <p>Your vault is created and your recovery key is confirmed. Steps 4 to 6 are unlocked.</p>
+      </div>
+
+      <p id="lock-status" role="status"></p>
+    </section>
+
     <section data-panel="4" hidden><h2>4. Second copy</h2><p>Not built yet. Use <code>foundry vault copy init</code> for now.</p></section>
     <section data-panel="5" hidden><h2>5. People</h2><p>Not built yet. Use <code>foundry profile add</code> for now.</p></section>
     <section data-panel="6" hidden><h2>6. First import</h2><p>Not built yet. Use <code>foundry import</code> for now.</p></section>
