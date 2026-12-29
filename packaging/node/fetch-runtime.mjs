@@ -5,7 +5,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import process from 'node:process';
@@ -49,13 +49,27 @@ export function verifyWindowsAuthenticode(binaryPath, expectedSubject = 'OpenJS 
   return out.trim();
 }
 
+function resolveFixedSystemBinary(name) {
+  const candidates = process.platform === 'win32'
+    ? [join(process.env.SystemRoot || 'C:\\Windows', 'System32', `${name}.exe`)]
+    : [`/usr/bin/${name}`, `/bin/${name}`, `/usr/local/bin/${name}`];
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) return candidate;
+  }
+  throw new Error(`Required system binary not found in fixed system directories: ${name}`);
+}
+
 function parseShasums(text) {
   const map = new Map();
   for (const rawLine of text.split(/\r?\n/u)) {
     const line = rawLine.trim();
-    if (!line) continue;
-    const match = /^([0-9a-f]{64})\s+\*?(.+)$/iu.exec(line);
-    if (match) map.set(match[2], match[1].toLowerCase());
+    if (line.length < 66) continue;
+    const hash = line.slice(0, 64);
+    if (!/^[0-9a-f]{64}$/iu.test(hash)) continue;
+    if (line[64] !== ' ' && line[64] !== '\t') continue;
+    let filePart = line.slice(65).trimStart();
+    if (filePart.startsWith('*')) filePart = filePart.slice(1);
+    if (filePart.length > 0) map.set(filePart, hash.toLowerCase());
   }
   return map;
 }
@@ -88,13 +102,13 @@ function extractEntryFromArchive(archivePath, target, entryPath, outFile) {
       });
       return;
     }
-    const bytes = execFileSync('unzip', ['-p', archivePath, entryPath], { maxBuffer: 256 * 1024 * 1024 });
+    const bytes = execFileSync(resolveFixedSystemBinary('unzip'), ['-p', archivePath, entryPath], { maxBuffer: 256 * 1024 * 1024 });
     writeFileSync(outFile, bytes);
     return;
   }
   const stage = mkdtempSync(join(tmpdir(), 'foundry-node-extract-'));
   try {
-    execFileSync('tar', ['-xJf', archivePath, '-C', stage, entryPath], { windowsHide: true });
+    execFileSync(resolveFixedSystemBinary('tar'), ['-xJf', archivePath, '-C', stage, entryPath], { windowsHide: true });
     copyFileSync(join(stage, ...entryPath.split('/')), outFile);
   } finally {
     rmSync(stage, { recursive: true, force: true });
@@ -160,6 +174,10 @@ async function main() {
 
       extractEntryFromArchive(archivePath, opts.target, spec.binaryPathInArchive, outBin);
       extractEntryFromArchive(archivePath, opts.target, spec.licensePathInArchive, outLicense);
+      if (spec.licenseSha256) {
+        const licHash = sha256File(outLicense);
+        assert.equal(licHash, spec.licenseSha256, `Extracted Node LICENSE SHA-256 mismatch for ${opts.target}`);
+      }
     } finally {
       rmSync(work, { recursive: true, force: true });
     }

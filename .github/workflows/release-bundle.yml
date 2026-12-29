@@ -129,7 +129,7 @@ jobs:
           version='8.28.0'
           asset="gitleaks_${version}_linux_x64.tar.gz"
           sha256='a65b5253807a68ac0cafa4414031fd740aeb55f54fb7e55f386acb52e6a840eb'
-          curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v${version}/${asset}" -o "$RUNNER_TEMP/$asset"
+          curl -fsSL --proto '=https' --tlsv1.2 "https://github.com/gitleaks/gitleaks/releases/download/v${version}/${asset}" -o "$RUNNER_TEMP/$asset"
           echo "${sha256}  $RUNNER_TEMP/$asset" | sha256sum -c -
           mkdir -p "$RUNNER_TEMP/gitleaks"
           tar -xzf "$RUNNER_TEMP/$asset" -C "$RUNNER_TEMP/gitleaks" gitleaks

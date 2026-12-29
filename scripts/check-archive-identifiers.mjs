@@ -68,28 +68,33 @@ function isSafeArchiveEntryPath(entryName) {
   return true;
 }
 
+function scanNulTerminatedAsciiStrings(text, encoding, align, width, archiveLabel, entryName, errors) {
+  let runStart = -1;
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code >= 0x20 && code <= 0x7e) {
+      if (runStart < 0) runStart = i;
+    } else {
+      if (code === 0 && runStart >= 0 && i - runStart >= 8) {
+        const str = text.slice(runStart, i);
+        for (const hit of matchIdentifiers(str)) {
+          const byteOffset = align + (runStart + hit.offset) * width;
+          errors.push(`${archiveLabel}:${entryName}: identifier rule '${hit.label}' matched (${encoding} offset ${byteOffset})`);
+        }
+      }
+      runStart = -1;
+    }
+  }
+}
+
 function scanAddonBytes(archiveLabel, entryName, bytes, errors) {
   // Scan NUL-terminated printable C/C++ strings (>= 8 ASCII chars) in UTF-8 and both UTF-16LE alignments
   // so real embedded identifiers (emails, hostnames, private IPs, user paths) are caught without false
   // positives on random x86-64 machine-code opcodes. Redact output: file, rule, and byte offset only.
-  const utf8View = bytes.toString('latin1');
-  for (const match of utf8View.matchAll(/[\x20-\x7e]{8,}\x00/gu)) {
-    const str = match[0].slice(0, -1);
-    for (const hit of matchIdentifiers(str)) {
-      const byteOffset = match.index + hit.offset;
-      errors.push(`${archiveLabel}:${entryName}: identifier rule '${hit.label}' matched (utf8 offset ${byteOffset})`);
-    }
-  }
+  scanNulTerminatedAsciiStrings(bytes.toString('latin1'), 'utf8', 0, 1, archiveLabel, entryName, errors);
   for (const align of [0, 1]) {
     const slice = bytes.subarray(align, align + ((bytes.length - align) & ~1));
-    const u16 = slice.toString('utf16le');
-    for (const match of u16.matchAll(/[\x20-\x7e]{8,}\x00/gu)) {
-      const str = match[0].slice(0, -1);
-      for (const hit of matchIdentifiers(str)) {
-        const byteOffset = align + (match.index + hit.offset) * 2;
-        errors.push(`${archiveLabel}:${entryName}: identifier rule '${hit.label}' matched (utf16le-${align} offset ${byteOffset})`);
-      }
-    }
+    scanNulTerminatedAsciiStrings(slice.toString('utf16le'), `utf16le-${align}`, align, 2, archiveLabel, entryName, errors);
   }
   // Always run packaging/npm/scan-paths.mjs across all bytes (UTF-8/latin1 + both UTF-16LE alignments) for PDB/build paths.
   const tmp = mkdtempSync(join(tmpdir(), 'foundry-addon-scan-'));
@@ -147,7 +152,9 @@ function scanSingleArchive(archivePath, archiveName, pin, errors, logs) {
     return;
   }
   const expectedNodeEntry = `${expectedRoot}/runtime/${expectedTarget === 'win32-x64' ? 'node.exe' : 'node'}`;
+  const expectedNodeLicenseEntry = `${expectedRoot}/runtime/LICENSE`;
   const expectedAddonEntry = `${expectedRoot}/app/node_modules/better-sqlite3-multiple-ciphers/prebuilds/${expectedTarget}.node`;
+  const errorsBeforeArchive = errors.length;
 
   let inspected;
   try {
@@ -238,6 +245,17 @@ function scanSingleArchive(archivePath, archiveName, pin, errors, logs) {
         continue;
       }
 
+      // Check exact platform-bound runtime/LICENSE against pinned upstream SHA-256 (Node's LICENSE lists upstream
+      // open-source copyright holder emails). Any modified byte falls through to full identifier scanning.
+      if (entry.name === expectedNodeLicenseEntry) {
+        const expectedLicSha = pin.platforms[expectedTarget]?.licenseSha256;
+        const actualLicSha = sha256Bytes(entry.data);
+        if (expectedLicSha && actualLicSha === expectedLicSha) {
+          logs.push(`EXEMPT: official Node LICENSE, hash verified, upstream copyright emails not scanned (${archiveName}:${entry.name})`);
+          continue;
+        }
+      }
+
       // Restrict native-addon scanning exemption strictly to the exact allowlisted SQLCipher prebuild path.
       if (entry.name === expectedAddonEntry) {
         scanAddonBytes(archiveName, entry.name, entry.data, errors);
@@ -260,7 +278,7 @@ function scanSingleArchive(archivePath, archiveName, pin, errors, logs) {
       errors.push(`${archiveName}: expected verified official Node binary at runtime/node[.exe] was not present`);
     }
 
-    if (errors.length === 0) {
+    if (errors.length === errorsBeforeArchive) {
       runCheckIdentifiersDir(extractDir, archiveName, errors);
     }
   } finally {
@@ -374,23 +392,25 @@ export function runSelfTest() {
   try {
     const fakeNodeBytes = Buffer.from('\x7fELF-fake-node-binary-for-selftest-only', 'latin1');
     const fakeNodeSha = sha256Bytes(fakeNodeBytes);
-    const syntheticPin = {
-      version: '24.22.3',
-      platforms: {
-        'linux-x64': { binarySha256: fakeNodeSha },
-        'win32-x64': { binarySha256: fakeNodeSha },
-      },
-    };
-    const baseName = 'foundry-0.1.0-linux-x64';
-    const cleanAddon = Buffer.from('ELF-clean-addon-binary-payload-without-paths', 'utf8');
-    // Construct synthetic test tokens dynamically so the source file itself passes check:identifiers.
     const fakeEmail = ['person', '@', 'example.org'].join('');
     const fakeLocalHost = ['workstation', '.local'].join('');
     const fakePosixHome = ['/', 'home', '/builder/src/addon.cc'].join('');
     const fakeWinHome = ['C:\\', 'Users', '\\builder\\addon.pdb'].join('');
+    const fakeNodeLicense = Buffer.from(`Official Node License\nUpstream copyright: ${fakeEmail}\n`, 'utf8');
+    const fakeNodeLicenseSha = sha256Bytes(fakeNodeLicense);
+    const syntheticPin = {
+      version: '24.22.3',
+      platforms: {
+        'linux-x64': { binarySha256: fakeNodeSha, licenseSha256: fakeNodeLicenseSha },
+        'win32-x64': { binarySha256: fakeNodeSha, licenseSha256: fakeNodeLicenseSha },
+      },
+    };
+    const baseName = 'foundry-0.1.0-linux-x64';
+    const cleanAddon = Buffer.from('ELF-clean-addon-binary-payload-without-paths', 'utf8');
     const baseEntries = () => [
       { name: `${baseName}/foundry`, data: Buffer.from('#!/bin/sh\necho ok\n', 'utf8'), mode: 0o755 },
       { name: `${baseName}/runtime/node`, data: Buffer.from(fakeNodeBytes), mode: 0o755 },
+      { name: `${baseName}/runtime/LICENSE`, data: Buffer.from(fakeNodeLicense), mode: 0o644 },
       { name: `${baseName}/app/node_modules/better-sqlite3-multiple-ciphers/prebuilds/linux-x64.node`, data: Buffer.from(cleanAddon), mode: 0o644 },
       { name: `${baseName}/LICENSE`, data: Buffer.from('MIT License\n', 'utf8'), mode: 0o644 },
     ];
@@ -456,6 +476,12 @@ export function runSelfTest() {
       e.name.endsWith('/runtime/node') ? { ...e, data: mutatedNode } : e,
     );
     runCase('altered-node-byte', packTarGz(nodeBad), false);
+
+    // 5b. Altered 1 byte in runtime/LICENSE (breaks pinned hash -> falls through to email scan) -> MUST FAIL.
+    const licBad = baseEntries().map(e =>
+      e.name.endsWith('/runtime/LICENSE') ? { ...e, data: Buffer.concat([fakeNodeLicense, Buffer.from('x', 'utf8')]) } : e,
+    );
+    runCase('altered-node-license', packTarGz(licBad), false);
 
     // 6. Clean ZIP with exact Node binary also passes; nested archive fails.
     const zipCleanDir = join(work, 'zip-clean');

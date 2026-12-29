@@ -186,11 +186,15 @@ export function inspectTarGz(gzBuf) {
       continue;
     }
     if (typeflag === 'L') {
-      pendingLongName = data.toString('utf8').replace(/\0+$/u, '');
+      let s = data.toString('utf8');
+      while (s.endsWith('\0')) s = s.slice(0, -1);
+      pendingLongName = s;
       continue;
     }
     if (typeflag === 'K') {
-      pendingLongLink = data.toString('utf8').replace(/\0+$/u, '');
+      let s = data.toString('utf8');
+      while (s.endsWith('\0')) s = s.slice(0, -1);
+      pendingLongLink = s;
       continue;
     }
 
