@@ -736,3 +736,31 @@ test('A-51, AR2-F6: a real order violation raised from the stderr callback durin
   assert.equal(existsSync(join(home, 'foundry.lock.recover')), false, 'no recovery file is left');
   assert.deepEqual(heldLockNames(), []);
 });
+
+test('A-66: foundry init refuses a vault inside the per-user Foundry install root', async t => {
+  const dir = scratch(t);
+  const env = process.platform === 'win32'
+    ? cleanEnv({ LOCALAPPDATA: dir })
+    : cleanEnv({ XDG_DATA_HOME: dir });
+  const installRoot = process.platform === 'win32'
+    ? join(dir, 'Programs', 'Foundry')
+    : join(dir, 'foundry-app');
+  const insideVault = join(installRoot, 'my-vault');
+  const fd = stdinFile(dir, 'pass-1234\npass-1234\n');
+  let stderr = '';
+  let code;
+  try {
+    code = await runCli(['init', '--vault', insideVault, '--passphrase-stdin'], {
+      inline: true,
+      stdinFd: fd,
+      env,
+      stdout: () => {},
+      stderr: text => { stderr += text; },
+    });
+  } finally {
+    closeSync(fd);
+  }
+  assert.equal(code, 2);
+  assert.match(stderr, /\[TARGET_UNSUITABLE\]/u);
+  assert.equal(existsSync(insideVault), false, 'install-root refusal must happen before creating any folder');
+});

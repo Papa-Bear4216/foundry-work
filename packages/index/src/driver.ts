@@ -103,6 +103,50 @@ function openCipher(path: string, key: Uint8Array | undefined, create: boolean, 
   }
 }
 
+/**
+ * A-66 §4: verify that the native SQLCipher addon loads for this Node runtime and exposes SQLCipher, FTS5, and R-tree,
+ * without creating any file on disk. Throws `IndexError('ADDON' | 'EXTENSION')` on failure.
+ */
+export function verifySqlCipherAddon(): void {
+  let Database: Addon;
+  try {
+    Database = require('better-sqlite3-multiple-ciphers') as Addon;
+  } catch {
+    throw new IndexError('ADDON', 'SQLCipher adapter could not load for this Node runtime.');
+  }
+  let db: NativeDriver;
+  try {
+    db = new Database(':memory:', { fileMustExist: false, timeout });
+  } catch (error) {
+    const code = (error as { code?: unknown })?.code;
+    if (code === 'ERR_DLOPEN_FAILED' || code === 'MODULE_NOT_FOUND') {
+      throw new IndexError('ADDON', 'SQLCipher native addon could not load for this Node runtime.');
+    }
+    throw new IndexError('ADDON', 'SQLCipher native addon could not initialize.');
+  }
+  try {
+    db.pragma("cipher = 'sqlcipher'", { simple: true });
+    const activeCipher = String(db.pragma('cipher', { simple: true }));
+    if (activeCipher !== 'sqlcipher') {
+      throw new IndexError('EXTENSION', 'SQLCipher cipher mode is unavailable.');
+    }
+    const version = db.prepare('SELECT sqlite3mc_version() AS v').get()?.v;
+    if (typeof version !== 'string' || version.length === 0) {
+      throw new IndexError('EXTENSION', 'SQLCipher cipher extension is unavailable.');
+    }
+    const fts = db.prepare("SELECT sqlite_compileoption_used('ENABLE_FTS5') AS ok").get()?.ok;
+    const rtree = db.prepare("SELECT sqlite_compileoption_used('ENABLE_RTREE') AS ok").get()?.ok;
+    if (fts !== 1 || rtree !== 1) {
+      throw new IndexError('EXTENSION', 'SQLCipher addon is missing required FTS5 or R-tree extensions.');
+    }
+  } catch (error) {
+    if (error instanceof IndexError) throw error;
+    throw new IndexError('EXTENSION', 'SQLCipher addon extension probe failed.');
+  } finally {
+    db.close();
+  }
+}
+
 /** The disk check must affirm encryption for the volume containing this path. */
 export function assertIndexPolicy(path: string, policy: IndexPolicy): void {
   if (policy.adapter !== undefined && policy.adapter !== 'sqlcipher' && policy.adapter !== 'plain') {

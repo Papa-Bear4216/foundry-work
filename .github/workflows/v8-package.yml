@@ -4,6 +4,16 @@ on:
     branches: [pkg/v-8, main]
     paths: ['packaging/npm/**', '.github/workflows/v8-package.yml', 'packages/**', 'package.json', 'package-lock.json']
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      skip_package:
+        type: boolean
+        required: false
+        default: false
+      attest_native:
+        type: boolean
+        required: false
+        default: true
 
 permissions:
   contents: read
@@ -47,7 +57,8 @@ jobs:
         run: node packaging/npm/scan-paths.mjs native/${{ matrix.target }}.node
       - shell: bash
         run: sha256sum native/*.node
-      - uses: actions/attest@v4
+      - if: ${{ github.event_name != 'workflow_call' || inputs.attest_native }}
+        uses: actions/attest@v4
         with:
           subject-path: native/*.node
       - uses: actions/upload-artifact@v4
@@ -58,6 +69,7 @@ jobs:
           retention-days: 7
 
   package:
+    if: ${{ !inputs.skip_package }}
     needs: native
     strategy:
       fail-fast: false

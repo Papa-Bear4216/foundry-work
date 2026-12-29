@@ -36,7 +36,7 @@ import type { Buffer } from 'node:buffer';
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
 import type { Stats } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { isAbsolute, join, relative, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import process from 'node:process';
 import { isatty } from 'node:tty';
 import { Worker } from 'node:worker_threads';
@@ -303,10 +303,81 @@ function isOwnedInitStaging(home: string, name: string): boolean {
   }
 }
 
+/** A-66 §4: canonicalize a possibly non-existent path by resolving its nearest existing ancestor (fail-closed on errors). */
+function canonicalizePath(targetPath: string, failClosed = true): string {
+  const abs = resolve(targetPath);
+  const parts: string[] = [];
+  let cur = abs;
+  while (!existsSync(cur)) {
+    const parent = dirname(cur);
+    if (parent === cur) return abs;
+    parts.unshift(basename(cur));
+    cur = parent;
+  }
+  try {
+    const real = realpathSync(cur);
+    return parts.length === 0 ? real : join(real, ...parts);
+  } catch {
+    if (failClosed) {
+      throw new CliError('TARGET_UNSUITABLE', 'the vault folder location could not be verified; choose another folder with --vault');
+    }
+    return abs;
+  }
+}
+
+function isSameOrInside(parent: string, candidate: string): boolean {
+  const p = process.platform === 'win32' ? parent.toLowerCase() : parent;
+  const c = process.platform === 'win32' ? candidate.toLowerCase() : candidate;
+  const rel = relative(p, c);
+  if (rel === '') return true;
+  if (rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return false;
+  return true;
+}
+
+/** A-66 §4: known per-user Foundry install roots (plus active bundle root when running bundled). */
+function foundryInstallRoots(env: Record<string, string | undefined> = process.env): string[] {
+  const roots: string[] = [];
+  if (process.platform === 'win32') {
+    const localAppData = env.LOCALAPPDATA && isAbsolute(env.LOCALAPPDATA)
+      ? env.LOCALAPPDATA
+      : join(homedir(), 'AppData', 'Local');
+    roots.push(join(localAppData, 'Programs', 'Foundry'));
+  } else {
+    const xdgData = env.XDG_DATA_HOME && env.XDG_DATA_HOME.startsWith('/')
+      ? env.XDG_DATA_HOME
+      : join(homedir(), '.local', 'share');
+    roots.push(join(xdgData, 'foundry-app'));
+  }
+  // If running from a bundled runtime `<installRoot>/versions/<ver>/runtime/node[.exe]`, also guard that root.
+  const runtimeDir = dirname(resolve(process.execPath));
+  if (basename(runtimeDir).toLowerCase() === 'runtime') {
+    const versionDir = dirname(runtimeDir);
+    const versionsDir = dirname(versionDir);
+    if (basename(versionsDir).toLowerCase() === 'versions') {
+      roots.push(dirname(versionsDir));
+    }
+  }
+  return roots;
+}
+
+function refuseInsideInstallRoot(home: string, env: Record<string, string | undefined>): void {
+  const canonicalHome = canonicalizePath(home, true);
+  for (const root of foundryInstallRoots(env)) {
+    const canonicalRoot = canonicalizePath(root, false);
+    if (isSameOrInside(canonicalRoot, canonicalHome)) {
+      throw new CliError(
+        'TARGET_UNSUITABLE',
+        'the vault folder cannot be inside the Foundry install directory; choose another folder with --vault',
+      );
+    }
+  }
+}
+
 /** Home-folder preflight. A file-system error becomes fixed text with its code (the caller wraps it). */
-function checkHome(run: Run, home: string): void {
+function checkHome(run: Run, home: string, env: Record<string, string | undefined>): void {
   refuseLinkedFolders(home);
   if (run.command === 'init') {
+    refuseInsideInstallRoot(home, env);
     if (!existsSync(home)) return;
     const names = readdirSync(home).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
     const hasVault = names.some(name => name.toLowerCase() === 'vault');
@@ -598,11 +669,12 @@ export async function runCli(argv: readonly string[], options: RunOptions = {}):
       const { insideCopy } = await import('vault');
       if (finished) return 2;
       withFixedFileErrors(() => {
+        refuseInsideInstallRoot(home, env);
         checkRestoreHome(home, false); // A prior restore's lock may precede any staging; acquireLock arbitrates it below.
         if (!lstatOrNothing(run.target!)?.isDirectory()) throw new CliError('NOT_A_COPY', 'the source is not a second-copy folder');
         if (insideCopy(run.target!, home)) throw new CliError('INSIDE_COPY', 'the staging home must be outside the copy');
       });
-    } else if (!anchorOnly) withFixedFileErrors(() => checkHome(run, home));
+    } else if (!anchorOnly) withFixedFileErrors(() => checkHome(run, home, env));
     // P-2d fix r1 (M7): the keyring export's output checks run here too, so a bad destination is refused before any
     // credential is read.
     const keyringExport = run.command === 'vault export-iso' && run.includeKeyring === true;
@@ -626,8 +698,10 @@ export async function runCli(argv: readonly string[], options: RunOptions = {}):
       withFixedFileErrors(() => {
         if (run.command === 'init' || restoring) mkdirSync(home, { recursive: true, mode: 0o700 });
         lock = acquireLock(join(home, LOCK_NAME), run.command, io.err);
-        if (restoring) checkRestoreHome(home, true);
-        else checkHome(run, home); // again under the lock
+        if (restoring) {
+          refuseInsideInstallRoot(home, env);
+          checkRestoreHome(home, true);
+        } else checkHome(run, home, env); // again under the lock
       });
     }
     const stdinFields: StdinFields = {};

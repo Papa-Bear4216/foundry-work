@@ -1,0 +1,244 @@
+name: Release bundle (P-6)
+
+# Triggers: pull_request, push to main, workflow_dispatch.
+# No tag trigger and no GitHub Release creation before P-8 (A-66 §5).
+on:
+  pull_request:
+    paths:
+      - 'packaging/**'
+      - 'packages/**'
+      - 'scripts/**'
+      - 'docs/LIMITS.md'
+      - 'docs/USER_GUIDE.md'
+      - 'LICENSE'
+      - 'THIRD_PARTY_NOTICES'
+      - 'package.json'
+      - 'package-lock.json'
+      - '.github/workflows/release-bundle.yml'
+      - '.github/workflows/v8-package.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'packaging/**'
+      - 'packages/**'
+      - 'scripts/**'
+      - 'docs/LIMITS.md'
+      - 'docs/USER_GUIDE.md'
+      - 'LICENSE'
+      - 'THIRD_PARTY_NOTICES'
+      - 'package.json'
+      - 'package-lock.json'
+      - '.github/workflows/release-bundle.yml'
+      - '.github/workflows/v8-package.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CANDIDATE_VERSION: '0.1.0-rc.1'
+
+jobs:
+  # Reuse v8-package.yml via workflow_call so the SQLCipher native addon is never compiled twice (A-66 §1, §5).
+  native:
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    uses: ./.github/workflows/v8-package.yml
+    with:
+      skip_package: true
+      attest_native: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
+
+  bundle:
+    needs: native
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2025
+            target: win32-x64
+            node_bin: node.exe
+          - os: ubuntu-22.04
+            target: linux-x64
+            node_bin: node
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+      attestations: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: package.json
+          package-manager-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: native-${{ matrix.target }}
+          path: native
+      - name: Verify native addon attestation on trusted main builds
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh attestation verify "native/${{ matrix.target }}.node" -R "$GITHUB_REPOSITORY" --source-digest "$GITHUB_SHA" --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/v8-package.yml"
+      - name: Install workspace and build CLI
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          npm run build --workspace foundry-cli
+      - name: Fetch and verify pinned Node runtime
+        run: node packaging/node/fetch-runtime.mjs --target ${{ matrix.target }} --out "$RUNNER_TEMP/node-runtime"
+        shell: bash
+      - name: Build deterministic release bundle and stamp local installer
+        shell: bash
+        run: |
+          node packaging/bundle/build-bundle.mjs \
+            --target "${{ matrix.target }}" \
+            --version "$CANDIDATE_VERSION" \
+            --node-binary "$RUNNER_TEMP/node-runtime/${{ matrix.node_bin }}" \
+            --node-license "$RUNNER_TEMP/node-runtime/LICENSE" \
+            --addon "native/${{ matrix.target }}.node" \
+            --out-dir "dist-bundle-${{ matrix.target }}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bundle-${{ matrix.target }}
+          path: dist-bundle-${{ matrix.target }}/*
+          if-no-files-found: error
+          retention-days: 7
+
+  scan:
+    needs: bundle
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: package.json
+          package-manager-cache: false
+      - name: Install pinned Gitleaks
+        shell: bash
+        run: |
+          set -euo pipefail
+          version='8.28.0'
+          asset="gitleaks_${version}_linux_x64.tar.gz"
+          sha256='a65b5253807a68ac0cafa4414031fd740aeb55f54fb7e55f386acb52e6a840eb'
+          curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v${version}/${asset}" -o "$RUNNER_TEMP/$asset"
+          echo "${sha256}  $RUNNER_TEMP/$asset" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/gitleaks"
+          tar -xzf "$RUNNER_TEMP/$asset" -C "$RUNNER_TEMP/gitleaks" gitleaks
+          echo "$RUNNER_TEMP/gitleaks" >> "$GITHUB_PATH"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: bundle-win32-x64
+          path: assets-win
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: bundle-linux-x64
+          path: assets-linux
+      - name: Merge assets and combined SHA256SUMS
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p assets
+          cp "assets-win/foundry-${CANDIDATE_VERSION}-win32-x64.zip" assets-win/install.ps1 assets/
+          cp "assets-linux/foundry-${CANDIDATE_VERSION}-linux-x64.tar.gz" assets-linux/install.sh assets/
+          (cd assets && sha256sum "foundry-${CANDIDATE_VERSION}-linux-x64.tar.gz" "foundry-${CANDIDATE_VERSION}-win32-x64.zip" install.ps1 install.sh) > assets/SHA256SUMS
+      - name: Archive scanner self-test
+        run: node scripts/check-archive-identifiers.mjs --self-test
+      - name: Scan every release archive and loose asset
+        run: |
+          node scripts/check-archive-identifiers.mjs \
+            --dir assets \
+            --expected "foundry-${CANDIDATE_VERSION}-linux-x64.tar.gz,foundry-${CANDIDATE_VERSION}-win32-x64.zip,install.ps1,install.sh,SHA256SUMS"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-assets-scanned
+          path: assets/*
+          if-no-files-found: error
+          retention-days: 7
+
+  test:
+    needs: scan
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2025
+            target: win32-x64
+          - os: ubuntu-22.04
+            target: linux-x64
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: package.json
+          package-manager-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-assets-scanned
+          path: assets
+      - name: Verify SHA256SUMS before testing exact uploaded bytes
+        shell: bash
+        run: (cd assets && sha256sum -c SHA256SUMS)
+      - name: Test Linux installer as a fresh non-root user with a clean environment
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo useradd -m -s /bin/sh foundrytest
+          work="/tmp/foundry-ci-test"
+          mkdir -p "$work"
+          cp -r assets "$work/assets"
+          cp -r packaging "$work/packaging"
+          sudo chown -R foundrytest:foundrytest "$work"
+          node_bin="$(command -v node)"
+          test_home="$(getent passwd foundrytest | cut -d: -f6)"
+          sudo -u foundrytest env -i HOME="$test_home" PATH=/usr/local/bin:/usr/bin:/bin \
+            "$node_bin" "$work/packaging/bundle/test-bundle-install.mjs" \
+            --assets-dir "$work/assets" --version "$CANDIDATE_VERSION"
+      - name: Test Windows installer (exact uploaded bytes)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          node packaging/bundle/test-bundle-install.mjs --assets-dir assets --version $env:CANDIDATE_VERSION
+
+  attest:
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    needs: [scan, test]
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-assets-scanned
+          path: assets
+      - name: Verify SHA256SUMS before attesting
+        shell: bash
+        run: (cd assets && sha256sum -c SHA256SUMS)
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: 'assets/*'
+      - name: Verify attestations for every release asset
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for f in assets/*; do
+            gh attestation verify "$f" -R "$GITHUB_REPOSITORY" --source-digest "$GITHUB_SHA" --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release-bundle.yml"
+          done

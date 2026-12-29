@@ -53,6 +53,12 @@ jobs:
         run: npm ci --ignore-scripts --no-audit --no-fund
       - name: Identifier scan
         run: npm run check:identifiers
+      - name: Archive scanner self-test
+        if: ${{ !cancelled() }}
+        run: npm run check:archive-scanner
+      - name: No bare node child spawns
+        if: ${{ !cancelled() }}
+        run: npm run check:no-bare-node
       - name: License check
         if: ${{ !cancelled() }}
         run: npm run check:licenses
