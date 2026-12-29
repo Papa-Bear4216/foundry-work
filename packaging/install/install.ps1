@@ -21,6 +21,21 @@ function Fail([string]$Message) {
   exit 1
 }
 
+function Get-Sha256Hex([string]$FilePath) {
+  $sha = [System.Security.Cryptography.SHA256]::Create()
+  try {
+    $stream = [System.IO.File]::OpenRead($FilePath)
+    try {
+      $hashBytes = $sha.ComputeHash($stream)
+      return ([System.BitConverter]::ToString($hashBytes).Replace('-', '').ToLowerInvariant())
+    } finally {
+      $stream.Dispose()
+    }
+  } finally {
+    $sha.Dispose()
+  }
+}
+
 function Parse-Semver([string]$Version) {
   if ($Version.Length -gt 64) { return $null }
   if ($Version -notmatch '^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*))?$') {
@@ -252,7 +267,7 @@ function Assert-ManifestValid([string]$VersionDir) {
     if (-not (Test-SafeManifestRelPath $rel)) { Fail "Unsafe path in MANIFEST.sha256: $rel" }
     $target = Join-Path $VersionDir ($rel -replace '/', '\')
     if (-not (Test-Path -LiteralPath $target)) { Fail "Missing file listed in MANIFEST.sha256: $rel" }
-    $actual = (Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash.ToLowerInvariant()
+    $actual = Get-Sha256Hex $target
     if ($actual -ne $expected) { Fail "Manifest checksum mismatch for $rel" }
     $count++
   }
@@ -324,8 +339,8 @@ $currentVersion = $null
 $currentMetaPath = Join-Path $InstallRoot 'current.json'
 if (Test-Path -LiteralPath $currentMetaPath) {
   try {
-    $meta = Get-Content -LiteralPath $currentMetaPath -Raw -Encoding UTF8 | ConvertFrom-Json
-    if ($meta.version) { $currentVersion = [string]$meta.version }
+    $rawMeta = [System.IO.File]::ReadAllText($currentMetaPath, [System.Text.Encoding]::UTF8)
+    if ($rawMeta -match '"version"\s*:\s*"([^"]+)"') { $currentVersion = [string]$Matches[1] }
   } catch { }
 }
 if (-not [string]::IsNullOrWhiteSpace($currentVersion)) {
@@ -341,7 +356,7 @@ $stagingDir = $null
 try {
   $localCopy = Join-Path $tempDir $ExpectedArchiveName
   Copy-Item -LiteralPath $archiveSource -Destination $localCopy -Force
-  $actualHash = (Get-FileHash -LiteralPath $localCopy -Algorithm SHA256).Hash.ToLowerInvariant()
+  $actualHash = Get-Sha256Hex $localCopy
   if ($actualHash -ne $ExpectedSha256.ToLowerInvariant()) {
     Fail "Archive SHA-256 mismatch. Expected $($ExpectedSha256.ToLowerInvariant()), got $actualHash. Nothing was extracted."
   }
