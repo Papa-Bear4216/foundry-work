@@ -173,4 +173,5 @@ declare module 'node:sqlite' {
 
 declare module 'node:process' {
   export const platform: string;
+  export const env: Record<string, string | undefined>;
 }

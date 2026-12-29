@@ -23,9 +23,9 @@
  * File-system errors of the home folder and the lock print a fixed message with the error code, never the path, also
  * under `--debug` (`files.ts`). `H/vault` or `H/index` as a symbolic link or junction is refused (`LINKED_FOLDER`).
  * `init` refuses any `.init-*` folder in H and never deletes a folder it did not just create (`commands.ts`).
- * No child process is started, except by the P-3 second-copy commands: the file-system probe (`fsutil` on Windows)
- * and the `vault schedule` scheduler programs, always with `shell: false`. A-59 (P-5) adds two more: `foundry check`
- * runs fixed read-only OS queries (PowerShell storage and graphics on Windows, `fsutil`), and `foundry wizard` runs
+ * No child process is started, except by the P-3 second-copy commands: the file-system and disk probe (PowerShell CIM
+ * on Windows, A-65) and the `vault schedule` scheduler programs, always with `shell: false`. A-59 (P-5) adds two more:
+ * `foundry check` runs fixed read-only OS queries (PowerShell CIM storage and graphics on Windows), and `foundry wizard` runs
  * this CLI as a child for every step and opens the default browser (detached; the only process that may outlive the
  * command). No thread outlives the command. `check` and `wizard` take no lock, run no worker and read no secret.
  *

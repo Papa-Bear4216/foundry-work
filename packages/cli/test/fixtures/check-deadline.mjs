@@ -21,7 +21,11 @@ globalThis.setTimeout = (fn, ms, ...args) => {
   return schedule(fn, ms, ...args);
 };
 
-if (!windows) {
+if (windows) {
+  const { realpath } = fs;
+  fs.realpath = (path, ...args) => typeof path === 'string' && path.includes('foundry-check-deadline-')
+    ? Promise.resolve('T:\\mount\\foundry') : realpath(path, ...args);
+} else {
   const { access, readFile, realpath, readdir } = fs;
   fs.readFile = (path, ...args) => path === '/proc/self/mountinfo'
     ? Promise.resolve('42 1 253:0 / / rw - xfs /dev/dm-0 rw\n') : readFile(path, ...args);
@@ -54,7 +58,7 @@ childProcess.spawn = (command, args, options) => {
     assert.match(command, /powershell\.exe$/iu);
     const provider = readFileSync(new URL('./check-cim.ps1', import.meta.url), 'utf8');
     args = [...args.slice(0, -1), provider + '\n' + args.at(-1)];
-    options.env = { ...options.env, FOUNDRY_CHECK_PATH: 'T:\\mount\\foundry', CHECK_CIM_MODE: 'stall' };
+    options.env = { ...options.env, CHECK_CIM_MODE: 'stall' };
   } else {
     assert.equal(command, '/usr/sbin/smartctl');
     assert.deepEqual(args, ['-H', '-n', 'standby', '/dev/sda']);

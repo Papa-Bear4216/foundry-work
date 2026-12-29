@@ -17,9 +17,18 @@ export {
 } from './second-copy.ts';
 export type {
   Cadence, CommandResult, CommandRunner, CopyCheck, CopyReadCheck, CopyCheckpoint, CopyInitIntent, CopySync, CopyEvent, CopyHead, CopyInitResult, CopyRecord, CopyRegister, IsoExportRecord,
-  CopyStatus, CopyTargetState, DiskRelation, FileSystemProbe, FileSystemReport, InitOptions, RegisterState,
+  CopyStatus, CopyTargetState, DiskRelation, DiskRelationOptions, FileSystemProbe, FileSystemReport, InitOptions, RegisterState,
   RefusalOptions, RegisterStatus, SealResult, SecondCopyErrorCode, SessionOptions, SessionReport, TargetOptions,
 } from './second-copy.ts';
+export {
+  clearWindowsVolumeCache, isValidLocalWindowsPath, matchWindowsVolume, parseWindowsStorageSnapshot, plainWindowsPath,
+  queryWindowsStorageSnapshot, resolveWindowsVolume, WINDOWS_STORAGE_CIM_SNIPPET, windowsDiskRelation,
+  windowsPowershellPath, windowsStorageCimScript,
+} from './windows-volume.ts';
+export type {
+  WindowsCommandResult, WindowsCommandRunner, WindowsDiskHealth, WindowsDiskInfo, WindowsPartitionInfo,
+  WindowsStorageSnapshot, WindowsVolumeInfo, WindowsVolumeMatch, WindowsVolumeOptions,
+} from './windows-volume.ts';
 export { anchorPayload, anchorQr, anchorQrSvg, anchorQrText, anchorText, chainAnchor, parseAnchor } from './anchor.ts';
 export { encodeQr, renderQrSvg, renderQrText } from './qr.ts';
 export type { QrCode, QrErrorCorrection, QrOptions } from './qr.ts';

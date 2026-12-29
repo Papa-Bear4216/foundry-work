@@ -114,5 +114,6 @@ node_modules/vault/dist/vault-directory.js
 node_modules/vault/dist/vault-reader.js
 node_modules/vault/dist/vault-replay.js
 node_modules/vault/dist/vault-writer.js
+node_modules/vault/dist/windows-volume.js
 node_modules/vault/package.json
 package.json

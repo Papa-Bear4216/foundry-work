@@ -35,6 +35,9 @@ import { access, readdir, readFile, realpath, statfs } from 'node:fs/promises';
 import { cpus, freemem, totalmem } from 'node:os';
 import { dirname, resolve } from 'node:path';
 import process from 'node:process';
+import {
+  matchWindowsVolume, parseWindowsStorageSnapshot, plainWindowsPath, WINDOWS_STORAGE_CIM_SNIPPET,
+} from 'vault/windows-volume';
 
 export type DiskHealth = 'healthy' | 'warning' | 'unhealthy' | 'not-readable';
 
@@ -247,47 +250,22 @@ function concat(chunks: readonly Uint8Array[]): Uint8Array {
 // ---------------------------------------------------------------------------------------------------------------
 // Windows: one fixed PowerShell query.
 
-/** The environment variable that carries the resolved folder to the Windows query, as data. */
-export const CHECK_PATH_VARIABLE = 'FOUNDRY_CHECK_PATH';
-
 /**
- * The fixed Windows query: graphics adapters, physical cores, and the partition backing the folder in
- * `$env:FOUNDRY_CHECK_PATH` (longest access-path prefix) with its file system, free space and disk health. Each part
- * that fails stays `$null` (unknown), never an empty list.
+ * The fixed Windows query (A-65): graphics adapters, physical cores, and all storage partitions, volumes and disks
+ * from `root/Microsoft/Windows/Storage` via the shared `WINDOWS_STORAGE_CIM_SNIPPET`. Never receives any user path;
+ * all volume matching runs in JavaScript (`matchWindowsVolume`).
  */
 export function windowsQueryScript(): string {
   // CIM classes only (fix r1 R1): the Storage module's cmdlets (Get-Partition, Get-Volume, Get-Disk) load a module
   // that alone took the helper near 192 MiB. The same facts come from root/Microsoft/Windows/Storage directly.
   return [
     "$ErrorActionPreference = 'Stop'",
+    '[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)',
     "$ns = 'root/Microsoft/Windows/Storage'",
     'function Emit($fact) { [Console]::WriteLine(($fact | ConvertTo-Json -Compress -Depth 4)) }',
     'try { Emit @{ gpus = @(Get-CimInstance -ClassName Win32_VideoController | ForEach-Object { @{ name = [string]$_.Name; pnp = [string]$_.PNPDeviceID } }) } } catch { }',
     'try { $n = 0; $l = 0; foreach ($c in @(Get-CimInstance -ClassName Win32_Processor)) { $n += [int]$c.NumberOfCores; $l += [int]$c.NumberOfLogicalProcessors }; Emit @{ cores = $n; logical = $l } } catch { }',
-    'try {',
-    `  $path = [string]$env:${CHECK_PATH_VARIABLE}`,
-    '  if ($path) {',
-    "    $want = $path.TrimEnd('\\') + '\\'",
-    '    $best = $null; $bestLength = -1',
-    '    foreach ($p in @(Get-CimInstance -Namespace $ns -ClassName MSFT_Partition)) {',
-    '      foreach ($a in @($p.AccessPaths)) {',
-    '        if (-not $a) { continue }',
-    "        $prefix = ([string]$a).TrimEnd('\\') + '\\'",
-    '        if ($prefix.Length -gt $bestLength -and $want.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)) { $best = $p; $bestLength = $prefix.Length }',
-    '      }',
-    '    }',
-    '    if ($best) {',
-    "      $ids = @(@($best.AccessPaths) | Where-Object { $_ -and ([string]$_).StartsWith('\\\\?\\Volume{') } | ForEach-Object { ([string]$_).TrimEnd('\\').ToLowerInvariant() })",
-    '      $v = $null; $k = $null',
-    "      try { $v = @(Get-CimInstance -Namespace $ns -ClassName MSFT_Volume | Where-Object { $_.Path -and $ids -contains ([string]$_.Path).TrimEnd('\\').ToLowerInvariant() })[0] } catch { }",
-    '      Emit @{ volume = @{ fs = $v.FileSystem; free = $(if ($null -ne $v.SizeRemaining) { [int64]$v.SizeRemaining }) } }',
-    "      try { $k = @(Get-CimInstance -Namespace $ns -ClassName MSFT_Disk | Where-Object { $null -ne $_.Number -and $null -ne $best.DiskNumber -and $_.Number -eq $best.DiskNumber })[0] } catch { }",
-    '      $h = $null',
-    "      if ($null -ne $k.HealthStatus) { $h = switch ([int]$k.HealthStatus) { 0 { 'Healthy' } 1 { 'Warning' } 2 { 'Unhealthy' } default { $null } } }",
-    '      Emit @{ health = $h }',
-    '    }',
-    '  }',
-    '} catch { }',
+    WINDOWS_STORAGE_CIM_SNIPPET,
     'Emit @{ complete = $true }',
   ].join('\n');
 }
@@ -310,7 +288,7 @@ interface WindowsAnswer {
 }
 
 /** Parse independently emitted facts. A cut-off final record does not discard earlier ones. */
-export function parseWindowsAnswer(text: string): WindowsFacts {
+export function parseWindowsAnswer(text: string, folder?: string): WindowsFacts {
   const answer: WindowsAnswer = {};
   for (const line of text.split(/\r?\n/u)) {
     try {
@@ -329,21 +307,25 @@ export function parseWindowsAnswer(text: string): WindowsFacts {
   const logical = typeof answer.logical === 'number' && Number.isSafeInteger(answer.logical) && answer.logical >= (cores ?? 1)
     ? answer.logical : undefined;
   let volume: WindowsFacts['volume'];
-  const v = answer.volume;
-  if (v !== null && v !== undefined && typeof v === 'object') {
-    const fileSystem = typeof v.fs === 'string' && /^[A-Za-z0-9]{2,16}$/u.test(v.fs) ? v.fs.toLowerCase() : undefined;
-    const freeBytes = typeof v.free === 'number' && Number.isSafeInteger(v.free) && v.free >= 0 ? v.free : undefined;
-    const rawHealth = answer.health ?? v.health;
-    const health: DiskHealth = rawHealth === 'Healthy' ? 'healthy' : rawHealth === 'Warning' ? 'warning'
-      : rawHealth === 'Unhealthy' ? 'unhealthy' : 'not-readable';
-    volume = { fileSystem, freeBytes, health };
+  if (folder !== undefined) {
+    const snapshot = parseWindowsStorageSnapshot(text);
+    const matched = snapshot !== undefined ? matchWindowsVolume(folder, snapshot) : undefined;
+    if (matched !== undefined) {
+      volume = { fileSystem: matched.fileSystem, freeBytes: matched.freeBytes, health: matched.health };
+    }
+  }
+  if (volume === undefined) {
+    const v = answer.volume;
+    if (v !== null && v !== undefined && typeof v === 'object') {
+      const fileSystem = typeof v.fs === 'string' && /^[A-Za-z0-9]{2,16}$/u.test(v.fs) ? v.fs.toLowerCase() : undefined;
+      const freeBytes = typeof v.free === 'number' && Number.isSafeInteger(v.free) && v.free >= 0 ? v.free : undefined;
+      const rawHealth = answer.health ?? v.health;
+      const health: DiskHealth = rawHealth === 'Healthy' ? 'healthy' : rawHealth === 'Warning' ? 'warning'
+        : rawHealth === 'Unhealthy' ? 'unhealthy' : 'not-readable';
+      volume = { fileSystem, freeBytes, health };
+    }
   }
   return { adapters, cores, volume, ...(logical === undefined ? {} : { logical }) };
-}
-
-/** `realpath` gives `\\?\C:\...` for long paths: the drive form matches the partition's access path. */
-function plainWindowsPath(path: string): string {
-  return /^\\\\\?\\[A-Za-z]:\\/u.test(path) ? path.slice(4) : path;
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -583,10 +565,14 @@ export async function gatherCheck(vaultHome: string, env: Readonly<Record<string
     if (platform === 'win32') {
       const folder = await resolvedFolder;
       const query = run(powershellPath(env), ['-NoProfile', '-NonInteractive', '-Command', windowsQueryScript()],
-        { ...env, [CHECK_PATH_VARIABLE]: folder === undefined ? '' : plainWindowsPath(folder) }, deadlineMs);
+        { ...env }, deadlineMs);
       // The real helper has been cancelled at the deadline. Wait for its close to collect facts it emitted.
       const answer = await bounded(query, undefined) ?? (options.run === undefined ? await query : undefined);
-      const facts = parseWindowsAnswer(answer !== undefined && (answer.status === 0 || answer.timedOut) ? answer.stdout : '');
+      const targetFolder = folder === undefined ? undefined : plainWindowsPath(folder);
+      const facts = parseWindowsAnswer(
+        answer !== undefined && (answer.status === 0 || answer.timedOut) ? answer.stdout : '',
+        targetFolder,
+      );
       if (answer?.timedOut === true) partial = true;
       adapters = facts.adapters;
       if (adapters !== undefined) gpuMethod = 'cim';

@@ -4,19 +4,19 @@ import childProcess from 'node:child_process';
 import { realpathSync, writeFileSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import process from 'node:process';
-import { CHECK_PATH_VARIABLE, parseSmartctl, parseWindowsAnswer, windowsQueryScript } from '../../../cli/dist/check.js';
+import { parseSmartctl, parseWindowsAnswer, windowsQueryScript } from '../../../cli/dist/check.js';
 import { ownPeakRssKiB } from '../../../cli/test/gates/peak-rss.mjs';
 
 export const windowsFolder = path => realpathSync.native(path).replace(/^\\\\\?\\(?=[A-Za-z]:\\)/u, '');
 
 // Compare stable completion/results, not fluctuating free space or SMART counters.
-export function helperResult(stdout, status, signal) {
+export function helperResult(stdout, status, signal, folder) {
   if (process.platform === 'win32') {
     const records = stdout.trim().split(/\r?\n/u).map(line => JSON.parse(line));
-    const { adapters, cores, logical, volume } = parseWindowsAnswer(stdout);
+    const { adapters, cores, logical, volume } = parseWindowsAnswer(stdout, folder);
     return {
       status, signal, completed: records.at(-1)?.complete === true,
-      healthQueried: records.some(record => Object.hasOwn(record, 'health')),
+      healthQueried: records.some(record => Object.hasOwn(record, 'disks')),
       cpuKnown: cores > 0 && logical >= cores, gpuKnown: adapters !== undefined,
       fs: volume?.fileSystem, spaceKnown: volume?.freeBytes !== undefined, health: volume?.health,
     };
@@ -28,12 +28,13 @@ if (process.env.FOUNDRY_RSS_TRACE && process.argv[2] === 'check') {
   const trace = [];
   const spawn = childProcess.spawn;
   childProcess.spawn = (command, args, options) => {
+    let targetFolder;
     try {
       if (process.platform === 'win32') {
         assert.match(command, /[/\\]powershell\.exe$/iu);
         assert.deepEqual(args, ['-NoProfile', '-NonInteractive', '-Command', windowsQueryScript()]);
         const home = process.argv.find(arg => arg.startsWith('--vault=')).slice('--vault='.length);
-        assert.equal(options.env[CHECK_PATH_VARIABLE], windowsFolder(home));
+        targetFolder = windowsFolder(home);
       } else {
         assert.match(command, /^\/(?:usr\/(?:local\/)?)?s?bin\/smartctl$/u);
         assert.equal(args.length, 4);
@@ -51,7 +52,7 @@ if (process.env.FOUNDRY_RSS_TRACE && process.argv[2] === 'check') {
     const chunks = [];
     child.stdout.on('data', chunk => chunks.push(chunk));
     child.on('close', (status, signal) => {
-      record.result = helperResult(Buffer.concat(chunks).toString('utf8'), status, signal);
+      record.result = helperResult(Buffer.concat(chunks).toString('utf8'), status, signal, targetFolder);
     });
     return child;
   };
