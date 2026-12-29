@@ -36,8 +36,8 @@ import { cpus, freemem, totalmem } from 'node:os';
 import { dirname, resolve } from 'node:path';
 import process from 'node:process';
 import {
-  fatFileSystems, matchWindowsVolume, parseWindowsStorageSnapshot, plainWindowsPath, WINDOWS_STORAGE_CIM_SNIPPET,
-} from 'vault/second-copy';
+  matchWindowsVolume, parseWindowsStorageSnapshot, plainWindowsPath, WINDOWS_STORAGE_CIM_SNIPPET,
+} from 'vault/windows-volume';
 
 export type DiskHealth = 'healthy' | 'warning' | 'unhealthy' | 'not-readable';
 
@@ -557,7 +557,7 @@ export async function gatherCheck(vaultHome: string, env: Readonly<Record<string
   let adapters: GpuAdapter[] | undefined;
   let gpuMethod: CheckReport['gpu']['method'] = 'none';
   let disk: DiskFacts = UNKNOWN_DISK;
-  const fat = (name: string | undefined) => name !== undefined && fatFileSystems().has(name);
+  const fat = async (name: string | undefined) => name !== undefined && (await import('vault/second-copy')).fatFileSystems().has(name);
   let fileSystemRefused = false;
 
   try {
@@ -616,7 +616,7 @@ export async function gatherCheck(vaultHome: string, env: Readonly<Record<string
       adapters = found;
       if (adapters !== undefined) gpuMethod = 'sysfs';
     } else await resolvedFolder;
-    fileSystemRefused = fat(disk.fileSystem ?? undefined);
+    fileSystemRefused = await fat(disk.fileSystem ?? undefined);
   } finally {
     clearTimeout(deadlineTimer);
     controller.abort();
