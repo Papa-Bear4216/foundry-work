@@ -130,6 +130,8 @@ export interface TestHooks {
   initCleanupCheckpoint?: (point: 'after-claim' | 'after-entry' | 'after-marker', staging: string) => void;
   /** `import`: the final index update throws an errno-style error whose message quotes every secret. */
   failFinalIndexUpdate?: boolean;
+  /** `import`: TEST ONLY inline hook right before final index update (P-5c deterministic interrupt test). */
+  beforeFinalIndexUpdate?: () => void | Promise<void>;
   /** `import`: Run B throws an errno-style error at its start (after any archive check, before it stores). */
   failRunB?: boolean;
   /** `import`: the index update between Run A and Run B throws an errno-style error whose message quotes every secret. */
@@ -1820,6 +1822,7 @@ async function importCommand(ctx: Context): Promise<void> {
     // A failure here keeps its own code; `executeCommand` adds the "index is behind" guidance to the same line and
     // prints `--debug` text through the same redacting handler as every other error.
     ctx.importStage = 'final';
+    await ctx.hooks.beforeFinalIndexUpdate?.();
     if (ctx.hooks.failFinalIndexUpdate) throw hookError('final index update', secretTexts(ctx.request.secrets));
     maybeCollectGarbage();
     updateIndex(options);
@@ -2503,6 +2506,47 @@ async function systemKeyId(ctx: Context, session: UnlockSession, id: string): Pr
   const keyId = vault.ensureCollectionKeys(ctx.paths.keyring, id, { session }, PROFILE, ['system']).keyIds.get('system');
   if (keyId === undefined) throw new CliError('INTERNAL', 'internal error: the system collection key is missing');
   return keyId;
+}
+
+/** P-5c (A-64): keyless, read-only pre-check of a second-copy target (file system, physical disk, existing copy). */
+async function copyCheckTargetCommand(ctx: Context): Promise<void> {
+  const vault = await import('vault/second-copy');
+  const target = ctx.request.target!;
+  const opts = targetOptions(ctx);
+  let probed: ReturnType<VaultModule['probeFileSystem']> | undefined;
+  const capturingProbe = (p: string): ReturnType<VaultModule['probeFileSystem']> => {
+    probed = opts.probe ? opts.probe(p) : vault.probeFileSystem(p);
+    return probed;
+  };
+  let inspected: ReturnType<VaultModule['inspectCopyTarget']> | undefined;
+  let fileSystemRefused = false;
+  try {
+    inspected = vault.inspectCopyTarget(ctx.paths.vault, target, { ...opts, probe: capturingProbe });
+  } catch (error) {
+    if (error instanceof vault.SecondCopyError && error.code === 'FILESYSTEM_UNSUPPORTED') {
+      fileSystemRefused = true;
+    } else {
+      throw error;
+    }
+  }
+  const disk = vault.diskRelation(ctx.paths.vault, target, process.platform);
+  const summary = {
+    ok: true,
+    eligible: !fileSystemRefused,
+    fileSystem: probed?.type ?? inspected?.fileSystem.type ?? null,
+    fileSystemRefused,
+    disk,
+    existingCopy: fileSystemRefused ? null : inspected?.state === 'copy',
+    state: fileSystemRefused ? 'fat-refused' : (inspected?.state ?? 'empty'),
+    copyId: fileSystemRefused ? null : (inspected?.copyId ?? null),
+  };
+  if (ctx.request.json) {
+    ctx.out(summary);
+    return;
+  }
+  ctx.out(`File system: ${summary.fileSystem ?? 'unknown'}${summary.fileSystemRefused ? ' (FAT refused)' : ''}.\n`
+    + `Disk relation: ${summary.disk}.\n`
+    + `Folder state: ${summary.state}.\n`);
 }
 
 async function copyInitCommand(ctx: Context): Promise<void> {
@@ -3678,6 +3722,7 @@ async function scheduleCommand(ctx: Context): Promise<void> {
 
 const BODIES: Readonly<Record<CommandName, (ctx: Context) => Promise<void>>> = {
   'vault copy init': copyInitCommand,
+  'vault copy check-target': copyCheckTargetCommand,
   'vault seal': sealCommand,
   'vault drill': drillCommand,
   'vault restore': restoreCommand,

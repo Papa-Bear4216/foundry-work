@@ -52,8 +52,8 @@ import { CliError, debugText, errorLine, mapError, usage } from './errors.ts';
 import { withFixedFileErrors } from './files.ts';
 import { acquireLock, LOCK_NAME, RECOVERY_NAME } from './lock.ts';
 import type { HeldLock } from './lock.ts';
-import { promptHidden, readOneSecret, readTwoSecrets } from './secrets.ts';
-import type { Cancellable, PromptIo, StdinRead } from './secrets.ts';
+import { promptHidden, readOneSecret, readSecretAndFields, readTwoSecrets } from './secrets.ts';
+import type { Cancellable, PromptIo, StdinFields, StdinRead } from './secrets.ts';
 import { runCheckCommand, runWizardCommand } from './wizard.ts';
 
 export { DEFAULT_TIMEOUTS } from './args.ts';
@@ -144,14 +144,16 @@ async function promptNew(terminal: PromptIo, track: (pending: Cancellable) => vo
  * cancel it.
  */
 async function readSecrets(run: Run, fd: number, terminal: PromptIo, secrets: CommandSecrets,
-  track: (read: StdinRead) => void, trackPrompt: (pending: Cancellable) => void): Promise<CommandRequest['credential']> {
+  track: (read: StdinRead) => void, trackPrompt: (pending: Cancellable) => void,
+  stdinFields?: StdinFields): Promise<CommandRequest['credential']> {
   // P-2d (A-57): an ISO export with the keyring records an event, so it reads the current credential.
   if (run.command === 'vault export-iso' && run.includeKeyring === true) {
     return readCurrentCredential(run, fd, terminal, secrets, track, trackPrompt);
   }
   switch (run.command) {
     case 'vault verify':
-    // P-3: keyless second-copy commands (only `vault copy init`, `vault seal` and `vault session` read a key).
+    // P-3 / P-5c: keyless second-copy commands.
+    case 'vault copy check-target':
     case 'vault status':
     case 'vault reminder':
     case 'vault export-iso':
@@ -196,6 +198,27 @@ async function readSecrets(run: Run, fd: number, terminal: PromptIo, secrets: Co
       secrets.passphrase = await promptHidden('Passphrase: ', terminal, trackPrompt);
       secrets.newPassphrase = await promptNew(terminal, trackPrompt);
       return 'passphrase';
+    case 'profile add':
+    case 'consent record':
+      if (run.fieldsStdin) {
+        const { secret, fields } = await readSecretAndFields(fd, track);
+        if (run.command === 'profile add' && fields.note !== undefined) {
+          secret.fill(0);
+          throw usage('profile add --fields-stdin accepts only displayName');
+        }
+        if (run.command === 'consent record' && fields.displayName !== undefined) {
+          secret.fill(0);
+          throw usage('consent record --fields-stdin accepts only note');
+        }
+        if (stdinFields !== undefined) Object.assign(stdinFields, fields);
+        if (run.recoveryKeyStdin) {
+          secrets.recoveryKey = secret;
+          return 'recovery';
+        }
+        secrets.passphrase = secret;
+        return 'passphrase';
+      }
+      return readCurrentCredential(run, fd, terminal, secrets, track, trackPrompt);
     default:
       return readCurrentCredential(run, fd, terminal, secrets, track, trackPrompt);
   }
@@ -593,7 +616,9 @@ export async function runCli(argv: readonly string[], options: RunOptions = {}):
     // (and so no stale-lock recovery). They read without coordination; their proof fails closed, so a status that
     // races a writer reports "not yet" (`rebuild-needed` or `recovery-needed`), never done.
     const readOnlyStatus = run.command === 'redact status' || run.command === 'erase status';
-    const lockFreeReadOnly = readOnlyStatus || run.command === 'vault verify-recovery';
+    const lockFreeReadOnly = readOnlyStatus
+      || run.command === 'vault verify-recovery'
+      || run.command === 'vault copy check-target';
     // R34-3: the supervisor (this thread) creates and owns status' temporary folder, outside the home only.
     if (readOnlyStatus) request.statusScratch = withFixedFileErrors(() => statusScratchOutside(home, folder => { scratch = folder; }));
     // A4: the drill takes the home lock itself, only after releasing its throwaway index writer.
@@ -605,9 +630,14 @@ export async function runCli(argv: readonly string[], options: RunOptions = {}):
         else checkHome(run, home); // again under the lock
       });
     }
-    const credential = await readSecrets(run, stdinFd, terminal, secrets, read => { pendingRead = read; }, trackPrompt);
+    const stdinFields: StdinFields = {};
+    const credential = await readSecrets(run, stdinFd, terminal, secrets, read => { pendingRead = read; }, trackPrompt, stdinFields);
     pendingRead = undefined;
     pendingPrompt = undefined;
+    if (run.fieldsStdin) {
+      if (run.command === 'profile add' && stdinFields.displayName !== undefined) request.displayName = stdinFields.displayName;
+      if (run.command === 'consent record' && stdinFields.note !== undefined) request.note = stdinFields.note;
+    }
     request.credential = isKeyed(run.command, { includeKeyring: run.includeKeyring === true }) || run.command === 'vault rekey'
       ? credential : undefined;
     if (finished) return 2;

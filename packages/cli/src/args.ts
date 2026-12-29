@@ -34,6 +34,7 @@ export type CommandName =
   | 'redact candidates'
   // P-3: Mode B second copy, write-once export and reminders (Architecture 8.1, A-44).
   | 'vault copy init'
+  | 'vault copy check-target'
   | 'vault seal'
   | 'vault drill'
   | 'vault restore'
@@ -48,7 +49,7 @@ export type CommandName =
 
 /** Commands with second-copy operands and the related status, export and scheduling commands. */
 export const SECOND_COPY_COMMANDS: readonly CommandName[] = [
-  'vault copy init', 'vault seal', 'vault session', 'vault drill', 'vault restore', 'vault status', 'vault reminder', 'vault export-iso',
+  'vault copy init', 'vault copy check-target', 'vault seal', 'vault session', 'vault drill', 'vault restore', 'vault status', 'vault reminder', 'vault export-iso',
   'vault verify-copy', 'vault schedule set', 'vault schedule status', 'vault schedule remove',
 ];
 
@@ -79,6 +80,7 @@ export const DEFAULT_TIMEOUTS: Readonly<Record<CommandName, number>> = {
   'import': 21600,
   'index rebuild': 21600,
   'vault copy init': 600,
+  'vault copy check-target': 120,
   'vault status': 120,
   'vault schedule set': 120,
   'vault schedule status': 120,
@@ -142,9 +144,9 @@ const COMMANDS: Readonly<Record<CommandName, CommandSpec>> = {
   'vault reset-passphrase': { words: 2, options: [...COMMON, ...CREDENTIAL], keyed: false },
   // Keyed:false so both stdin flags are legal (current credential then new passphrase, like reset-passphrase).
   'vault rekey': { words: 2, options: [...COMMON, ...CREDENTIAL, 'json', 'all'], keyed: false },
-  'profile add': { words: 2, positional: 'profile', options: [...COMMON, ...CREDENTIAL, 'json', 'display-name'], keyed: true },
+  'profile add': { words: 2, positional: 'profile', options: [...COMMON, ...CREDENTIAL, 'json', 'display-name', 'fields-stdin'], keyed: true },
   'profile list': { words: 2, options: [...COMMON, ...CREDENTIAL, 'json', 'reveal'], keyed: true },
-  'consent record': { words: 2, positional: 'profile', options: [...COMMON, ...CREDENTIAL, 'json', 'basis', 'note'], keyed: true },
+  'consent record': { words: 2, positional: 'profile', options: [...COMMON, ...CREDENTIAL, 'json', 'basis', 'note', 'fields-stdin'], keyed: true },
   'consent list': { words: 2, options: [...COMMON, ...CREDENTIAL, 'json', 'reveal'], keyed: true },
   'collection prompt-policy': { words: 2, positional: 'collection', options: [...COMMON, ...CREDENTIAL, 'json', 'child-prompts'], keyed: true },
   'collection list': { words: 2, options: [...COMMON, ...CREDENTIAL, 'json', 'reveal'], keyed: true },
@@ -159,6 +161,8 @@ const COMMANDS: Readonly<Record<CommandName, CommandSpec>> = {
   'redact candidates': { words: 2, positional: 'profile', options: [...COMMON, ...CREDENTIAL, 'json', 'reveal'], keyed: true },
   // Keyed since fix round 1 (R18-2): it appends a `copy.registered` event before it writes the register.
   'vault copy init': { words: 3, positional: 'target', options: [...COMMON, ...CREDENTIAL, 'json', 'label', 'adopt'], keyed: true },
+  // P-5c (A-64): keyless, read-only target inspection (file system, disk relation, existing copy) before `vault copy init`.
+  'vault copy check-target': { words: 3, positional: 'target', options: [...COMMON, 'json'], keyed: false },
   'vault seal': { words: 2, positional: 'target', options: [...COMMON, ...CREDENTIAL, 'json', 'copy', 'anchor-svg', 'qr-invert'], keyed: true },
   'vault drill': { words: 2, positional: 'target', options: [...COMMON, ...CREDENTIAL, 'json', 'copy'], keyed: true },
   'vault restore': { words: 2, positional: 'target', options: [...COMMON, ...CREDENTIAL, 'json', 'anchor'], keyed: true },
@@ -181,7 +185,7 @@ const STRING_OPTIONS = new Set(['vault', 'timeout', ...FILTERS, ...P1_STRING_OPT
 // it as its value: that token stays a positional and is counted against the declared positionals.
 const ALL_OPTIONS: Record<string, ParseArgsOptionConfig> = Object.fromEntries(
   [...new Set([...COMMON, ...CREDENTIAL, ...FILTERS, ...P1_STRING_OPTIONS, ...P3_STRING_OPTIONS, ...P3_BOOLEAN_OPTIONS,
-    ...P2A_STRING_OPTIONS, ...TOOL_BOOLEAN_OPTIONS, 'json', 'reveal', 'version', 'all'])]
+    ...P2A_STRING_OPTIONS, ...TOOL_BOOLEAN_OPTIONS, 'json', 'reveal', 'version', 'all', 'fields-stdin'])]
     .map(name => [name, { type: STRING_OPTIONS.has(name) ? 'string' : 'boolean' } as ParseArgsOptionConfig]),
 );
 ALL_OPTIONS.help = { type: 'boolean', short: 'h' };
@@ -210,6 +214,7 @@ export type ParsedCommand =
     json: boolean;
     passphraseStdin: boolean;
     recoveryKeyStdin: boolean;
+    fieldsStdin: boolean;
     path?: string;
     query?: string;
     targetProfile?: string;
@@ -247,7 +252,9 @@ export type ParsedCommand =
 function commandOf(positionals: readonly string[]): CommandName | undefined {
   const [first, second, third] = positionals;
   // P-3: three-word commands are checked first; they never match an earlier two-word command.
-  if (first === 'vault' && second === 'copy' && third === 'init') return 'vault copy init';
+  if (first === 'vault' && second === 'copy' && (third === 'init' || third === 'check-target')) {
+    return `vault copy ${third}`;
+  }
   if (first === 'vault' && second === 'schedule' && (third === 'set' || third === 'status' || third === 'remove')) {
     return `vault schedule ${third}`;
   }
@@ -480,6 +487,18 @@ export function parseCommandLine(argv: readonly string[], env: Readonly<Record<s
   }
   const passphraseStdin = values['passphrase-stdin'] === true;
   const recoveryKeyStdin = values['recovery-key-stdin'] === true;
+  const fieldsStdin = values['fields-stdin'] === true;
+  if (fieldsStdin) {
+    if (!passphraseStdin && !recoveryKeyStdin) {
+      throw usage('--fields-stdin requires --passphrase-stdin or --recovery-key-stdin');
+    }
+    if (command === 'profile add' && values['display-name'] !== undefined) {
+      throw usage('do not combine --fields-stdin with --display-name');
+    }
+    if (command === 'consent record' && values.note !== undefined) {
+      throw usage('do not combine --fields-stdin with --note');
+    }
+  }
   // P-2d (A-57): `vault export-iso` reads a credential only with `--include-keyring-irreversible`.
   const keyringExport = command === 'vault export-iso' && values['include-keyring-irreversible'] === true;
   if (command === 'vault export-iso' && !keyringExport && (passphraseStdin || recoveryKeyStdin)) {
@@ -524,6 +543,7 @@ export function parseCommandLine(argv: readonly string[], env: Readonly<Record<s
     json: values.json === true,
     passphraseStdin,
     recoveryKeyStdin,
+    fieldsStdin,
     path: spec.positional === 'path' ? operand : undefined,
     query: spec.positional === 'query' ? operand : undefined,
     targetProfile: spec.positional === 'profile' ? operand : undefined,
@@ -668,13 +688,17 @@ terminal prompt, or from stdin with --passphrase-stdin / --recovery-key-stdin.
     + '  With both stdin flags, line 1 is the current recovery key and line 2 the new passphrase.\n'
     + '  Choose a passphrase you have not used.\n'
     + '  With --passphrase-stdin only, line 1 is the current passphrase and line 2 the new passphrase.\n',
-  'profile add': 'Usage: foundry profile add <me|partner|child|other> [--display-name <name>] [--json]\n'
-    + '       [--passphrase-stdin | --recovery-key-stdin]\n',
+  'profile add': 'Usage: foundry profile add <me|partner|child|other> [--display-name <name> | --fields-stdin] [--json]\n'
+    + '       [--passphrase-stdin | --recovery-key-stdin]\n'
+    + '  With --fields-stdin (requires a stdin credential flag; cannot combine with --display-name): stdin line 1 is\n'
+    + '  the credential and line 2 is JSON {"displayName":"..."} so names never appear in argv.\n',
   'profile list': 'Usage: foundry profile list [--reveal] [--json] [--passphrase-stdin | --recovery-key-stdin]\n'
     + '  Display names are shown as "(name set)" unless you give --reveal.\n',
   'consent record': 'Usage: foundry consent record <partner|child|other> --basis <exported-by-them|parent-or-guardian|shared-conversation|other>\n'
-    + '       [--note <text>] [--json] [--passphrase-stdin | --recovery-key-stdin]\n'
-    + '  --basis other needs a --note that says what the basis is.\n'
+    + '       [--note <text> | --fields-stdin] [--json] [--passphrase-stdin | --recovery-key-stdin]\n'
+    + '  --basis other needs a --note (or --fields-stdin JSON {"note":"..."}) that says what the basis is.\n'
+    + '  With --fields-stdin (requires a stdin credential flag; cannot combine with --note): stdin line 1 is the\n'
+    + '  credential and line 2 is JSON {"note":"..."} so notes never appear in argv.\n'
     + '  The note is free text, stored under the owner\'s (me) key, and it stays after the other person\'s data is erased.\n'
     + '  Do not write names or other identifying details in the note.\n',
   'consent list': 'Usage: foundry consent list [--reveal] [--json] [--passphrase-stdin | --recovery-key-stdin]\n'
@@ -723,6 +747,9 @@ terminal prompt, or from stdin with --passphrase-stdin / --recovery-key-stdin.
     + '  --label: letters, digits, dot, dash, underscore (1-32). Repeat with the same --label to finish an\n'
     + '  interrupted init. --adopt: take over a copy of this vault that another record or device set up (its copy id\n'
     + '  is replaced; the old and new ids are printed).\n',
+  'vault copy check-target': 'Usage: foundry vault copy check-target <folder> [--json]\n'
+    + '  Checks a prospective second-copy folder without a key and without writing anything: reports its file system,\n'
+    + '  physical-disk relationship to the working vault, and whether an existing copy of this vault is present.\n',
   'vault seal': 'Usage: foundry vault seal <folder> [--copy <label>] [--anchor-svg <file.svg>] [--qr-invert] [--json]\n'
     + '       [--passphrase-stdin | --recovery-key-stdin]\n'
     + '  Checks the drive without a key, stops on a rolled-back or different chain, then closes the open segment,\n'

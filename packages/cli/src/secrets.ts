@@ -127,6 +127,52 @@ export async function readTwoSecrets(fd: number, track?: (read: StdinRead) => vo
   return twoSecrets(await readStdinText(fd, track));
 }
 
+export interface StdinFields {
+  displayName?: string;
+  note?: string;
+}
+
+/**
+ * A-64: read one credential on line 1 and a JSON object `{ displayName?, note? }` on line 2 so user display names
+ * and consent notes never appear in argv. Rejects unknown keys, extra lines, or non-string field values.
+ */
+export function secretAndFields(text: string): { secret: Buffer; fields: StdinFields } {
+  const match = /\r?\n/u.exec(text);
+  if (!match) throw usage('stdin must hold the credential on line 1 and a JSON object on line 2');
+  const first = text.slice(0, match.index);
+  if (first.includes('\r')) throw usage('the credential on stdin must not contain carriage returns');
+  const second = stripOneLineEnding(text.slice(match.index + match[0].length));
+  if (/[\r\n]/u.test(second)) throw usage('stdin must hold exactly two lines');
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(second) as unknown;
+  } catch {
+    throw usage('stdin line 2 must be valid JSON');
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    throw usage('stdin line 2 must be a JSON object');
+  }
+  const obj = parsed as Record<string, unknown>;
+  for (const key of Object.keys(obj)) {
+    if (key !== 'displayName' && key !== 'note') {
+      throw usage('stdin fields may contain only displayName or note');
+    }
+    if (obj[key] !== undefined && typeof obj[key] !== 'string') {
+      throw usage('stdin field values must be strings');
+    }
+  }
+  const fields: StdinFields = {
+    ...(typeof obj.displayName === 'string' ? { displayName: obj.displayName } : {}),
+    ...(typeof obj.note === 'string' ? { note: obj.note } : {}),
+  };
+  return { secret: secretBuffer(first), fields };
+}
+
+/** Read one secret and optional JSON fields from stdin. */
+export async function readSecretAndFields(fd: number, track?: (read: StdinRead) => void): Promise<{ secret: Buffer; fields: StdinFields }> {
+  return secretAndFields(await readStdinText(fd, track));
+}
+
 export type EditorResult = 'more' | 'done' | 'abort';
 
 /**

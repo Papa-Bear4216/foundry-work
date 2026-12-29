@@ -33,6 +33,8 @@ export interface WizardProgress {
   version: 1;
   completedStep: number;
   recoveryKeyConfirmed: boolean;
+  step4Skipped?: boolean;
+  step6Skipped?: boolean;
 }
 
 export interface DerivedWizardState {
@@ -114,14 +116,17 @@ export function readSettings(home: string): { settings: FoundrySettings | null; 
   return { settings: { version: 1, tier: obj.tier }, corrupt: false };
 }
 
+const ALLOWED_PROGRESS_KEYS = new Set(['version', 'completedStep', 'recoveryKeyConfirmed', 'step4Skipped', 'step6Skipped']);
+
 export function readWizardProgress(home: string): { progress: WizardProgress | null; corrupt: boolean } {
   const raw = readSmallRegular(join(home, WIZARD_STATE_FILE));
   if (raw === 'missing') return { progress: null, corrupt: false };
   if (raw === 'invalid') return { progress: null, corrupt: true };
   const obj = parseJsonObject(raw);
   if (obj === undefined) return { progress: null, corrupt: true };
-  const keys = Object.keys(obj).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
-  if (keys.length !== 3 || keys[0] !== 'completedStep' || keys[1] !== 'recoveryKeyConfirmed' || keys[2] !== 'version') {
+  const keys = Object.keys(obj);
+  if (!keys.every(k => ALLOWED_PROGRESS_KEYS.has(k))) return { progress: null, corrupt: true };
+  if (!Object.hasOwn(obj, 'version') || !Object.hasOwn(obj, 'completedStep') || !Object.hasOwn(obj, 'recoveryKeyConfirmed')) {
     return { progress: null, corrupt: true };
   }
   const step = obj.completedStep;
@@ -129,7 +134,18 @@ export function readWizardProgress(home: string): { progress: WizardProgress | n
     return { progress: null, corrupt: true };
   }
   if (typeof obj.recoveryKeyConfirmed !== 'boolean') return { progress: null, corrupt: true };
-  return { progress: { version: 1, completedStep: step, recoveryKeyConfirmed: obj.recoveryKeyConfirmed }, corrupt: false };
+  if (obj.step4Skipped !== undefined && typeof obj.step4Skipped !== 'boolean') return { progress: null, corrupt: true };
+  if (obj.step6Skipped !== undefined && typeof obj.step6Skipped !== 'boolean') return { progress: null, corrupt: true };
+  return {
+    progress: {
+      version: 1,
+      completedStep: step,
+      recoveryKeyConfirmed: obj.recoveryKeyConfirmed,
+      ...(obj.step4Skipped === true ? { step4Skipped: true } : {}),
+      ...(obj.step6Skipped === true ? { step6Skipped: true } : {}),
+    },
+    corrupt: false,
+  };
 }
 
 function syncDirBestEffort(dir: string): void {
@@ -185,9 +201,20 @@ export function writeSettings(home: string, tier: HardwareTier): FoundrySettings
   return value;
 }
 
-export function writeWizardProgress(home: string, completedStep: number, recoveryKeyConfirmed: boolean): WizardProgress {
+export function writeWizardProgress(
+  home: string,
+  completedStep: number,
+  recoveryKeyConfirmed: boolean,
+  flags: { step4Skipped?: boolean; step6Skipped?: boolean } = {},
+): WizardProgress {
   const clamped = Math.max(0, Math.min(MAX_STEP, Math.trunc(completedStep)));
-  const value: WizardProgress = { version: 1, completedStep: clamped, recoveryKeyConfirmed };
+  const value: WizardProgress = {
+    version: 1,
+    completedStep: clamped,
+    recoveryKeyConfirmed,
+    ...(flags.step4Skipped === true ? { step4Skipped: true } : {}),
+    ...(flags.step6Skipped === true ? { step6Skipped: true } : {}),
+  };
   writeAtomicJson(home, WIZARD_STATE_FILE, value);
   return value;
 }
@@ -241,16 +268,22 @@ export function deriveWizardState(home: string): DerivedWizardState {
 
   let completedStep: number;
   let recoveryKeyConfirmed: boolean;
+  let step4Skipped = false;
+  let step6Skipped = false;
   if (stored === null) {
     completedStep = settings !== null ? 2 : 0;
     recoveryKeyConfirmed = false;
   } else {
     completedStep = stored.completedStep;
     recoveryKeyConfirmed = stored.recoveryKeyConfirmed;
+    step4Skipped = stored.step4Skipped === true;
+    step6Skipped = stored.step6Skipped === true;
   }
 
   if (!vaultExists) {
     recoveryKeyConfirmed = false;
+    step4Skipped = false;
+    step6Skipped = false;
     if (completedStep > 2) completedStep = settings !== null ? 2 : 0;
   } else if (recoveryKeyConfirmed && completedStep < 3) {
     completedStep = 3;
@@ -262,7 +295,13 @@ export function deriveWizardState(home: string): DerivedWizardState {
     vaultExists,
     settings,
     settingsCorrupt,
-    progress: { version: 1, completedStep, recoveryKeyConfirmed },
+    progress: {
+      version: 1,
+      completedStep,
+      recoveryKeyConfirmed,
+      ...(step4Skipped ? { step4Skipped: true } : {}),
+      ...(step6Skipped ? { step6Skipped: true } : {}),
+    },
     progressCorrupt,
     stepsUnlocked: vaultExists && recoveryKeyConfirmed,
   };
