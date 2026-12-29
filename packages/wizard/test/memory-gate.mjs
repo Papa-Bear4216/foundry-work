@@ -7,7 +7,7 @@ import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import process from 'node:process';
-import { CHECK_PATH_VARIABLE, linuxBackingDisk, mountFor } from '../../cli/dist/check.js';
+import { linuxBackingDisk, mountFor } from '../../cli/dist/check.js';
 import { cleanChildEnv, measureCliPeakRss, measureProgramPeakRss } from '../../cli/test/gates/peak-rss.mjs';
 import { helperResult, windowsFolder } from './fixtures/check-rss.mjs';
 
@@ -45,12 +45,12 @@ async function helperPeak(root, trace, sessionEnv) {
 
   const [{ command, args, result: actual }] = trace;
   assert.ok(Number.isInteger(actual?.status) && actual.signal === null, 'the real helper completed without a signal');
-  const env = windows ? cleanChildEnv({ ...sessionEnv, [CHECK_PATH_VARIABLE]: windowsFolder(root) })
+  const env = windows ? cleanChildEnv({ ...sessionEnv })
     : { LC_ALL: 'C', PATH: '/usr/sbin:/usr/bin:/sbin:/bin' };
   const measured = measureProgramPeakRss(command, args, {
     env, replaceEnv: true, timeoutMs: windows ? 20_000 : 5000,
   });
-  const replayed = helperResult(measured.stdout, measured.status, null);
+  const replayed = helperResult(measured.stdout, measured.status, null, windows ? windowsFolder(root) : undefined);
   assert.deepEqual(replayed, actual, 'the measured invocation completed the same workload as the real helper');
   if (windows) {
     assert.equal(replayed.status, 0);

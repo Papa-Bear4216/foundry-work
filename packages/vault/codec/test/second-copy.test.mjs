@@ -670,7 +670,7 @@ test('the real file-system probe names the temporary folder\'s file system on th
   const report = probeFileSystem(tmpdir());
   if (process.platform === 'win32' || process.platform === 'linux') {
     assert.equal(typeof report.type, 'string', JSON.stringify(report));
-    assert.ok(['fsutil', 'statfs', 'mountinfo'].includes(report.method));
+    assert.ok(['storage-cim', 'statfs', 'mountinfo'].includes(report.method));
   }
   assert.ok(!['vfat', 'fat32'].includes(report.type));
 });
@@ -695,16 +695,27 @@ test('probe parsers: fsutil by the exact key only, and Linux mountinfo with esca
   assert.equal(mountInfoType('/media/usbx', mountinfo), 'ext4');
 });
 
-test('Windows probe asks fsutil for the drive letter with explicit arguments, and UNC paths stay undetected', () => {
+test('Windows probe uses shared CIM snapshot without interpolating paths, and UNC paths stay undetected', () => {
   const calls = [];
+  const guid = '\\\\?\\Volume{33333333-3333-3333-3333-333333333333}\\';
+  const cimOutput = [
+    JSON.stringify({ partitions: [{ disk: 1, paths: ['E:\\', guid], mbr: 11, gpt: null }] }),
+    JSON.stringify({ volumes: [{ path: guid, fs: 'FAT32', free: 4096 }] }),
+    JSON.stringify({ disks: [{ number: 1, health: 0, bus: 7 }] }),
+  ].join('\n');
   const run = (command, args) => {
     calls.push([command, ...args]);
-    return { status: 0, stdout: 'File System Name : FAT32\r\n', stderr: '' };
+    return { status: 0, stdout: cimOutput, stderr: '' };
   };
-  assert.deepEqual(probeFileSystem('E:\\copies\\foundry', { platform: 'win32', run }), { type: 'fat32', method: 'fsutil' });
-  assert.deepEqual(calls, [['fsutil', 'fsinfo', 'volumeinfo', 'E:']]);
-  assert.deepEqual(probeFileSystem('\\\\server\\share\\x', { platform: 'win32', run }), { type: undefined, method: 'none' });
-  assert.deepEqual(probeFileSystem('E:\\x', { platform: 'win32', run: () => ({ status: null, stdout: '', stderr: '' }) }),
+  const winEnv = { SystemRoot: 'C:\\Windows' };
+  assert.deepEqual(probeFileSystem('E:\\copies\\foundry', { platform: 'win32', run, env: winEnv }), { type: 'fat32', method: 'storage-cim' });
+  assert.equal(calls.length, 1);
+  assert.match(calls[0][0], /^C:\\Windows\\System32\\WindowsPowerShell\\v1\.0\\powershell\.exe$/iu);
+  assert.deepEqual(calls[0].slice(1, 4), ['-NoProfile', '-NonInteractive', '-Command']);
+  assert.ok(!calls[0][4].includes('E:\\copies'), 'user path must never enter PowerShell');
+  assert.deepEqual(probeFileSystem('\\\\server\\share\\x', { platform: 'win32', run, env: winEnv }), { type: undefined, method: 'none' });
+  assert.equal(calls.length, 1, 'UNC paths must be refused before spawning PowerShell');
+  assert.deepEqual(probeFileSystem('E:\\x', { platform: 'win32', run: () => ({ status: null, stdout: '', stderr: '' }), env: winEnv }),
     { type: undefined, method: 'none' });
 });
 

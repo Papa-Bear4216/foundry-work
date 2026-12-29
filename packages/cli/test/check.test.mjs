@@ -7,7 +7,7 @@ import process from 'node:process';
 import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
-  adapterDiscrete, CHECK_PATH_VARIABLE, checkText, diskFromSysfs, gatherCheck, linuxBackingDisk, mountFor, parseSmartctl,
+  adapterDiscrete, checkText, diskFromSysfs, gatherCheck, linuxBackingDisk, mountFor, parseSmartctl,
   parseWindowsAnswer, physicalCoresFromCpuinfo, runHelper, summariseGpus, tierFor, wholeGib, windowsQueryScript,
 } from '../dist/check.js';
 
@@ -113,9 +113,9 @@ describe('foundry check & wizard CLI (W8, A-59; fix r1 B3, B5, M7, M8, M9, M12)'
     assert.deepEqual(summariseGpus([{ vendor: '8086', name: 'UHD' }, { vendor: '10de', name: 'RTX' }]), { present: true, discrete: true });
   });
 
-  it('Windows: one query, the folder as data, one partition for free space, file system and health', () => {
+  it('Windows: one query, no user path in PowerShell, one partition for free space, file system and health', () => {
     const script = windowsQueryScript();
-    assert.match(script, new RegExp(`\\$env:${CHECK_PATH_VARIABLE}`, 'u'));
+    assert.doesNotMatch(script, /FOUNDRY_CHECK_PATH/u);
     assert.match(script, /MSFT_Partition/u);
     assert.match(script, /MSFT_Volume/u);
     assert.match(script, /MSFT_Disk/u);
@@ -155,13 +155,13 @@ describe('foundry check & wizard CLI (W8, A-59; fix r1 B3, B5, M7, M8, M9, M12)'
     const exe = join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
     for (const [mode, freeBytes, health] of [['null', undefined, 'not-readable'], ['known', 1234, 'healthy'], ['zero', 0, 'healthy']]) {
       const result = spawnSync(exe, ['-NoProfile', '-NonInteractive', '-Command', provider + '\n' + windowsQueryScript()], {
-        env: { ...process.env, [CHECK_PATH_VARIABLE]: 'T:\\mount\\foundry', CHECK_CIM_MODE: mode },
+        env: { ...process.env, CHECK_CIM_MODE: mode },
         encoding: 'utf8', windowsHide: true, timeout: 10_000,
       });
       assert.ifError(result.error);
       assert.equal(result.status, 0, result.stderr);
       assert.deepEqual(JSON.parse(result.stdout.trim().split('\n').at(-1)), { complete: true });
-      const parsed = parseWindowsAnswer(result.stdout);
+      const parsed = parseWindowsAnswer(result.stdout, 'T:\\mount\\foundry');
       assert.deepEqual(parsed.volume, { fileSystem: 'ntfs', freeBytes, health });
       assert.equal(parsed.cores, 4);
       assert.equal(parsed.logical, 8);

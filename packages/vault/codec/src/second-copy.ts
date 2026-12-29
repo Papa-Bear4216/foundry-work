@@ -75,6 +75,10 @@ import type { VaultAnchor, VaultMetadata } from './vault-directory.ts';
 import { openVaultReplay } from './vault-replay.ts';
 import type { SecondCopyRead } from './vault-replay.ts';
 import { initializeVaultLocked, VaultWriter } from './vault-writer.ts';
+import {
+  isValidLocalWindowsPath, resolveWindowsVolume, windowsDiskRelation,
+} from './windows-volume.ts';
+import type { WindowsStorageSnapshot } from './windows-volume.ts';
 
 export type SecondCopyErrorCode =
   | 'FILESYSTEM_UNSUPPORTED' | 'WRITE_PROTECTED' | 'ROLLBACK_DETECTED' | 'TAMPER_DETECTED' | 'VAULT_MISMATCH'
@@ -160,7 +164,7 @@ export const defaultRunner: CommandRunner = (command, args, input) => {
 export interface FileSystemReport {
   /** Lowercase file-system name, or undefined when it could not be detected. */
   type: string | undefined;
-  method: 'statfs' | 'mountinfo' | 'fsutil' | 'injected' | 'none';
+  method: 'statfs' | 'mountinfo' | 'storage-cim' | 'fsutil' | 'injected' | 'none';
 }
 
 export type FileSystemProbe = (path: string) => FileSystemReport;
@@ -217,15 +221,31 @@ export function fsutilType(output: string): string | undefined {
   return undefined;
 }
 
-/** Detect the file system that holds `path` (an existing path). Never throws for an undetectable type. */
-export function probeFileSystem(path: string, { platform = hostPlatform, run = defaultRunner }: { platform?: string; run?: CommandRunner } = {}): FileSystemReport {
+/** Detect the file system that holds `path` (an existing or prospective path). Never throws for an undetectable type. */
+export function probeFileSystem(
+  path: string,
+  {
+    platform = hostPlatform,
+    run,
+    env,
+    snapshot,
+    resolveRealPath,
+  }: {
+    platform?: string;
+    run?: CommandRunner;
+    env?: Readonly<Record<string, string | undefined>>;
+    snapshot?: WindowsStorageSnapshot;
+    resolveRealPath?: boolean;
+  } = {},
+): FileSystemReport {
   if (platform === 'win32') {
-    // Windows path rules even on another host (an injected platform in tests): `E:\x` is absolute here.
-    const root = win32.parse(win32.resolve(path)).root;
-    if (!/^[A-Za-z]:\\$/u.test(root)) return { type: undefined, method: 'none' };
-    const result = run('fsutil', ['fsinfo', 'volumeinfo', root.slice(0, 2)]);
-    const type = result.status === 0 ? fsutilType(result.stdout) : undefined;
-    return { type, method: type ? 'fsutil' : 'none' };
+    const match = resolveWindowsVolume(path, {
+      ...(run !== undefined ? { run } : {}),
+      ...(env !== undefined ? { env } : {}),
+      ...(snapshot !== undefined ? { snapshot } : {}),
+      resolveRealPath: resolveRealPath ?? (platform === hostPlatform),
+    });
+    return { type: match?.fileSystem, method: match?.fileSystem ? 'storage-cim' : 'none' };
   }
   if (platform === 'linux') {
     let magic: string | undefined;
@@ -267,17 +287,49 @@ function linuxDisk(dev: bigint): string | undefined {
   }
 }
 
+export interface DiskRelationOptions {
+  platform?: string;
+  run?: CommandRunner;
+  env?: Readonly<Record<string, string | undefined>>;
+  snapshot?: WindowsStorageSnapshot;
+  resolveRealPath?: boolean;
+}
+
 /**
- * Whether two existing paths are on the same volume or physical disk, where the platform tells. Equal device
- * numbers mean one volume on both platforms. On Linux the partition's parent block device names the disk; on
- * Windows two different volumes give `unknown` (telling their disk needs administrator tools).
+ * Whether two paths are on the same volume or physical disk, where the platform tells (A-65).
+ * Equal device numbers mean one volume on both platforms. On Linux the partition's parent block
+ * device names the disk; on Windows the shared CIM storage resolver compares `DiskNumber` and
+ * returns `'different-disk'` only when both disks are verified physical hardware.
  */
-export function diskRelation(a: string, b: string, platform = hostPlatform): DiskRelation {
+export function diskRelation(a: string, b: string, platformOrOptions: string | DiskRelationOptions = hostPlatform): DiskRelation {
+  const options: DiskRelationOptions = typeof platformOrOptions === 'string'
+    ? { platform: platformOrOptions }
+    : platformOrOptions;
+  const platform = options.platform ?? hostPlatform;
+  if (platform === 'win32') {
+    if (!isValidLocalWindowsPath(a) || !isValidLocalWindowsPath(b)) return 'unknown';
+    const rel = windowsDiskRelation(a, b, {
+      ...(options.run !== undefined ? { run: options.run } : {}),
+      ...(options.env !== undefined ? { env: options.env } : {}),
+      ...(options.snapshot !== undefined ? { snapshot: options.snapshot } : {}),
+      resolveRealPath: options.resolveRealPath ?? (platform === hostPlatform),
+    });
+    if (rel === 'same-disk' && options.run === undefined && options.snapshot === undefined && platform === hostPlatform) {
+      try {
+        const devA = statSync(nearestExisting(a), { bigint: true }).dev;
+        const devB = statSync(nearestExisting(b), { bigint: true }).dev;
+        if (devA === devB) return 'same-volume';
+      } catch {
+        // Keep 'same-disk' from CIM if statSync cannot read an ancestor.
+      }
+    }
+    return rel;
+  }
   let devA: bigint;
   let devB: bigint;
   try {
-    devA = statSync(a, { bigint: true }).dev;
-    devB = statSync(b, { bigint: true }).dev;
+    devA = statSync(nearestExisting(a), { bigint: true }).dev;
+    devB = statSync(nearestExisting(b), { bigint: true }).dev;
   } catch {
     return 'unknown';
   }
