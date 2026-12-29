@@ -55,7 +55,7 @@ describe('ChildRunner & childArguments (W1, B2, A-59)', () => {
     assert.deepEqual(childArguments('/cli.mjs', { command: 'check', vault: '--passphrase=x' }),
       ['/cli.mjs', 'check', '--json', '--vault=--passphrase=x']);
 
-    for (const bad of ['erase', 'redact', 'vault rekey', 'collection erase', 'profile erase', 'init', 'import']) {
+    for (const bad of ['erase', 'redact', 'vault rekey', 'collection erase', 'profile erase', 'import']) {
       assert.throws(() => childArguments('/cli.mjs', { command: bad }), /may not run/u);
     }
     assert.throws(() => childArguments('/cli.mjs', { command: 'check', vault: '' }), /not valid/u);
@@ -97,20 +97,20 @@ describe('ChildRunner & childArguments (W1, B2, A-59)', () => {
 
   it('sends a secret only on stdin and zeroes the handed-over copy', async () => {
     // The fixture compares the sha256 of the EXACT stdin bytes; only the digest is in its environment.
-    const expected = createHash('sha256').update(PASSPHRASE, 'utf8').digest('hex');
+    const expected = createHash('sha256').update(`${PASSPHRASE}\n`, 'utf8').digest('hex');
     const runner = new ChildRunner(FAKE_CLI, { ...process.env, FAKE_CLI_MODE: 'stdin-sha256', FAKE_CLI_STDIN_SHA256: expected });
     const secret = Buffer.from(PASSPHRASE, 'utf8');
-    const res = await runner.run({ command: 'check', secret: { kind: 'passphrase', bytes: secret } });
+    const res = await runner.run({ command: 'init', secret: { kind: 'passphrase', bytes: secret } });
     assert.equal(res.code, 0);
     assert.equal(secret.every(b => b === 0), true, 'the secret copy is zeroed');
     assert.equal(res.json.stdinMatch, true, 'the child got exactly the secret bytes on stdin');
-    assert.equal(res.json.stdinLen, Buffer.byteLength(PASSPHRASE));
+    assert.equal(res.json.stdinLen, Buffer.byteLength(`${PASSPHRASE}\n`));
     // Negative control: equally long other bytes do not match.
     const other = Buffer.from('x'.repeat(Buffer.byteLength(PASSPHRASE)), 'utf8');
-    const wrong = await runner.run({ command: 'check', secret: { kind: 'passphrase', bytes: other } });
+    const wrong = await runner.run({ command: 'init', secret: { kind: 'passphrase', bytes: other } });
     assert.equal(wrong.json.stdinMatch, false);
-    assert.equal(wrong.json.stdinLen, Buffer.byteLength(PASSPHRASE));
-    assert.deepEqual(res.json.argv, ['check', '--json', '--passphrase-stdin'], 'the secret is not in the arguments');
+    assert.equal(wrong.json.stdinLen, Buffer.byteLength(`${PASSPHRASE}\n`));
+    assert.deepEqual(res.json.argv, ['init', '--json', '--passphrase-stdin'], 'the secret is not in the arguments');
     assert.equal(JSON.stringify(res).includes(PASSPHRASE), false, 'the secret is not in the result');
   });
 

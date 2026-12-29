@@ -41,13 +41,17 @@ declare module 'node:fs' {
   }
   export function lstatSync(path: string): Stats;
   export function lstatSync(path: string, options: { throwIfNoEntry: false }): Stats | undefined;
+  export function lstatSync(path: string, options: { bigint: true }): BigIntStats;
   export function statSync(path: string): Stats;
   export function statSync(path: string, options: { throwIfNoEntry: false }): Stats | undefined;
   export interface BigIntStats {
+    dev: bigint;
+    ino: bigint;
     size: bigint;
     mtimeNs: bigint;
     isFile(): boolean;
     isDirectory(): boolean;
+    isSymbolicLink(): boolean;
   }
   export function statSync(path: string, options: { bigint: true }): BigIntStats;
   export interface Dirent {

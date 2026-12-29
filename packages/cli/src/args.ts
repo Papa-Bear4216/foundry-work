@@ -14,6 +14,7 @@ export type CommandName =
   | 'import'
   | 'search'
   | 'vault verify'
+  | 'vault verify-recovery'
   | 'index rebuild'
   | 'vault reset-passphrase'
   | 'vault rekey'
@@ -74,6 +75,7 @@ export const DEFAULT_TIMEOUTS: Readonly<Record<CommandName, number>> = {
   // Reads the events only (no stored item).
   'redact candidates': 120,
   'vault verify': 3600,
+  'vault verify-recovery': 120,
   'import': 21600,
   'index rebuild': 21600,
   'vault copy init': 600,
@@ -130,10 +132,12 @@ export function isTool(name: string | undefined): name is ToolName {
 }
 
 const COMMANDS: Readonly<Record<CommandName, CommandSpec>> = {
-  'init': { words: 1, options: [...COMMON, 'passphrase-stdin'], keyed: false },
+  'init': { words: 1, options: [...COMMON, 'passphrase-stdin', 'json'], keyed: false },
   'import': { words: 1, positional: 'path', options: [...COMMON, ...CREDENTIAL, 'json', 'profile', 'collection'], keyed: true },
   'search': { words: 1, positional: 'query', options: [...COMMON, ...CREDENTIAL, 'json', ...FILTERS], keyed: true },
   'vault verify': { words: 2, options: [...COMMON, 'json'], keyed: false },
+  // P-5b (W4, A-62): read-only recovery key check (0 KDF, recovery key only, never writes).
+  'vault verify-recovery': { words: 2, options: [...COMMON, 'recovery-key-stdin', 'json'], keyed: false },
   'index rebuild': { words: 2, options: [...COMMON, ...CREDENTIAL, 'json'], keyed: true },
   'vault reset-passphrase': { words: 2, options: [...COMMON, ...CREDENTIAL], keyed: false },
   // Keyed:false so both stdin flags are legal (current credential then new passphrase, like reset-passphrase).
@@ -252,7 +256,7 @@ function commandOf(positionals: readonly string[]): CommandName | undefined {
     return `vault ${second}`;
   }
   if (first === 'init' || first === 'import' || first === 'search') return first;
-  if (first === 'vault' && (second === 'verify' || second === 'reset-passphrase' || second === 'rekey')) {
+  if (first === 'vault' && (second === 'verify' || second === 'verify-recovery' || second === 'reset-passphrase' || second === 'rekey')) {
     return `vault ${second}`;
   }
   if (first === 'index' && second === 'rebuild') return 'index rebuild';
@@ -607,6 +611,7 @@ Commands:
   redact candidates <profile>               List the consent records and custom collection names of an
                                             erased profile (or its erased collections) that can be redacted.
   vault verify                             Check the vault without a key.
+  vault verify-recovery                    Verify a recovery key against the vault (read-only, no KDF).
   vault reset-passphrase                    Set a new passphrase with the recovery key.
   vault rekey <profile>/<name>              Copy one collection to a new key and destroy its old keys.
   vault rekey --all                         Rotate every key and issue a new recovery key.
@@ -745,4 +750,6 @@ terminal prompt, or from stdin with --passphrase-stdin / --recovery-key-stdin.
     + '  manual: no reminder job; the overdue banner still shows after 14 days.\n',
   'vault schedule status': 'Usage: foundry vault schedule status [--json]\n',
   'vault schedule remove': 'Usage: foundry vault schedule remove [--json]\n',
+  'vault verify-recovery': 'Usage: foundry vault verify-recovery [--recovery-key-stdin] [--json]\n'
+    + '  Verifies that a recovery key opens this vault without running the passphrase KDF or modifying any file.\n',
 };

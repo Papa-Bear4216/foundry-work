@@ -1,38 +1,88 @@
 /**
- * Runs the shipped `foundry` CLI as a child process (ruling W1, A-59).
+ * Runs the shipped `foundry` CLI as a child process (ruling W1, A-59; expanded for P-5b W4, A-62).
  *
- * - The command is `process.execPath` with the packaged CLI entry, then a FIXED argument list: the command words of an
- *   allowed command (`WIZARD_COMMANDS`), `--json`, `--vault=<folder>` when a folder is given (one argument, so a value
- *   that starts with `-` cannot become an option) and, with a secret, `--passphrase-stdin` or `--recovery-key-stdin`.
+ * - The command is `process.execPath` with the packaged CLI entry, then a FIXED argument list: the exact command words
+ *   of an allowed command (`WIZARD_COMMANDS`), `--json`, `--vault=<folder>` when a folder is given (one argument, so a
+ *   value starting with `-` cannot become an option) and, with secrets, `--passphrase-stdin` or `--recovery-key-stdin`.
  *   `shell: false` and `windowsHide` always. No other argument can be added.
- * - A secret goes ONLY to the child's stdin. The caller hands over a copy; the runner zeroes it once it is written.
- * - The child keeps its own lock (`BUSY`), time limit, signal handling and memory ceiling. Its stdout is parsed as one
- *   JSON value; of its stderr only the last line is kept (the CLI's error line, which never holds a secret).
- * - Every running child is tracked, so the server can refuse to stop on a heartbeat timeout while one runs, and kill
- *   all of them when it stops.
- * - Stopping owns the WHOLE process tree of each child (fix r1 B3): the CLI child may run helpers of its own (PowerShell
- *   for `foundry check`, its worker). Windows: `taskkill /PID <pid> /T /F` (System32 path, fixed arguments, no shell),
- *   run BEFORE anything else so the tree walk still finds the helpers. Linux: each child starts in its own process
- *   group (`detached: true`, not unref'd) and the group is signalled: SIGTERM, then SIGKILL after a short wait; the
- *   synchronous process `exit` path sends SIGKILL at once.
- *
- * B2: the allowed commands are the step commands only. No erase, redact, collection rekey or copy removal can be run
- * from here; the one destructive exception (`vault rekey --all`, the recovery path of W4) is added with P-5b.
+ * - Secret count is fixed per allowlisted command (`0` for check/status, `1` for init/verify-recovery, `2` for
+ *   `vault rekey --all`). Secrets are validated BEFORE spawning (reject empty, `\r`, `\n`, NUL, lone surrogates;
+ *   never trimmed or normalized) and written as ONE UTF-8 Buffer to stdin, then zeroed immediately.
+ * - `vault rekey --all` is marked disconnect-protected (`keepAliveOnDisconnect`): browser close or heartbeat timeout
+ *   never kills an in-flight rekey (ruling #5).
  */
-import { Buffer } from 'node:buffer';
+import { Buffer, isUtf8 } from 'node:buffer';
 import { spawn, spawnSync } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
 import { readdirSync, readFileSync } from 'node:fs';
 import process from 'node:process';
 
-/** The commands the wizard may run (P-5a). Later steps add theirs here, each by a recorded ruling. */
-export const WIZARD_COMMANDS = ['check', 'vault status'] as const;
+/** Exact allowlisted wizard CLI commands (B2, A-60, A-62). Never allow bare prefixes like `vault rekey`. */
+export const WIZARD_COMMANDS = [
+  'check',
+  'vault status',
+  'init',
+  'vault verify-recovery',
+  'vault rekey --all',
+] as const;
 export type WizardCommand = (typeof WIZARD_COMMANDS)[number];
+
+interface CommandSecretSpec {
+  count: 0 | 1 | 2;
+  kind?: 'passphrase' | 'recovery-key';
+  protectOnDisconnect?: boolean;
+}
+
+const COMMAND_SPECS: Readonly<Record<WizardCommand, CommandSecretSpec>> = {
+  'check': { count: 0 },
+  'vault status': { count: 0 },
+  'init': { count: 1, kind: 'passphrase' },
+  'vault verify-recovery': { count: 1, kind: 'recovery-key' },
+  'vault rekey --all': { count: 2, kind: 'passphrase', protectOnDisconnect: true },
+};
 
 const MAX_STDOUT_BYTES = 4 * 1024 * 1024;
 /** Linux: after SIGTERM to a child's process group, SIGKILL follows after this long. */
 const GROUP_KILL_GRACE_MS = 2000;
 const TASKKILL_TIMEOUT_MS = 10_000;
+
+function hasLoneSurrogate(text: string): boolean {
+  for (let i = 0; i < text.length; i++) {
+    const unit = text.charCodeAt(i);
+    if (unit >= 0xd800 && unit <= 0xdbff) {
+      const next = text.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) i++;
+      else return true;
+    } else if (unit >= 0xdc00 && unit <= 0xdfff) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** Validate a single stdin secret before spawn: non-empty, no CR/LF/NUL, no lone UTF-16 surrogates. Never trims. */
+export function validateSecretString(value: unknown): string {
+  if (typeof value !== 'string' || value.length === 0) {
+    throw new Error('secret must be a non-empty string');
+  }
+  if (value.includes('\r') || value.includes('\n') || value.includes('\0') || hasLoneSurrogate(value)) {
+    throw new Error('secret must not contain line breaks, NUL bytes or lone surrogates');
+  }
+  return value;
+}
+
+/** Validate a secret Buffer before spawn without decoding to an immutable JS string: non-empty valid UTF-8, no CR/LF/NUL. */
+function validateSecretBuffer(bytes: Buffer): void {
+  if (bytes.length === 0) throw new Error('secret must be non-empty');
+  for (const byte of bytes) {
+    if (byte === 0x0a || byte === 0x0d || byte === 0x00) {
+      throw new Error('secret must not contain line breaks or NUL bytes');
+    }
+  }
+  if (!isUtf8(bytes)) {
+    throw new Error('secret must be valid UTF-8');
+  }
+}
 
 /** `taskkill.exe` under a validated `SystemRoot` (the same rule as the PowerShell path of `foundry check`). */
 export function taskkillPath(env: Readonly<Record<string, string | undefined>>): string {
@@ -66,6 +116,7 @@ export function killProcessTree(pid: number, signal: 'SIGTERM' | 'SIGKILL',
     // ESRCH: the whole group has already ended.
   }
 }
+
 function groupExists(pid: number): boolean {
   try {
     return process.kill(-pid, 0);
@@ -102,8 +153,10 @@ export interface ChildRequest {
   command: WizardCommand;
   /** The Foundry home (`--vault`), when the wizard has one. */
   vault?: string;
-  /** A secret for stdin. The runner zeroes this Buffer after writing it (or when the child cannot start). */
+  /** Single Buffer secret for stdin (zeroed by the runner). */
   secret?: { kind: 'passphrase' | 'recovery-key'; bytes: Buffer };
+  /** Ordered stdin secrets (`readonly (string | Buffer)[]`), count fixed per allowlisted command (P-5b). Buffer elements are zeroed. */
+  secrets?: readonly (string | Buffer)[];
 }
 
 export interface ChildResult {
@@ -118,7 +171,7 @@ export interface ChildResult {
 }
 
 /** The fixed argument list for one request (exported for tests). Throws on a command that is not allowed. */
-export function childArguments(cliEntry: string, request: Omit<ChildRequest, 'secret'> & { secretKind?: 'passphrase' | 'recovery-key' }): string[] {
+export function childArguments(cliEntry: string, request: Omit<ChildRequest, 'secret' | 'secrets'> & { secretKind?: 'passphrase' | 'recovery-key' }): string[] {
   if (!(WIZARD_COMMANDS as readonly string[]).includes(request.command)) {
     throw new Error('the wizard may not run this command');
   }
@@ -135,17 +188,87 @@ export function childArguments(cliEntry: string, request: Omit<ChildRequest, 'se
   ];
 }
 
+function buildStdinPayload(request: ChildRequest): { payload?: Buffer; secretKind?: 'passphrase' | 'recovery-key' } {
+  const spec = COMMAND_SPECS[request.command];
+  if (spec === undefined) throw new Error('the wizard may not run this command');
+  if (request.secret !== undefined && request.secrets !== undefined) {
+    throw new Error('pass either secret or secrets, not both');
+  }
+  if (spec.count === 0) {
+    if (request.secret !== undefined || (request.secrets !== undefined && request.secrets.length > 0)) {
+      throw new Error('this command takes no stdin secrets');
+    }
+    return {};
+  }
+  if (request.secret !== undefined) {
+    if (spec.count !== 1 || request.secret.kind !== spec.kind) {
+      throw new Error('wrong secret kind or count for this command');
+    }
+    validateSecretBuffer(request.secret.bytes);
+    const out = Buffer.alloc(request.secret.bytes.length + 1);
+    request.secret.bytes.copy(out, 0);
+    out[request.secret.bytes.length] = 0x0a;
+    request.secret.bytes.fill(0);
+    return { payload: out, secretKind: spec.kind };
+  }
+  if (request.secrets === undefined || request.secrets.length !== spec.count) {
+    throw new Error(`this command requires exactly ${spec.count} secret(s)`);
+  }
+  // Explicit indexed own-property loop rejects sparse/inherited holes; copy all buffers BEFORE zeroing caller inputs.
+  const parts: Buffer[] = [];
+  const callerBuffers: Uint8Array[] = [];
+  let totalBytes = 0;
+  try {
+    for (let i = 0; i < spec.count; i++) {
+      if (!Object.hasOwn(request.secrets, i)) throw new Error('secret must be a non-empty string or Buffer');
+      const item = request.secrets[i];
+      if (item instanceof Uint8Array) {
+        callerBuffers.push(item);
+        const buf = Buffer.alloc(item.length);
+        buf.set(item);
+        parts.push(buf); // Register BEFORE validating so invalid buffers are still zeroed in finally.
+        validateSecretBuffer(buf);
+        totalBytes += buf.length + 1;
+      } else {
+        const text = validateSecretString(item);
+        const len = Buffer.byteLength(text, 'utf8');
+        const buf = Buffer.alloc(len);
+        buf.write(text, 'utf8');
+        parts.push(buf);
+        totalBytes += len + 1;
+      }
+    }
+    const out = Buffer.alloc(totalBytes);
+    let offset = 0;
+    for (const part of parts) {
+      part.copy(out, offset);
+      offset += part.length;
+      out[offset++] = 0x0a;
+    }
+    return { payload: out, secretKind: spec.kind };
+  } finally {
+    for (const part of parts) part.fill(0);
+    for (const caller of callerBuffers) caller.fill(0);
+  }
+}
+
 function lastLine(text: string): string | undefined {
   const lines = text.split(/\r?\n/u).filter(line => line.length > 0);
   return lines.at(-1);
 }
 
+interface TrackedChild {
+  process: ChildProcess;
+  protectOnDisconnect: boolean;
+  group?: number;
+}
+
 export class ChildRunner {
   readonly #cliEntry: string;
   readonly #env: Record<string, string | undefined>;
-  readonly #running = new Set<ChildProcess>();
+  readonly #running = new Map<ChildProcess, TrackedChild>();
   /** Group ownership is independent of the child handle and survives its `close`. */
-  readonly #groups = new Map<number, Promise<void> | undefined>();
+  readonly #groups = new Map<number, { task: Promise<void> | undefined; protectOnDisconnect: boolean }>();
   #stopped = false;
 
   constructor(cliEntry: string, env: Record<string, string | undefined> = process.env) {
@@ -158,19 +281,29 @@ export class ChildRunner {
     return this.#running.size;
   }
 
+  /** True while a disconnect-protected child (such as `vault rekey --all`) is running. */
+  get hasProtectedRunning(): boolean {
+    for (const entry of this.#running.values()) if (entry.protectOnDisconnect) return true;
+    return false;
+  }
+
   /** Run one CLI command to its end. Never throws for a failing command; a refused request throws before any spawn. */
   run(request: ChildRequest): Promise<ChildResult> {
-    const secret = request.secret;
     let args: string[];
+    let payload: Buffer | undefined;
     try {
       if (this.#stopped) throw new Error('the wizard is stopping');
+      const built = buildStdinPayload(request);
+      payload = built.payload;
       args = childArguments(this.#cliEntry, {
-        command: request.command, vault: request.vault, secretKind: secret?.kind,
+        command: request.command, vault: request.vault, secretKind: built.secretKind,
       });
     } catch (error) {
-      secret?.bytes.fill(0);
+      request.secret?.bytes.fill(0);
+      payload?.fill(0);
       return Promise.reject(error);
     }
+    const protectOnDisconnect = COMMAND_SPECS[request.command].protectOnDisconnect === true;
     return new Promise<ChildResult>(resolveRun => {
       let child: ChildProcess;
       try {
@@ -180,13 +313,13 @@ export class ChildRunner {
           ...(process.platform === 'win32' ? {} : { detached: true }),
         });
       } catch {
-        secret?.bytes.fill(0);
+        payload?.fill(0);
         resolveRun({ code: null, killed: false });
         return;
       }
-      this.#running.add(child);
       const group = process.platform === 'win32' ? undefined : child.pid;
-      if (group !== undefined) this.#groups.set(group, undefined);
+      this.#running.set(child, { process: child, protectOnDisconnect, ...(group !== undefined ? { group } : {}) });
+      if (group !== undefined) this.#groups.set(group, { task: undefined, protectOnDisconnect });
       const out: Buffer[] = [];
       let outBytes = 0;
       const errs: Buffer[] = [];
@@ -199,13 +332,14 @@ export class ChildRunner {
         if (errBytes + chunk.length <= MAX_STDERR_BYTES) errs.push(Buffer.from(chunk));
         errBytes += chunk.length;
       });
-      // A child that ends before reading stdin gives EPIPE: harmless, the secret copy is zeroed either way.
+      // A child that ends before reading stdin gives EPIPE: harmless, the secret buffer is zeroed either way.
       child.stdin?.on('error', () => {});
-      if (secret !== undefined && child.stdin !== null) {
-        child.stdin.write(secret.bytes, () => secret.bytes.fill(0));
+      if (payload !== undefined && child.stdin !== null) {
+        const bytes = payload;
+        child.stdin.write(bytes, () => bytes.fill(0));
         child.stdin.end();
       } else {
-        secret?.bytes.fill(0);
+        payload?.fill(0);
         child.stdin?.end();
       }
       let settled = false;
@@ -214,7 +348,7 @@ export class ChildRunner {
         settled = true;
         this.#running.delete(child);
         if (group !== undefined && this.#groups.has(group)) void this.#stopGroup(group);
-        secret?.bytes.fill(0);
+        payload?.fill(0);
         const stdout = outBytes <= MAX_STDOUT_BYTES ? Buffer.concat(out).toString('utf8') : '';
         const stderr = Buffer.concat(errs).toString('utf8');
         let json: unknown;
@@ -225,7 +359,7 @@ export class ChildRunner {
         }
         const errorLine = lastLine(stderr);
         resolveRun({
-          code, killed: this.#stopped,
+          code, killed: this.#stopped && !protectOnDisconnect,
           ...(json !== undefined ? { json } : {}),
           ...(errorLine !== undefined ? { errorLine } : {}),
         });
@@ -236,8 +370,9 @@ export class ChildRunner {
   }
 
   #stopGroup(pid: number): Promise<void> {
-    const stopping = this.#groups.get(pid);
-    if (stopping !== undefined) return stopping;
+    const entry = this.#groups.get(pid);
+    if (entry === undefined) return Promise.resolve();
+    if (entry.task !== undefined) return entry.task;
     const task = (async () => {
       if (!groupHasLiveMembers(pid)) return;
       killProcessTree(pid, 'SIGTERM', this.#env);
@@ -248,25 +383,32 @@ export class ChildRunner {
       // Signal delivery is asynchronous. Keep the event loop alive until remaining members have stopped.
       while (groupHasLiveMembers(pid)) await pauseForExit();
     })().finally(() => this.#groups.delete(pid));
-    this.#groups.set(pid, task);
+    entry.task = task;
     return task;
   }
 
   /**
-   * Stop: refuse new runs and kill every running child WITH its descendants (B3). `force` (the synchronous process
-   * `exit` path) sends SIGKILL at once; otherwise the group gets SIGTERM and, after a short wait, SIGKILL. Windows always
-   * uses `taskkill /T /F`. Safe to call more than once.
+   * Stop: refuse new runs and kill running children WITH descendants (B3).
+   * When `disconnectOnly` is true (browser closed or heartbeat timeout), disconnect-protected children
+   * (`vault rekey --all`) are NOT killed so an in-flight rekey finishes cleanly (A-62).
    */
-  killAll(force = false): Promise<void> {
+  killAll(force = false, disconnectOnly = false): Promise<void> {
     this.#stopped = true;
     if (process.platform !== 'win32') {
       if (force) {
-        for (const pid of this.#groups.keys()) killProcessTree(pid, 'SIGKILL', this.#env);
+        for (const [pid, info] of this.#groups.entries()) {
+          if (disconnectOnly && info.protectOnDisconnect) continue;
+          killProcessTree(pid, 'SIGKILL', this.#env);
+        }
         return Promise.resolve();
       }
-      return Promise.all([...this.#groups.keys()].map(pid => this.#stopGroup(pid))).then(() => {});
+      const targets = [...this.#groups.entries()]
+        .filter(([, info]) => !(disconnectOnly && info.protectOnDisconnect))
+        .map(([pid]) => this.#stopGroup(pid));
+      return Promise.all(targets).then(() => {});
     }
-    for (const child of this.#running) {
+    for (const [child, info] of this.#running.entries()) {
+      if (disconnectOnly && info.protectOnDisconnect) continue;
       const pid = child.pid;
       if (pid === undefined) continue;
       killProcessTree(pid, 'SIGKILL', this.#env);

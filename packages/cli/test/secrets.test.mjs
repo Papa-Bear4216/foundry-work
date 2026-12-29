@@ -152,6 +152,7 @@ test('planted marker: the home-folder error is fixed text (no --vault or FOUNDRY
   ]) {
     const stagingHome = join(dir, kind.replaceAll(' ', '-'));
     mkdirSync(join(stagingHome, dirName), { recursive: true });
+    writeFileSync(join(stagingHome, dirName, 'unowned.txt'), 'TEST ONLY');
     for (const debug of [[], ['--debug']]) {
       const result = runBin(dir, ['init', '--vault', stagingHome, '--passphrase-stdin', ...debug], { stdin: PASS + '\n' });
       const label = `init ${kind} ${debug.join(' ')}`;

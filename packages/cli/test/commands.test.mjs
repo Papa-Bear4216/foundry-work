@@ -8,9 +8,9 @@ import process from 'node:process';
 import { test } from 'node:test';
 import { initVault, PASSPHRASE, runInline, scratch } from './helpers.mjs';
 
-/** init's ownership marker (fixed name and content, written as written by `commands.ts`). */
+/** init's ownership marker (fixed text without folder name since P-5b W5 / A-62). */
 const INIT_MARKER = '.foundry-init-owner';
-const initMarkerContent = name => `foundry init staging folder\n${name}\n`;
+const initMarkerContent = () => 'foundry init staging folder\n';
 
 const NEW_PASSPHRASE = 'TEST ONLY replacement passphrase';
 
@@ -41,10 +41,9 @@ const leftoverLine = (name, owned = true) => owned
   : 'foundry: the target folder holds a `.init-*` folder; if it is a leftover of an interrupted '
     + '`foundry init`, delete it and try again [NOT_EMPTY]\n';
 
-test('init builds in H/.init-<random> and renames it last; an interrupted init leaves no vault, keeps its staging folder and names it; init never deletes it', async t => {
+test('init builds in H/.init-<random> and renames it last; an interrupted init leaves no vault, keeps its staging folder, and the next init claims and removes the owned leftover (W5)', async t => {
   const dir = scratch(t);
-  // A failure after the vault is built but before the rename: no H/vault, no recovery key printed. The staging folder
-  // holds what this run wrote, which cannot be proven to be only that, so it stays and the error names it.
+  // A failure after the vault is built but before the rename: no H/vault, no recovery key printed.
   const second = join(dir, 'second');
   const failed = await runInline(dir, ['init', '--vault', second, '--passphrase-stdin'],
     { stdin: PASSPHRASE + '\n', hooks: { failBeforeInitRename: true } });
@@ -54,19 +53,12 @@ test('init builds in H/.init-<random> and renames it last; an interrupted init l
   const names = readdirSync(second);
   assert.equal(names.length, 1);
   assert.match(names[0], /^\.init-[0-9a-f]{16}$/u);
-  assert.equal(readFileSync(join(second, names[0], INIT_MARKER), 'utf8'), initMarkerContent(names[0]),
+  assert.equal(readFileSync(join(second, names[0], INIT_MARKER), 'utf8'), initMarkerContent(),
     'the staging folder holds its ownership marker');
   assert.equal(failed.stderr.split('\n').length, 2, 'one stderr line');
   assert.ok(failed.stderr.includes(`"${names[0]}"`), `the error names the staging folder: ${failed.stderr}`);
   assert.ok(!failed.stderr.includes(second), 'the error names the folder only, not its path');
-  // The next init refuses the leftover (it is never deleted by init) and names it.
-  const refusedRetry = await runInline(dir, ['init', '--vault', second, '--passphrase-stdin'], { stdin: PASSPHRASE + '\n' });
-  assert.equal(refusedRetry.code, 2);
-  assert.equal(refusedRetry.stderr, leftoverLine(names[0]));
-  assert.equal(refusedRetry.kdf, 0);
-  assert.deepEqual(readdirSync(second), names, 'the leftover is kept');
-  // The user deletes it; then init succeeds.
-  rmSync(join(second, names[0]), { recursive: true, force: true });
+  // W5 (P-5b): the next init claims and removes the single owned leftover automatically, then succeeds.
   const retry = await runInline(dir, ['init', '--vault', second, '--passphrase-stdin'], { stdin: PASSPHRASE + '\n' });
   assert.equal(retry.code, 0, retry.stderr);
   assert.match(retry.stdout, /RECOVERY KEY/u);
@@ -78,21 +70,18 @@ test('init builds in H/.init-<random> and renames it last; an interrupted init l
   assert.equal(search.stdout, 'No results.\n');
 });
 
-test('init never deletes a folder: any .init-* folder in H gives NOT_EMPTY (naming only verified owned leftovers), and is kept', async t => {
+test('init refuses unowned or unsafe .init-* folders with NOT_EMPTY and deletes nothing', async t => {
   const dir = scratch(t);
-  const owned = '.init-0123456789abcdef';
   const cases = [
-    ['owned leftover', owned, true, folder => writeFileSync(join(folder, INIT_MARKER), initMarkerContent(owned))],
     ['no marker', '.init-00112233445566ff', false, folder => writeFileSync(join(folder, 'backup.txt'), 'TEST ONLY user backup')],
     ['wrong marker content', '.init-00112233445566ff', false,
-      folder => writeFileSync(join(folder, INIT_MARKER), initMarkerContent('.init-ffeeddccbbaa9988'))],
+      folder => writeFileSync(join(folder, INIT_MARKER), 'not a foundry init marker\n')],
     ['marker is a folder', '.init-00112233445566ff', false, folder => mkdirSync(join(folder, INIT_MARKER))],
     ['look-alike name', '.init-notHex', false, () => {}],
   ];
   for (const [label, name, isOwned, plant] of cases) {
     const home = join(dir, label.replaceAll(' ', '-'));
     const folder = join(home, name);
-    // A valid marker next to an existing backup vault: init must not touch it.
     mkdirSync(join(folder, 'vault'), { recursive: true });
     writeFileSync(join(folder, 'vault', 'VAULT.json'), 'TEST ONLY an existing vault the user keeps here');
     plant(folder);
