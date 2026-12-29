@@ -134,9 +134,188 @@
       <p id="lock-status" role="status"></p>
     </section>
 
-    <section data-panel="4" hidden><h2>4. Second copy</h2><p>Not built yet. Use <code>foundry vault copy init</code> for now.</p></section>
-    <section data-panel="5" hidden><h2>5. People</h2><p>Not built yet. Use <code>foundry profile add</code> for now.</p></section>
-    <section data-panel="6" hidden><h2>6. First import</h2><p>Not built yet. Use <code>foundry import</code> for now.</p></section>
+    <div id="unlock-banner" class="callout warning-box" hidden>
+      <h3>Unlock your vault to continue</h3>
+      <p>Your passphrase is not currently held in wizard memory (for example after a reload or 15 minutes idle). Enter it once to continue.</p>
+      <form id="unlock-form">
+        <label for="unlock-pass">Vault passphrase</label>
+        <input type="password" id="unlock-pass" autocomplete="current-password">
+        <div class="actions">
+          <button type="submit" id="unlock-submit">Unlock</button>
+        </div>
+      </form>
+      <p id="unlock-status" role="status"></p>
+    </div>
+
+    <section id="step-4" data-panel="4" hidden>
+      <h2>4. Second copy <span id="step4-badge" class="badge" hidden></span></h2>
+      <p>Keep a second encrypted copy of your vault on an offline drive you control.</p>
+
+      <fieldset class="mode-group">
+        <legend>Second-copy mode</legend>
+        <label class="inline-option">
+          <input type="radio" name="copy-mode" value="offline" checked> Offline sealed drive (recommended, v1)
+        </label>
+        <label class="inline-option disabled-option">
+          <input type="radio" name="copy-mode" value="always-on" disabled> Always-on device — <span id="mode-a-label">Coming in a later version</span>
+        </label>
+      </fieldset>
+
+      <div class="callout note">
+        <p><strong>Media facts:</strong> Choose a drive formatted NTFS, exFAT, or ext4 (FAT32 has a 4 GiB file limit and is refused). An SD card's lock tab does not count as write protection because card readers may ignore it. Flash drives left unpowered for years can lose data; the scheduled check catches wear while your working copy is still good.</p>
+      </div>
+
+      <div id="step4-existing-summary" class="callout" hidden></div>
+
+      <form id="copy-form">
+        <label for="copy-target">Second-copy folder path on your external drive</label>
+        <input type="text" id="copy-target" autocomplete="off" spellcheck="false" placeholder="e.g. E:\FoundryCopy or /media/usb/foundry-copy">
+
+        <label for="copy-label">Short label (optional, letters/digits/._-)</label>
+        <input type="text" id="copy-label" autocomplete="off" spellcheck="false" maxlength="32" placeholder="usb-drive-1">
+
+        <fieldset class="mode-group">
+          <legend>Reminder schedule (checks seal age; never holds decryption keys)</legend>
+          <label class="inline-option"><input type="radio" name="copy-cadence" value="weekly" checked> Weekly (default)</label>
+          <label class="inline-option"><input type="radio" name="copy-cadence" value="daily"> Daily</label>
+          <label class="inline-option"><input type="radio" name="copy-cadence" value="monthly"> Monthly</label>
+          <label class="inline-option"><input type="radio" name="copy-cadence" value="manual"> Manual (no scheduled reminder)</label>
+        </fieldset>
+
+        <div id="copy-warning-box" class="callout warning-box" hidden>
+          <p id="copy-warning-text"></p>
+          <label id="copy-confirm-disk-label" class="inline-option" hidden>
+            <input type="checkbox" id="copy-confirm-disk"> I understand and want to continue with this folder
+          </label>
+          <label id="copy-confirm-adopt-label" class="inline-option" hidden>
+            <input type="checkbox" id="copy-confirm-adopt"> Adopt this existing second copy into this device
+          </label>
+        </div>
+
+        <div class="actions">
+          <button type="submit" id="copy-submit">Set up second copy</button>
+          <button type="button" id="copy-skip">Skip for now</button>
+        </div>
+      </form>
+
+      <div id="schedule-retry-box" class="callout warning-box" hidden>
+        <p id="schedule-retry-text"></p>
+        <button type="button" id="schedule-retry-btn">Retry reminder schedule only</button>
+      </div>
+
+      <div id="step4-skip-box" class="callout warning-box" hidden>
+        <p id="step4-skip-text"></p>
+      </div>
+
+      <p id="step4-status" role="status"></p>
+    </section>
+
+    <section id="step-5" data-panel="5" hidden>
+      <h2>5. People and consent</h2>
+      <p>Your own profile (<code>me</code>) is ready. If you only store your own data, you can continue straight to Step 6.</p>
+
+      <div class="callout note">
+        <p id="spec9-child-rule">`child`-tier data is excluded from model prompts unless the user turns that on per collection.</p>
+        <p id="spec9-erasure-limit">The person who asked cannot check the erasure themselves: the vault's owner holds the keys. Foundry provides a technical property, not proof to a third party.</p>
+        <p id="spec9-legal-notice">The product gives no legal advice. The docs point out that recording calls and storing other people's messages is regulated differently in different places, and that the user is responsible for their own use.</p>
+      </div>
+
+      <div id="people-list-box" class="callout">
+        <h3>Profiles in this vault (names and notes stay masked)</h3>
+        <ul id="people-list"></ul>
+      </div>
+
+      <div class="actions">
+        <button type="button" id="step5-continue">Continue to Step 6 (Just me / done adding people)</button>
+      </div>
+
+      <details id="add-person-details">
+        <summary>Add another household person (optional)</summary>
+        <form id="person-form">
+          <label for="person-kind">Profile kind</label>
+          <select id="person-kind">
+            <option value="">Choose a profile kind...</option>
+            <option value="partner">partner</option>
+            <option value="child">child</option>
+            <option value="other">other</option>
+          </select>
+
+          <label for="person-name">Display name (optional; stored encrypted, never shown here after saving)</label>
+          <input type="text" id="person-name" autocomplete="off">
+
+          <label for="consent-basis">Consent basis (required for anyone other than me)</label>
+          <select id="consent-basis">
+            <option value="">Choose a basis...</option>
+            <option value="exported-by-them">they exported it and gave it to me</option>
+            <option value="parent-or-guardian" hidden disabled>I am their parent or guardian</option>
+            <option value="shared-conversation">my own copy of a shared conversation</option>
+            <option value="other">Other (describe the basis in the note below)</option>
+          </select>
+
+          <label for="consent-note">Consent note (required for Other; do not write identifying details)</label>
+          <input type="text" id="consent-note" autocomplete="off">
+
+          <div class="actions">
+            <button type="submit" id="person-submit">Save profile and record consent</button>
+          </div>
+        </form>
+      </details>
+
+      <div id="consent-retry-box" class="callout warning-box" hidden>
+        <p id="consent-retry-text"></p>
+        <button type="button" id="consent-retry-btn">Retry recording consent</button>
+      </div>
+
+      <p id="step5-status" role="status"></p>
+    </section>
+
+    <section id="step-6" data-panel="6" hidden>
+      <h2>6. First import</h2>
+      <div class="callout">
+        <h3>Google Takeout walkthrough</h3>
+        <ol id="takeout-walkthrough">
+          <li>Open takeout.google.com and sign in to the account you want to export.</li>
+          <li>Choose "Deselect all", then select only the products listed below.</li>
+          <li>Choose "Next step", then "Export once" and ".zip".</li>
+          <li>Google emails you when it's ready. This can take hours or days, and you can close Foundry while you wait.</li>
+          <li>Download every part before the link expires. Keep all parts in one folder.</li>
+          <li>Paste the path to that file or folder here.</li>
+        </ol>
+        <p><strong>Supported products in v1:</strong></p>
+        <ul id="takeout-products">
+          <li>Contacts — vCard (.vcf)</li>
+          <li>Calendar — iCalendar (.ics)</li>
+          <li>Mail — mbox (.mbox)</li>
+        </ul>
+      </div>
+
+      <form id="import-form">
+        <label for="import-path">Path to your Takeout .zip file or folder of parts</label>
+        <input type="text" id="import-path" autocomplete="off" spellcheck="false" placeholder="Paste the full path to your .zip file or folder">
+
+        <label for="import-profile">Profile to import into</label>
+        <select id="import-profile">
+          <option value="me">me</option>
+        </select>
+
+        <div id="import-path-warnings" class="callout warning-box" hidden></div>
+
+        <div class="actions">
+          <button type="submit" id="import-start">Start import</button>
+          <button type="button" id="import-cancel" hidden>Cancel import</button>
+          <button type="button" id="import-later">I'll do this later</button>
+        </div>
+      </form>
+
+      <p id="step6-status" role="status"></p>
+      <dl id="import-summary" hidden></dl>
+      <div id="stale-copy-box" class="callout warning-box" hidden>
+        <p id="stale-copy-text"></p>
+      </div>
+      <div id="final-status-box" class="callout" hidden>
+        <p id="final-status-text"></p>
+      </div>
+    </section>
   </main>
   <footer>
     <button type="button" id="finish">Finish in this tab</button>

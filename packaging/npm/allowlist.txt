@@ -66,6 +66,8 @@ node_modules/foundry-profiles/package.json
 node_modules/foundry-wizard/dist/body.js
 node_modules/foundry-wizard/dist/child.js
 node_modules/foundry-wizard/dist/cloud-sync.js
+node_modules/foundry-wizard/dist/copy-text.js
+node_modules/foundry-wizard/dist/import-path.js
 node_modules/foundry-wizard/dist/index.js
 node_modules/foundry-wizard/dist/open.js
 node_modules/foundry-wizard/dist/passphrase.js

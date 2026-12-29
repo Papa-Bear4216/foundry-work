@@ -55,7 +55,7 @@ describe('ChildRunner & childArguments (W1, B2, A-59)', () => {
     assert.deepEqual(childArguments('/cli.mjs', { command: 'check', vault: '--passphrase=x' }),
       ['/cli.mjs', 'check', '--json', '--vault=--passphrase=x']);
 
-    for (const bad of ['erase', 'redact', 'vault rekey', 'collection erase', 'profile erase', 'import']) {
+    for (const bad of ['erase', 'redact', 'vault rekey', 'collection erase', 'profile erase', 'vault export-iso']) {
       assert.throws(() => childArguments('/cli.mjs', { command: bad }), /may not run/u);
     }
     assert.throws(() => childArguments('/cli.mjs', { command: 'check', vault: '' }), /not valid/u);

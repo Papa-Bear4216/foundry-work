@@ -14,11 +14,16 @@ section { border-top: 1px solid color-mix(in srgb, currentColor 25%, transparent
 button { font: inherit; padding: 0.45rem 1rem; cursor: pointer; }
 form { display: flex; flex-direction: column; gap: 0.5rem; max-width: 34rem; }
 label { display: flex; flex-direction: column; gap: 0.2rem; font-weight: 600; }
-input[type="text"], input[type="password"] { font: inherit; padding: 0.4rem 0.6rem; }
+input[type="text"], input[type="password"], select { font: inherit; padding: 0.4rem 0.6rem; }
 .actions { display: flex; flex-wrap: wrap; gap: 0.5rem; margin-top: 0.4rem; }
 .callout { border: 1px solid color-mix(in srgb, currentColor 35%, transparent); border-radius: 0.4rem; padding: 0.85rem 1rem; margin: 0.75rem 0; }
 .warning-box { border-width: 2px; }
 .note { font-size: 0.92em; opacity: 0.9; }
+.mode-group { border: 1px solid color-mix(in srgb, currentColor 30%, transparent); border-radius: 0.4rem; padding: 0.6rem 0.9rem; display: flex; flex-direction: column; gap: 0.35rem; }
+.inline-option { flex-direction: row; align-items: center; gap: 0.45rem; font-weight: 500; }
+.disabled-option { opacity: 0.55; }
+.badge { font-size: 0.78em; padding: 0.15rem 0.45rem; border: 1px solid currentColor; border-radius: 0.3rem; margin-left: 0.4rem; font-weight: 600; }
+.badge-warn { border-width: 2px; }
 dl { display: grid; grid-template-columns: max-content 1fr; gap: 0.25rem 1rem; }
 dt { font-weight: 600; }
 dd { margin: 0; }
