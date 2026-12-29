@@ -14,8 +14,9 @@ function parkUntilKilled(stage) {
   if (readyFile) writeFileSync(readyFile, stage, 'utf8');
   const sab = new SharedArrayBuffer(4);
   const view = new Int32Array(sab);
-  // Block deterministically until the wizard cancels this process.
-  for (;;) {
+  // Block deterministically until the wizard cancels this process (bounded fallback so a leaked child cannot hang forever).
+  const deadline = Date.now() + 60_000;
+  while (Date.now() < deadline) {
     Atomics.wait(view, 0, 0, 200);
   }
 }
