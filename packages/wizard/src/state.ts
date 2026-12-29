@@ -108,7 +108,7 @@ export function readSettings(home: string): { settings: FoundrySettings | null; 
   if (raw === 'invalid') return { settings: null, corrupt: true };
   const obj = parseJsonObject(raw);
   if (obj === undefined) return { settings: null, corrupt: true };
-  const keys = Object.keys(obj).sort();
+  const keys = Object.keys(obj).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
   if (keys.length !== 2 || keys[0] !== 'tier' || keys[1] !== 'version') return { settings: null, corrupt: true };
   if (obj.version !== 1 || !isValidTier(obj.tier)) return { settings: null, corrupt: true };
   return { settings: { version: 1, tier: obj.tier }, corrupt: false };
@@ -120,7 +120,7 @@ export function readWizardProgress(home: string): { progress: WizardProgress | n
   if (raw === 'invalid') return { progress: null, corrupt: true };
   const obj = parseJsonObject(raw);
   if (obj === undefined) return { progress: null, corrupt: true };
-  const keys = Object.keys(obj).sort();
+  const keys = Object.keys(obj).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
   if (keys.length !== 3 || keys[0] !== 'completedStep' || keys[1] !== 'recoveryKeyConfirmed' || keys[2] !== 'version') {
     return { progress: null, corrupt: true };
   }

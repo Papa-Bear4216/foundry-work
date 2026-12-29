@@ -89,12 +89,12 @@ describe('A-63 home pointer file', () => {
       'C:\\Users\\alice\\AppData\\Local\\Foundry-config\\home.json',
     );
     assert.equal(
-      pointerPath({ XDG_CONFIG_HOME: '/home/alice/.cfg', HOME: '/home/alice' }, 'linux'),
-      '/home/alice/.cfg/foundry/home.json',
+      pointerPath({ XDG_CONFIG_HOME: '/srv/acct/.cfg', HOME: '/srv/acct' }, 'linux'),
+      '/srv/acct/.cfg/foundry/home.json',
     );
     assert.equal(
-      pointerPath({ XDG_CONFIG_HOME: 'relative/cfg', HOME: '/home/alice' }, 'linux'),
-      '/home/alice/.config/foundry/home.json',
+      pointerPath({ XDG_CONFIG_HOME: 'relative/cfg', HOME: '/srv/acct' }, 'linux'),
+      '/srv/acct/.config/foundry/home.json',
     );
 
     // Windows rejects \foo, UNC, \\?\, \\.\, roots, relative, non-normalized, reserved names, ADS, trailing space/dot
@@ -108,10 +108,10 @@ describe('A-63 home pointer file', () => {
     assert.equal(validateHomePath('C:\\Users\\alice\\MyVault', 'win32'), 'C:\\Users\\alice\\MyVault');
 
     // Linux rejects relative, root, non-normalized, control chars
-    for (const bad of ['/', 'Foundry', '/home/alice/../bob', '/home/alice/', '/home/alice\n']) {
+    for (const bad of ['/', 'Foundry', '/srv/acct/../other', '/srv/acct/', '/srv/acct\n']) {
       assert.equal(validateHomePath(bad, 'linux'), undefined, `linux should reject ${bad}`);
     }
-    assert.equal(validateHomePath('/home/alice/MyVault', 'linux'), '/home/alice/MyVault');
+    assert.equal(validateHomePath('/srv/acct/MyVault', 'linux'), '/srv/acct/MyVault');
   });
 
   it('throws fixed-text error on corrupt, BOM, oversized, extra-key, or symlink pointers with no path leak', () => {
@@ -200,8 +200,8 @@ describe('W9 cloud-sync folder warning', () => {
     assert.equal(detectCloudSync('D:\\Users\\alice\\Box\\Foundry', winEnv, 'win32', () => undefined), null);
     assert.equal(detectCloudSync('C:\\MEGA\\Foundry', winEnv, 'win32', () => undefined), 'MEGA');
     assert.equal(detectCloudSync('C:\\Projects\\tool\\Box\\Foundry', winEnv, 'win32', () => undefined), null);
-    assert.equal(detectCloudSync('/home/alice/work/mega/Foundry', { HOME: '/home/alice' }, 'linux', () => undefined), null);
-    assert.equal(detectCloudSync('/home/alice/mega/Foundry', { HOME: '/home/alice' }, 'linux', () => undefined), 'MEGA');
+    assert.equal(detectCloudSync('/srv/acct/work/mega/Foundry', { HOME: '/srv/acct' }, 'linux', () => undefined), null);
+    assert.equal(detectCloudSync('/srv/acct/mega/Foundry', { HOME: '/srv/acct' }, 'linux', () => undefined), 'MEGA');
 
     // Nearest existing ancestor realpath catches junctions/symlinks into synced folders
     assert.equal(

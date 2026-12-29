@@ -10,7 +10,7 @@
  * Safety rules (A-63):
  * - Windows: `%LOCALAPPDATA%\Foundry-config\home.json` (fallback `<homedir>\AppData\Local`); never `%APPDATA%`
  *   (no roaming of machine-local paths) and never `...\Foundry\` (avoids `NOT_EMPTY` collision with a home).
- * - Linux: `$XDG_CONFIG_HOME/foundry/home.json` (when absolute), else `~/.config/foundry/home.json`.
+ * - Linux: `$XDG_CONFIG_HOME/foundry/home.json` (when absolute), else `<homedir>/.config/foundry/home.json`.
  * - Schema: `{ "version": 1, "home": "<normalized absolute non-root path>" }`, exact keys, valid UTF-8, no BOM, <= 16 KiB.
  * - Windows path validation requires `^[A-Za-z]:\\`; rejects `\foo`, UNC `\\server\share`, `\\?\`, `\\.\`, and drive roots.
  * - Only `ENOENT` means "no pointer". Any other error (corrupt, symlink, non-regular, oversized, relative, bad perms,
@@ -241,7 +241,7 @@ export function readHomePointer(
   if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
     throw new HomePointerError('corrupt');
   }
-  const keys = Object.keys(parsed).sort();
+  const keys = Object.keys(parsed).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
   if (keys.length !== 2 || keys[0] !== 'home' || keys[1] !== 'version') {
     throw new HomePointerError('corrupt');
   }
