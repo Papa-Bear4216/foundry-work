@@ -1,0 +1,17 @@
+THIRD-PARTY SOFTWARE NOTICES AND INFORMATION
+
+Foundry bundles the following third-party components in its platform archives:
+
+1. Node.js (v24.22.3)
+   License: MIT (and bundled component licenses)
+   Full license text: see runtime/LICENSE in the bundle directory.
+   The official unmodified Node.js runtime binary is redistributed without
+   modification and verified against its published SHA-256 checksum.
+
+2. better-sqlite3-multiple-ciphers (v13.2.0)
+   License: MIT
+   Full license text: see app/node_modules/better-sqlite3-multiple-ciphers/LICENSE
+   Includes SQLite3 Multiple Ciphers (MIT) and SQLite (Public Domain).
+
+For the complete runtime dependency inventory, see docs/DEPENDENCIES.md in the
+source repository.

@@ -18,10 +18,17 @@ import { errorLine, mapError } from './errors.ts';
 type CheckRun = Extract<ParsedCommand, { kind: 'check' }>;
 type WizardRun = Extract<ParsedCommand, { kind: 'wizard' }>;
 
+/** A-66 §4: `foundry check` must prove the native SQLCipher addon loads and verifies its required extensions. */
+async function probeSqlCipherAddon(): Promise<void> {
+  const { verifySqlCipherAddon } = await import('foundry-index');
+  verifySqlCipherAddon();
+}
+
 /** `foundry check [--vault <dir>] [--json]`. `home` is the resolved Foundry folder (location rule, design 4.1). */
 export async function runCheckCommand(run: CheckRun, home: string, io: CommandIo,
   env: Readonly<Record<string, string | undefined>>): Promise<number> {
   try {
+    await probeSqlCipherAddon();
     const report = await gatherCheck(home, env);
     io.out(run.json ? JSON.stringify(report) + '\n' : checkText(report));
     return 0;

@@ -1,4 +1,4 @@
-export { IndexError, openSqlDriver, SQLCIPHER_PARAMETERS } from './driver.ts';
+export { IndexError, openSqlDriver, SQLCIPHER_PARAMETERS, verifySqlCipherAddon } from './driver.ts';
 export type { IndexPolicy, OpenOptions, SqlDriver, SqlStatement, SqlValue } from './driver.ts';
 export { applyIncremental, blobTombstone, initializeSchema } from './projection.ts';
 export type { DeriveItem, ProjectionOptions, ProjectionResult } from './projection.ts';

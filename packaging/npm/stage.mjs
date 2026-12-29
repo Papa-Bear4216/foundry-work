@@ -3,8 +3,19 @@ import assert from 'node:assert/strict';
 import { copyFileSync, lstatSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 
-const [stage, binaries] = process.argv.slice(2);
-assert(stage && binaries, 'Usage: node packaging/npm/stage.mjs NEW_DIRECTORY VERIFIED_BINARIES');
+const rawArgs = process.argv.slice(2);
+let singleTarget;
+const positional = [];
+for (let i = 0; i < rawArgs.length; i++) {
+  if (rawArgs[i] === '--target') {
+    singleTarget = rawArgs[++i];
+    assert(singleTarget === 'win32-x64' || singleTarget === 'linux-x64', 'Unsupported --target: ' + singleTarget);
+  } else {
+    positional.push(rawArgs[i]);
+  }
+}
+const [stage, binaries] = positional;
+assert(stage && binaries, 'Usage: node packaging/npm/stage.mjs [--target win32-x64|linux-x64] NEW_DIRECTORY VERIFIED_BINARIES');
 const addon = 'better-sqlite3-multiple-ciphers';
 const sources = {
   vault: 'packages/vault/codec',
@@ -23,6 +34,9 @@ mkdirSync(stage);
 const allowed = readFileSync('packaging/npm/allowlist.txt', 'utf8').trim().split(/\r?\n/);
 for (const file of allowed) {
   assert(!file.includes('..') && !file.includes('\\') && !file.startsWith('/'));
+  if (singleTarget && file.startsWith(`node_modules/${addon}/prebuilds/`) && !file.endsWith(`/${singleTarget}.node`)) {
+    continue;
+  }
   const destination = join(stage, file);
   mkdirSync(dirname(destination), { recursive: true });
   if (file === 'package.json') {
