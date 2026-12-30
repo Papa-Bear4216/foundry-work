@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { openerCommand } from '../dist/open.js';
 import { startWizard } from '../dist/server.js';
 
-const REAL_CLI = fileURLToPath(new URL('../../cli/bin/foundry.mjs', import.meta.url));
+const REAL_CLI = fileURLToPath(new URL('../../cli/bin/backthought.mjs', import.meta.url));
 const PAGE = randomBytes(16).toString('hex');
 
 function rawHttp(port, { method = 'GET', path = '/', headers = {}, body = '' } = {}) {
@@ -59,7 +59,7 @@ describe('Wizard HTTP security & opener (W2, B1, B2)', () => {
       assert.equal(exchange.headers['referrer-policy'], 'no-referrer');
       const setCookie = exchange.headers['set-cookie']?.[0] ?? '';
       // M10: the cookie name holds the port, so a second wizard in the same browser has its own cookie.
-      assert.match(setCookie, new RegExp(`^foundry_wizard_${port}=[0-9a-f]{64}; HttpOnly; SameSite=Strict; Path=/$`, 'u'));
+      assert.match(setCookie, new RegExp(`^backthought_wizard_${port}=[0-9a-f]{64}; HttpOnly; SameSite=Strict; Path=/$`, 'u'));
       assert.equal(exchange.headers['access-control-allow-origin'], undefined);
       assert.equal(exchange.headers['cache-control'], 'no-store');
       assert.equal(exchange.headers['x-frame-options'], 'DENY');
@@ -75,7 +75,7 @@ describe('Wizard HTTP security & opener (W2, B1, B2)', () => {
       assert.equal(noCookie.status, 403);
       const badCookie = await rawHttp(port, {
         method: 'POST', path: '/api/heartbeat',
-        headers: { Host: host, Origin: origin, Cookie: `foundry_wizard_${port}=0000` }, body: PAGE,
+        headers: { Host: host, Origin: origin, Cookie: `backthought_wizard_${port}=0000` }, body: PAGE,
       });
       assert.equal(badCookie.status, 403);
 

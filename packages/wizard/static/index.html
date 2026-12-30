@@ -3,15 +3,15 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Foundry setup</title>
+  <title>BackThought setup</title>
   <link rel="stylesheet" href="/wizard.css">
   <script src="/wizard.js" defer></script>
 </head>
 <body>
   <header>
-    <h1>Foundry setup</h1>
+    <h1>BackThought setup</h1>
     <p>This page runs only on this computer. Closing the last setup tab stops the setup; you can start again later with
-      <code>foundry wizard</code>, and nothing you finished is lost.</p>
+      <code>backthought wizard</code>, and nothing you finished is lost.</p>
   </header>
   <main>
     <nav aria-label="Steps">
@@ -27,7 +27,7 @@
 
     <section id="step-1" data-panel="1">
       <h2>1. Check this computer</h2>
-      <p>Foundry looks at the memory, processor, graphics, free disk space and disk health of this computer, and
+      <p>BackThought looks at the memory, processor, graphics, free disk space and disk health of this computer, and
         picks the hardware tier that fits. Nothing is changed.</p>
       <button type="button" id="run-check">Check this computer</button>
       <p id="check-status" role="status"></p>
@@ -36,8 +36,8 @@
 
     <section id="step-2" data-panel="2" hidden>
       <h2>2. Location</h2>
-      <p>Choose the local folder on this computer where Foundry stores your encrypted vault and index.</p>
-      <p id="location-override-note" hidden>A folder was set by <code>--vault</code> or <code>FOUNDRY_HOME</code>. This setup is locked to that folder and will not change your saved default pointer.</p>
+      <p>Choose the local folder on this computer where BackThought stores your encrypted vault and index.</p>
+      <p id="location-override-note" hidden>A folder was set by <code>--vault</code> or <code>BACKTHOUGHT_HOME</code>. This setup is locked to that folder and will not change your saved default pointer.</p>
       <div id="pointer-invalid-box" class="callout" hidden>
         <p id="pointer-invalid-text"></p>
         <label id="pointer-replace-label" hidden>
@@ -45,7 +45,7 @@
         </label>
       </div>
       <form id="location-form">
-        <label for="home-path">Foundry folder</label>
+        <label for="home-path">BackThought folder</label>
         <input type="text" id="home-path" autocomplete="off" spellcheck="false">
         <div id="cloud-warning-box" class="callout warning-box" hidden>
           <p id="cloud-warning-text"></p>
@@ -63,7 +63,7 @@
 
     <section id="step-3" data-panel="3" hidden>
       <h2>3. Lock your vault</h2>
-      <p class="note">While this setup page is open, Foundry keeps your passphrase in memory so you only type it once; another program running under your account could read process memory while setup is open.</p>
+      <p class="note">While this setup page is open, BackThought keeps your passphrase in memory so you only type it once; another program running under your account could read process memory while setup is open.</p>
       <p id="lock-needs-step2" hidden>Finish Step 2 (Location) before creating or unlocking your vault.</p>
 
       <div id="lock-create-box" hidden>
@@ -112,7 +112,7 @@
 
         <details id="lost-key-details">
           <summary>Lost your recovery key?</summary>
-          <p>The only way to issue a new recovery key is rotating all vault keys (<code>foundry vault rekey --all</code>). Enter your current passphrase and choose a new passphrase.</p>
+          <p>The only way to issue a new recovery key is rotating all vault keys (<code>backthought vault rekey --all</code>). Enter your current passphrase and choose a new passphrase.</p>
           <form id="rekey-form">
             <label for="rekey-current">Current passphrase</label>
             <input type="password" id="rekey-current" autocomplete="current-password">
@@ -169,7 +169,7 @@
 
       <form id="copy-form">
         <label for="copy-target">Second-copy folder path on your external drive</label>
-        <input type="text" id="copy-target" autocomplete="off" spellcheck="false" placeholder="e.g. E:\FoundryCopy or /media/usb/foundry-copy">
+        <input type="text" id="copy-target" autocomplete="off" spellcheck="false" placeholder="e.g. E:\BackThoughtCopy or /media/usb/backthought-copy">
 
         <label for="copy-label">Short label (optional, letters/digits/._-)</label>
         <input type="text" id="copy-label" autocomplete="off" spellcheck="false" maxlength="32" placeholder="usb-drive-1">
@@ -216,7 +216,7 @@
 
       <div class="callout note">
         <p id="spec9-child-rule">`child`-tier data is excluded from model prompts unless the user turns that on per collection.</p>
-        <p id="spec9-erasure-limit">The person who asked cannot check the erasure themselves: the vault's owner holds the keys. Foundry provides a technical property, not proof to a third party.</p>
+        <p id="spec9-erasure-limit">The person who asked cannot check the erasure themselves: the vault's owner holds the keys. BackThought provides a technical property, not proof to a third party.</p>
         <p id="spec9-legal-notice">The product gives no legal advice. The docs point out that recording calls and storing other people's messages is regulated differently in different places, and that the user is responsible for their own use.</p>
       </div>
 
@@ -277,7 +277,7 @@
           <li>Open takeout.google.com and sign in to the account you want to export.</li>
           <li>Choose "Deselect all", then select only the products listed below.</li>
           <li>Choose "Next step", then "Export once" and ".zip".</li>
-          <li>Google emails you when it's ready. This can take hours or days, and you can close Foundry while you wait.</li>
+          <li>Google emails you when it's ready. This can take hours or days, and you can close BackThought while you wait.</li>
           <li>Download every part before the link expires. Keep all parts in one folder.</li>
           <li>Paste the path to that file or folder here.</li>
         </ol>

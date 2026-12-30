@@ -178,10 +178,10 @@ function applyState(state) {
     if (!state.explicitOverride && state.pointer && state.pointer.status === 'invalid') {
       pointerBox.hidden = false;
       if (state.pointer.replaceable) {
-        pointerText.textContent = 'Your saved Foundry home pointer file is invalid. Check the box below to replace it when you save a location.';
+        pointerText.textContent = 'Your saved BackThought home pointer file is invalid. Check the box below to replace it when you save a location.';
         pointerReplaceLabel.hidden = false;
       } else {
-        pointerText.textContent = 'Your Foundry home pointer is a symbolic link or non-regular file. Remove it manually before saving a location.';
+        pointerText.textContent = 'Your BackThought home pointer is a symbolic link or non-regular file. Remove it manually before saving a location.';
         pointerReplaceLabel.hidden = true;
       }
     } else {
@@ -264,7 +264,7 @@ async function handleUnlock(event) {
       status.textContent = result.error || 'Could not unlock vault.';
     }
   } catch {
-    if (status) status.textContent = 'The setup is not running any more. Run foundry wizard again.';
+    if (status) status.textContent = 'The setup is not running any more. Run backthought wizard again.';
   } finally {
     if (btn) btn.disabled = stopped;
   }
@@ -290,7 +290,7 @@ async function runCheck() {
       status.textContent = `The check did not finish: ${result.error}`;
     }
   } catch {
-    if (status) status.textContent = 'The setup is not running any more. Run foundry wizard again.';
+    if (status) status.textContent = 'The setup is not running any more. Run backthought wizard again.';
   } finally {
     button.disabled = stopped;
   }
@@ -325,7 +325,7 @@ async function saveLocation(acknowledgeCloudSync = false) {
       status.textContent = result.error || 'Could not save location.';
     }
   } catch {
-    if (status) status.textContent = 'The setup is not running any more. Run foundry wizard again.';
+    if (status) status.textContent = 'The setup is not running any more. Run backthought wizard again.';
   }
 }
 
@@ -356,7 +356,7 @@ async function handleInit(event) {
       status.textContent = result.error || 'Could not create vault.';
     }
   } catch {
-    if (status) status.textContent = 'The setup is not running any more. Run foundry wizard again.';
+    if (status) status.textContent = 'The setup is not running any more. Run backthought wizard again.';
   } finally {
     if (btn) btn.disabled = stopped;
   }
@@ -382,7 +382,7 @@ async function handleConfirmGroups(event) {
       status.textContent = result.error || 'Groups did not match.';
     }
   } catch {
-    if (status) status.textContent = 'The setup is not running any more. Run foundry wizard again.';
+    if (status) status.textContent = 'The setup is not running any more. Run backthought wizard again.';
   }
 }
 
@@ -404,7 +404,7 @@ async function handleVerifyRecovery(event) {
       status.textContent = result.error || 'Recovery key did not match.';
     }
   } catch {
-    if (status) status.textContent = 'The setup is not running any more. Run foundry wizard again.';
+    if (status) status.textContent = 'The setup is not running any more. Run backthought wizard again.';
   } finally {
     if (btn) btn.disabled = stopped;
   }
@@ -418,7 +418,7 @@ async function handleRekey(event) {
   const status = document.getElementById('lock-status');
   const btn = document.getElementById('rekey-submit');
   if (btn) btn.disabled = true;
-  if (status) status.textContent = 'Rotating vault keys. Do not stop Foundry...';
+  if (status) status.textContent = 'Rotating vault keys. Do not stop BackThought...';
   try {
     const response = await postJson('/api/step/3/rekey', {
       currentPassphrase: curEl ? curEl.value : '',
@@ -563,7 +563,7 @@ async function handleCopyInit(event) {
     if (result.state) applyState(result.state);
     await loadStepFourStatus();
   } catch {
-    if (status) status.textContent = 'The setup is not running any more. Run foundry wizard again.';
+    if (status) status.textContent = 'The setup is not running any more. Run backthought wizard again.';
   } finally {
     if (btn) btn.disabled = stopped;
   }
@@ -584,7 +584,7 @@ async function handleScheduleRetry() {
       status.textContent = data.error || 'Could not save reminder schedule.';
     }
   } catch {
-    if (status) status.textContent = 'The setup is not running any more. Run foundry wizard again.';
+    if (status) status.textContent = 'The setup is not running any more. Run backthought wizard again.';
   }
 }
 
@@ -605,7 +605,7 @@ async function handleCopySkip() {
       if (data.state) applyState(data.state);
     }
   } catch {
-    if (status) status.textContent = 'The setup is not running any more. Run foundry wizard again.';
+    if (status) status.textContent = 'The setup is not running any more. Run backthought wizard again.';
   }
 }
 
@@ -766,7 +766,7 @@ async function handleSavePerson(event) {
     if (status) status.textContent = `Saved profile "${profile}" and recorded consent.`;
     await loadStepFivePeople();
   } catch {
-    if (status) status.textContent = 'The setup is not running any more. Run foundry wizard again.';
+    if (status) status.textContent = 'The setup is not running any more. Run backthought wizard again.';
   } finally {
     if (btn) btn.disabled = stopped;
   }
@@ -792,7 +792,7 @@ async function handleConsentRetry() {
       status.textContent = data.error || 'Could not record consent.';
     }
   } catch {
-    if (status) status.textContent = 'The setup is not running any more. Run foundry wizard again.';
+    if (status) status.textContent = 'The setup is not running any more. Run backthought wizard again.';
   }
 }
 
@@ -817,7 +817,7 @@ async function handleStepFiveContinue() {
       status.textContent = data.error || 'Could not complete Step 5.';
     }
   } catch {
-    if (status) status.textContent = 'The setup is not running any more. Run foundry wizard again.';
+    if (status) status.textContent = 'The setup is not running any more. Run backthought wizard again.';
   } finally {
     if (btn) btn.disabled = stopped;
   }
@@ -950,7 +950,7 @@ async function handleStartImport(event) {
     }
     await pollImportStatus();
   } catch {
-    if (status) status.textContent = 'The setup is not running any more. Run foundry wizard again.';
+    if (status) status.textContent = 'The setup is not running any more. Run backthought wizard again.';
     if (startBtn) startBtn.disabled = stopped;
   }
 }
@@ -973,12 +973,12 @@ async function handleImportLater() {
     const res = await postJson('/api/step/6/skip');
     const data = await res.json();
     if (data.ok) {
-      if (status) status.textContent = 'Setup complete. Run `foundry import <archive>` whenever your Takeout export arrives.';
+      if (status) status.textContent = 'Setup complete. Run `backthought import <archive>` whenever your Takeout export arrives.';
       renderStaleCopy(null, data.vaultStatus);
       if (data.state) applyState(data.state);
     }
   } catch {
-    if (status) status.textContent = 'The setup is not running any more. Run foundry wizard again.';
+    if (status) status.textContent = 'The setup is not running any more. Run backthought wizard again.';
   }
 }
 

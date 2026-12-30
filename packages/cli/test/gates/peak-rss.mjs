@@ -18,7 +18,7 @@ function resolveBin(name) {
   return exe;
 }
 
-export const BIN = fileURLToPath(new URL('../../bin/foundry.mjs', import.meta.url));
+export const BIN = fileURLToPath(new URL('../../bin/backthought.mjs', import.meta.url));
 const DEFAULT_TIMEOUT_MS = 600_000;
 
 /** Call INSIDE the Node process being measured. RUSAGE_SELF on Linux excludes reaped children. */
@@ -30,7 +30,7 @@ export function ownPeakRssKiB() {
 export function cleanChildEnv(extra = {}) {
   const env = {};
   for (const [name, value] of Object.entries(process.env)) {
-    if (!/^(FOUNDRY_|VAULT_|NODE_OPTIONS$)/iu.test(name)) env[name] = value;
+    if (!/^(BACKTHOUGHT_|FOUNDRY_|VAULT_|NODE_OPTIONS$)/iu.test(name)) env[name] = value;
   }
   return { ...env, ...extra };
 }

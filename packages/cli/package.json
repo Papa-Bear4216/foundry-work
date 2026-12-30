@@ -1,11 +1,11 @@
 {
   "name": "foundry-cli",
-  "version": "0.0.0",
+  "version": "0.1.0",
   "private": true,
   "license": "MIT",
   "type": "module",
   "engines": { "node": "24.22.3" },
-  "bin": { "foundry": "./bin/foundry.mjs" },
+  "bin": { "backthought": "./bin/backthought.mjs" },
   "exports": "./dist/cli.js",
   "scripts": {
     "build": "npm --prefix ../importers run build && npm --prefix ../index run build && npm --prefix ../profiles run build && npm --prefix ../wizard run build && tsc -p tsconfig.json",

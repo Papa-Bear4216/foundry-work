@@ -59,7 +59,7 @@ if (process.env.V8_NPM_CLI) {
 } else {
   command('npm', installArgs);
 }
-const bin = win ? 'node_modules\\.bin\\foundry.cmd' : './node_modules/.bin/foundry';
+const bin = win ? 'node_modules\\.bin\\backthought.cmd' : './node_modules/.bin/backthought';
 function cliResult(args, input, env) {
   return win ? run('cmd.exe', ['/d', '/c', bin, ...args], input, env) : run(bin, args, input, env);
 }
@@ -68,21 +68,21 @@ function cli(args, input, env) {
   assert.equal(result.status, 0, result.stderr);
   return result.stdout;
 }
-assert.match(cli(['--version']), /0\.0\.0-v8\.0/);
+assert.match(cli(['--version']), /^backthought 0\.1\.0\r?\n$/u);
 const pass = 'V8 synthetic fixture only\n';
 cli(['init', '--vault', 'home', '--passphrase-stdin'], pass);
 await writeMultiPartTakeoutFolder(join(consumer, 'takeout'), { contactsCount: 5, calendarEvents: 4, mailMessages: 6 });
 assert(JSON.parse(cli(['import', 'takeout', '--vault', 'home', '--passphrase-stdin', '--json'], pass)).itemsAdded > 0);
 assert(JSON.parse(cli(['search', 'Synthetic', '--vault', 'home', '--passphrase-stdin', '--json'], pass)).results.length > 0);
 cli(['vault', 'verify', '--vault', 'home']);
-const installed = join(consumer, 'node_modules/foundry-v8-testers');
+const installed = join(consumer, 'node_modules/backthought');
 const requireInstalled = createRequire(join(installed, 'package.json'));
 assert(!existsSync(join(installed, 'node_modules/importers/dist/fixtures')), 'The tester package must not ship fixture generators');
 assert.deepEqual(JSON.parse(readFileSync(join(installed, 'node_modules/importers/package.json'), 'utf8')).exports, { '.': './dist/index.js' });
 // P-5a fix r1 m13: one step-1 wizard session through the INSTALLED package: its wizard export, its static files and
 // its child entry. The installed bin runs under this Node directly (not the .cmd shim, so a kill reaches it).
 {
-  const installedBin = join(installed, 'bin', 'foundry.mjs');
+  const installedBin = join(installed, 'bin', 'backthought.mjs');
   const wizard = spawn(process.execPath, [installedBin, 'wizard', '--no-browser', '--vault', 'home', '--timeout', '120'], {
     cwd: consumer, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, detached: !win,
   });
@@ -118,7 +118,7 @@ assert.deepEqual(JSON.parse(readFileSync(join(installed, 'node_modules/importers
     const exchange = await http('GET', `/?token=${match[2]}`, { Host: host });
     assert.equal(exchange.status, 303);
     const cookie = (exchange.headers['set-cookie']?.[0] ?? '').split(';')[0];
-    assert.match(cookie, new RegExp(`^foundry_wizard_${port}=[0-9a-f]{64}$`, 'u'));
+    assert.match(cookie, new RegExp(`^backthought_wizard_${port}=[0-9a-f]{64}$`, 'u'));
     for (const path of ['/', '/wizard.css', '/wizard.js']) {
       const res = await http('GET', path, { Host: host, Cookie: cookie });
       assert.equal(res.status, 200, `installed static ${path}`);
@@ -174,7 +174,7 @@ try {
   // The installed command without its binary: the fixed ADDON line and exit 2, no stack trace, no results.
   const searchWithout = cliResult(['search', 'Synthetic', '--vault', 'home', '--passphrase-stdin', '--json'], pass);
   assert.equal(searchWithout.status, 2, searchWithout.stderr);
-  assert.equal(searchWithout.stderr, 'foundry: the encrypted index engine could not be loaded [ADDON]\n');
+  assert.equal(searchWithout.stderr, 'backthought: the encrypted index engine could not be loaded [ADDON]\n');
   assert.equal(searchWithout.stdout, '');
 } finally {
   renameSync(binary + '.missing', binary);

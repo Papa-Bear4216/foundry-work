@@ -36,10 +36,10 @@ test('init: KDF runs once, prints the recovery key once, builds no index, refuse
 
 /** The NOT_EMPTY line for an owned `.init-<16 hex>` folder (name only) vs any unowned `.init-*` folder (fixed text). */
 const leftoverLine = (name, owned = true) => owned
-  ? `foundry: the target folder holds the folder "${name}"; if it is a leftover of an interrupted `
-    + '`foundry init`, delete it and try again [NOT_EMPTY]\n'
-  : 'foundry: the target folder holds a `.init-*` folder; if it is a leftover of an interrupted '
-    + '`foundry init`, delete it and try again [NOT_EMPTY]\n';
+  ? `backthought: the target folder holds the folder "${name}"; if it is a leftover of an interrupted `
+    + '`backthought init`, delete it and try again [NOT_EMPTY]\n'
+  : 'backthought: the target folder holds a `.init-*` folder; if it is a leftover of an interrupted '
+    + '`backthought init`, delete it and try again [NOT_EMPTY]\n';
 
 test('init builds in H/.init-<random> and renames it last; an interrupted init leaves no vault, keeps its staging folder, and the next init claims and removes the owned leftover (W5)', async t => {
   const dir = scratch(t);
@@ -101,7 +101,7 @@ test('init: a failure of the staging-marker write removes only what this run cre
     { stdin: PASSPHRASE + '\n', hooks: { failInitMarkerWrite: true } });
   assert.equal(failed.code, 2);
   assert.equal(failed.stdout, '');
-  assert.equal(failed.stderr, 'foundry: a file operation on the Foundry folder or its lock file failed (ENAMETOOLONG) [IO]\n');
+  assert.equal(failed.stderr, 'backthought: a file operation on the BackThought folder or its lock file failed (ENAMETOOLONG) [IO]\n');
   assert.deepEqual(readdirSync(home), [], 'no staging folder, no marker, no vault, no lock');
 });
 
@@ -124,8 +124,8 @@ test('linked folders: every command refuses H/vault or H/index when it is a symb
   symlinkSync(join(homeA, 'index'), indexLink, linkType);
   try {
     assert.ok(lstatSync(vaultLink).isSymbolicLink() || realpathSync.native(vaultLink) !== vaultLink, 'the link exists');
-    const line = which => `foundry: the ${which} folder in the Foundry folder is a symbolic link or junction; `
-      + `Foundry needs a real folder there [LINKED_FOLDER]\n`;
+    const line = which => `backthought: the ${which} folder in the BackThought folder is a symbolic link or junction; `
+      + `BackThought needs a real folder there [LINKED_FOLDER]\n`;
     for (const debug of [[], ['--debug']]) {
       for (const [label, argv, stdin, which, home] of [
         ['verify B', ['vault', 'verify', '--vault', homeB], '', 'vault', homeB],
@@ -148,7 +148,7 @@ test('linked folders: every command refuses H/vault or H/index when it is a symb
     const control = await runInline(dir, ['search', 'q', '--vault', homeA, '--passphrase-stdin'], { stdin: PASSPHRASE });
     assert.equal(control.code, 0, control.stderr);
     assert.deepEqual(readdirSync(homeB), ['vault']);
-    assert.equal(existsSync(join(homeA, 'foundry.lock')), false);
+    assert.equal(existsSync(join(homeA, 'backthought.lock')), false);
   } finally {
     // Remove the links themselves (never their targets) before the scratch folders are removed.
     rmSync(vaultLink, { force: true });
@@ -160,7 +160,7 @@ test('init and vault reset-passphrase refuse an empty new passphrase before any 
   const dir = scratch(t);
   const empty = await runInline(dir, ['init', '--vault', join(dir, 'h'), '--passphrase-stdin'], { stdin: '\n' });
   assert.equal(empty.code, 2);
-  assert.equal(empty.stderr, 'foundry: the new passphrase must not be empty [EMPTY_PASSPHRASE]\n');
+  assert.equal(empty.stderr, 'backthought: the new passphrase must not be empty [EMPTY_PASSPHRASE]\n');
   assert.equal(empty.kdf, 0);
   assert.equal(existsSync(join(dir, 'h', 'vault')), false);
 
@@ -168,7 +168,7 @@ test('init and vault reset-passphrase refuse an empty new passphrase before any 
   const reset = await runInline(dir, ['vault', 'reset-passphrase', '--vault', home, '--recovery-key-stdin', '--passphrase-stdin'],
     { stdin: `${recoveryKey}\n\n` });
   assert.equal(reset.code, 2);
-  assert.equal(reset.stderr, 'foundry: the new passphrase must not be empty [EMPTY_PASSPHRASE]\n');
+  assert.equal(reset.stderr, 'backthought: the new passphrase must not be empty [EMPTY_PASSPHRASE]\n');
   assert.equal(reset.kdf, 0);
 });
 
@@ -219,7 +219,7 @@ test('vault reset-passphrase: one KDF run; the new passphrase works, the old one
   assert.equal(fresh.code, 0, fresh.stderr);
   const old = await runInline(dir, ['index', 'rebuild', '--vault', home, '--passphrase-stdin'], { stdin: PASSPHRASE });
   assert.equal(old.code, 2);
-  assert.match(old.stderr, /^foundry: [^\n]+ \[(AUTH|MAC)\]\n$/u);
+  assert.match(old.stderr, /^backthought: [^\n]+ \[(AUTH|MAC)\]\n$/u);
   assert.ok(!old.stderr.includes('    at '), 'no stack trace without --debug');
   const recovery = await runInline(dir, ['index', 'rebuild', '--vault', home, '--recovery-key-stdin'], { stdin: recoveryKey });
   assert.equal(recovery.code, 0, recovery.stderr);
@@ -230,18 +230,18 @@ test('typed failures: missing vault, bad recovery key format, wrong recovery key
   const missing = await runInline(dir, ['search', 'q', '--vault', join(dir, 'nothing'), '--passphrase-stdin'], { stdin: PASSPHRASE });
   assert.equal(missing.code, 2);
   assert.equal(missing.stderr,
-    'foundry: no vault found in the Foundry folder; run `foundry init`, or give --vault <dir> [NO_VAULT]\n');
+    'backthought: no vault found in the BackThought folder; run `backthought init`, or give --vault <dir> [NO_VAULT]\n');
 
   const { home, recoveryKey } = await initVault(dir);
   const malformed = await runInline(dir, ['search', 'q', '--vault', home, '--recovery-key-stdin'], { stdin: 'TEST-ONLY-NOT-A-KEY' });
   assert.equal(malformed.code, 2);
-  assert.equal(malformed.stderr, 'foundry: the recovery key is not in the expected format [RECOVERY_KEY_FORMAT]\n');
+  assert.equal(malformed.stderr, 'backthought: the recovery key is not in the expected format [RECOVERY_KEY_FORMAT]\n');
 
   const { recoveryKey: otherKey } = await initVault(scratch(t));
   assert.notEqual(otherKey, recoveryKey);
   const wrong = await runInline(dir, ['search', 'q', '--vault', home, '--recovery-key-stdin', '--debug'], { stdin: otherKey });
   assert.equal(wrong.code, 2);
-  assert.match(wrong.stderr, /foundry: debug: /u);
+  assert.match(wrong.stderr, /backthought: debug: /u);
   assert.match(wrong.stderr, /\[(AUTH|MAC|KEY)\]\n$/u);
   assert.ok(!wrong.stderr.includes(otherKey));
   assert.equal(wrong.kdf, 0);

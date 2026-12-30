@@ -136,7 +136,7 @@ test('import failures: a missing archive path and a folder without archives are 
   mkdirSync(emptyFolder);
   const empty = await runInline(dir, ['import', emptyFolder, '--vault', home, '--passphrase-stdin'], { stdin: PASSPHRASE });
   assert.equal(empty.code, 2);
-  assert.match(empty.stderr, /^foundry: [^\n]+ \[EMPTY_ARCHIVE_DIR\]\n$/u, 'one stderr line');
+  assert.match(empty.stderr, /^backthought: [^\n]+ \[EMPTY_ARCHIVE_DIR\]\n$/u, 'one stderr line');
   assert.doesNotMatch(empty.stderr, /stored so far/u, 'nothing was stored');
 });
 
@@ -216,7 +216,7 @@ test('archive changed between Run A and Run B: exit 2 ARCHIVE_CHANGED, one line,
       assert.equal(called, 1);
       assert.equal(result.code, 2);
       assert.equal(result.stdout, '');
-      assert.match(result.stderr, /^foundry: [^\n]+ \[ARCHIVE_CHANGED\]\n$/u);
+      assert.match(result.stderr, /^backthought: [^\n]+ \[ARCHIVE_CHANGED\]\n$/u);
       assert.doesNotMatch(result.stderr, /stored so far/u, 'Run A deferred every item; nothing was stored');
       assert.equal(storedItems(home, recoveryKey, decodeRecoveryKey), 0, 'Run B stored nothing');
       if (label === 'mtime') {
@@ -240,7 +240,7 @@ test('Run B failure: one stderr line with the underlying code; "stored so far" o
     { stdin: PASSPHRASE, hooks: { failRunB: true } });
   assert.equal(none.code, 2);
   // After Run A started, repeating is always safe; nothing was stored, so the index is not behind.
-  assert.match(none.stderr, /^foundry: [^\n]+; repeating the import is safe \[IO\]\n$/u);
+  assert.match(none.stderr, /^backthought: [^\n]+; repeating the import is safe \[IO\]\n$/u);
   assert.doesNotMatch(none.stderr, /stored so far|INDEX_BEHIND|index is behind/u);
   assert.equal(storedItems(fresh.home, fresh.recoveryKey, decodeRecoveryKey), 0);
 
@@ -256,7 +256,7 @@ test('Run B failure: one stderr line with the underlying code; "stored so far" o
   assert.equal(some.code, 2);
   assert.equal(some.stdout, '');
   assert.match(some.stderr,
-    /^foundry: [^\n]+; the index is behind; run `foundry index rebuild`; items stored so far stay stored; repeating the import is safe \[IO\]\n$/u);
+    /^backthought: [^\n]+; the index is behind; run `backthought index rebuild`; items stored so far stay stored; repeating the import is safe \[IO\]\n$/u);
   const between = storedItems(used.home, used.recoveryKey, decodeRecoveryKey);
   assert.ok(between > before, 'Run A stored items before Run B failed');
   const retry = await runInline(dir, ['import', bigger.folder, '--vault', used.home, '--passphrase-stdin', '--json'], { stdin: PASSPHRASE });
@@ -276,14 +276,14 @@ test('final index update failure: one stderr line, the underlying code, "index i
   assert.equal(failed.code, 2);
   assert.equal(failed.stdout, '');
   assert.match(failed.stderr,
-    /^foundry: [^\n]+; the index is behind; run `foundry index rebuild`; items stored so far stay stored; repeating the import is safe \[IO\]\n$/u);
+    /^backthought: [^\n]+; the index is behind; run `backthought index rebuild`; items stored so far stay stored; repeating the import is safe \[IO\]\n$/u);
   assert.equal(storedItems(home, recoveryKey, decodeRecoveryKey), ITEMS);
 
   // Nothing new stored by this command: the index guidance stays, the "stored so far" claim does not.
   const again = await runInline(dir, ['import', folder, '--vault', home, '--passphrase-stdin'],
     { stdin: PASSPHRASE, hooks: { failFinalIndexUpdate: true } });
   assert.equal(again.code, 2);
-  assert.match(again.stderr, /^foundry: [^\n]+; the index is behind; run `foundry index rebuild`; repeating the import is safe \[IO\]\n$/u);
+  assert.match(again.stderr, /^backthought: [^\n]+; the index is behind; run `backthought index rebuild`; repeating the import is safe \[IO\]\n$/u);
 });
 
 test('index update between Run A and Run B fails after Run A stored items: one line with "index is behind", "stored so far" and "safe to repeat"', async t => {
@@ -300,7 +300,7 @@ test('index update between Run A and Run B fails after Run A stored items: one l
   assert.equal(failed.code, 2);
   assert.equal(failed.stdout, '');
   assert.match(failed.stderr,
-    /^foundry: [^\n]+; the index is behind; run `foundry index rebuild`; items stored so far stay stored; repeating the import is safe \[IO\]\n$/u);
+    /^backthought: [^\n]+; the index is behind; run `backthought index rebuild`; items stored so far stay stored; repeating the import is safe \[IO\]\n$/u);
   assert.ok(storedItems(used.home, used.recoveryKey, decodeRecoveryKey) > before, 'Run A stored items before the update failed');
   const retry = await runInline(dir, ['import', bigger.folder, '--vault', used.home, '--passphrase-stdin', '--json'], { stdin: PASSPHRASE });
   assert.equal(retry.code, 0, retry.stderr);
@@ -331,7 +331,7 @@ test('the first part of one export opens only the parts of that export, not ever
   rmSync(join(folder, otherParts[1]));
   const gap = await runInline(dir, ['import', join(folder, otherParts[0]), '--vault', home, '--passphrase-stdin'], { stdin: PASSPHRASE });
   assert.equal(gap.code, 2);
-  assert.match(gap.stderr, /^foundry: [^\n]+ \[INVALID_MULTIPART\]\n$/u);
+  assert.match(gap.stderr, /^backthought: [^\n]+ \[INVALID_MULTIPART\]\n$/u);
 });
 
 test('calendar search text: a long calendar name with many events and an early summary in a truncated event are searchable', async t => {

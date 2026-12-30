@@ -27,8 +27,8 @@ const NESTED_ARCHIVE_EXTS = new Set(['.zip', '.tar', '.gz', '.tgz', '.xz', '.bz2
 const ALLOWED_TEXT_EXTS = new Set([
   '.js', '.mjs', '.cjs', '.json', '.md', '.txt', '.html', '.css', '.cmd', '.sh', '.ps1', '.sha256', '.yaml', '.yml',
 ]);
-const ALLOWED_EXTENSIONLESS_TEXT = new Set(['LICENSE', 'THIRD_PARTY_NOTICES', 'SHA256SUMS', 'foundry']);
-const ARCHIVE_TARGET_RE = /^(foundry-[^/]+-(win32-x64|linux-x64))\.(zip|tar\.gz)$/u;
+const ALLOWED_EXTENSIONLESS_TEXT = new Set(['LICENSE', 'THIRD_PARTY_NOTICES', 'SHA256SUMS', 'backthought']);
+const ARCHIVE_TARGET_RE = /^(backthought-[^/]+-(win32-x64|linux-x64))\.(zip|tar\.gz)$/u;
 const WIN_RESERVED_NAME_RE = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)/iu;
 
 function cmpCodeUnit(a, b) {
@@ -141,7 +141,7 @@ function scanSingleArchive(archivePath, archiveName, pin, errors, logs) {
 
   const archMatch = ARCHIVE_TARGET_RE.exec(archiveName);
   if (!archMatch) {
-    errors.push(`${archiveName}: archive name does not match foundry-<ver>-<win32-x64|linux-x64>.(zip|tar.gz)`);
+    errors.push(`${archiveName}: archive name does not match backthought-<ver>-<win32-x64|linux-x64>.(zip|tar.gz)`);
     return;
   }
   const [, expectedRoot, expectedTarget, ext] = archMatch;
@@ -405,10 +405,10 @@ export function runSelfTest() {
         'win32-x64': { binarySha256: fakeNodeSha, licenseSha256: fakeNodeLicenseSha },
       },
     };
-    const baseName = 'foundry-0.1.0-linux-x64';
+    const baseName = 'backthought-0.1.0-linux-x64';
     const cleanAddon = Buffer.from('ELF-clean-addon-binary-payload-without-paths', 'utf8');
     const baseEntries = () => [
-      { name: `${baseName}/foundry`, data: Buffer.from('#!/bin/sh\necho ok\n', 'utf8'), mode: 0o755 },
+      { name: `${baseName}/backthought`, data: Buffer.from('#!/bin/sh\necho ok\n', 'utf8'), mode: 0o755 },
       { name: `${baseName}/runtime/node`, data: Buffer.from(fakeNodeBytes), mode: 0o755 },
       { name: `${baseName}/runtime/LICENSE`, data: Buffer.from(fakeNodeLicense), mode: 0o644 },
       { name: `${baseName}/app/node_modules/better-sqlite3-multiple-ciphers/prebuilds/linux-x64.node`, data: Buffer.from(cleanAddon), mode: 0o644 },
@@ -486,10 +486,10 @@ export function runSelfTest() {
     // 6. Clean ZIP with exact Node binary also passes; nested archive fails.
     const zipCleanDir = join(work, 'zip-clean');
     mkdirSync(zipCleanDir, { recursive: true });
-    const winName = 'foundry-0.1.0-win32-x64';
+    const winName = 'backthought-0.1.0-win32-x64';
     const zipFile = `${winName}.zip`;
     writeFileSync(join(zipCleanDir, zipFile), packZip([
-      { name: `${winName}/foundry.cmd`, data: Buffer.from('@echo off\r\n', 'utf8') },
+      { name: `${winName}/backthought.cmd`, data: Buffer.from('@echo off\r\n', 'utf8') },
       { name: `${winName}/runtime/node.exe`, data: Buffer.from(fakeNodeBytes) },
       { name: `${winName}/app/node_modules/better-sqlite3-multiple-ciphers/prebuilds/win32-x64.node`, data: Buffer.from(cleanAddon) },
     ]));

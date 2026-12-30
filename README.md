@@ -1,8 +1,8 @@
-# Foundry
+# BackThought
 
-> Working name. Status: **v1 candidate, not released.** Pre-release builds from this working repository are never shipped; public release awaits owner verification and P-8 publication.
+> Formerly working name "Foundry" (`D-26`). Status: **v1 candidate, not released.** Pre-release builds from this working repository are never shipped; public release awaits P-8 publication under `Dysfunction-Junction/backthought`.
 
-Foundry is an offline personal databank that runs on a computer you own. You point it at
+BackThought is an offline personal databank that runs on a computer you own. You point it at
 your data exports (starting with Google Takeout), it encrypts everything into an append-only,
 hash-chained vault on your disk, seals a tamper-evident second copy onto an external drive
 you choose, and lets you search your own history locally. Nothing is uploaded anywhere, and
@@ -13,36 +13,36 @@ nothing stays running in the background.
 
 ## What v1 does
 
-1. **Setup wizard (`foundry wizard`):** Loopback-only (`127.0.0.1`, random port, one-time
+1. **Setup wizard (`backthought wizard`):** Loopback-only (`127.0.0.1`, random port, one-time
    token, exits when closed) six-step setup covering hardware check, vault location,
    passphrase + printable 14-group recovery key, second-copy drive, profiles/consent, and
    first Takeout import. Every step has a command-line equivalent.
-2. **Guided Takeout import (`foundry import`):** Streams multi-part Google Takeout `.zip`
+2. **Guided Takeout import (`backthought import`):** Streams multi-part Google Takeout `.zip`
    archives (Mail, Contacts, Calendar) without unpacking to disk, with idempotent re-import
    and redaction-tombstone enforcement.
 3. **Encrypted append-only vault (`FVR1` + `foundry-keyring/2`):** Per-profile and
    per-collection random keys, signed segment manifests, and an independent Python reference
    reader (`packages/vault/reference/reader.py`).
-4. **Encrypted local search (`foundry search`):** SQLCipher-encrypted working index
+4. **Encrypted local search (`backthought search`):** SQLCipher-encrypted working index
    (fail-closed, FTS5 BM25) over everything imported, with zero network traffic.
-5. **Offline second copy & restore drill (`foundry vault copy/seal/drill/restore`):**
+5. **Offline second copy & restore drill (`backthought vault copy/seal/drill/restore`):**
    Mode B external-drive sessions (FAT32 refused), rollback/tamper detection, printable text
    and QR anchors, OS reminder scheduling, write-once ISO export, and read-only restore
    drills.
-6. **Key-destruction erasure & item redaction (`foundry profile/collection erase`, `foundry redact`, `foundry vault rekey`):**
+6. **Key-destruction erasure & item redaction (`backthought profile/collection erase`, `backthought redact`, `backthought vault rekey`):**
    Reports `hidden`, `removed from the index`, and `key destroyed on N of M copies` separately.
 
 ## Tested platforms (v1)
 
 - **Windows 10/11 (x64 only):** Per-user zip bundle + local `install.ps1` (PowerShell 5.1+,
   no administrator rights). Windows on ARM64 is refused. WinGet is deferred from v1 because
-  `winget validate` rejects `.cmd` nested portable launchers and Foundry does not ship an
+  `winget validate` rejects `.cmd` nested portable launchers and BackThought does not ship an
   unsigned wrapper `.exe`.
 - **Linux (x86_64, glibc 2.35+):** Per-user `.tar.gz` bundle + local `install.sh` (non-root).
   musl and older glibc are refused.
 - **macOS:** Deferred.
 
-> **Windows 11 Smart App Control: untested and not supported in unsigned v0.1.0 (`D-25`).** GitHub runners do not enforce Smart App Control, and passing CI is not evidence that Foundry runs with it enabled. Never disable Windows Smart App Control to run Foundry; Smart App Control verification (`O-2`) moves to the first SignPath-signed build after public release.
+> **Windows 11 Smart App Control: untested and not supported in unsigned v0.1.0 (`D-25`).** GitHub runners do not enforce Smart App Control, and passing CI is not evidence that BackThought runs with it enabled. Never disable Windows Smart App Control to run BackThought; Smart App Control verification (`O-2`) moves to the first SignPath-signed build after public release.
 
 | Tier | Machine | What runs |
 |---|---|---|
@@ -52,7 +52,7 @@ nothing stays running in the background.
 
 ## Install and verify
 
-Foundry installers **never download files from the internet**. Download the archive, matching
+BackThought installers **never download files from the internet**. Download the archive, matching
 installer script, and `SHA256SUMS` for a published release into the same folder, verify the
 checksum and build provenance (`gh attestation verify`), and run the local installer:
 
@@ -65,16 +65,16 @@ uninstall, and troubleshooting steps.
 ## Quick start
 
 ```sh
-foundry check
-foundry wizard
+backthought check
+backthought wizard
 ```
 
 Or command-line only:
 
 ```sh
-foundry init
-foundry import /path/to/takeout.zip
-foundry search "quarterly invoice"
+backthought init
+backthought import /path/to/takeout.zip
+backthought search "quarterly invoice"
 ```
 
 ## Documentation

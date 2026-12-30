@@ -83,13 +83,13 @@ function fakeSystem({
 }
 
 const job = (home, extra = {}) => ({
-  home, node: resolve('/opt/test-only/node'), cli: resolve('/opt/test-only/foundry.mjs'), cadence: 'weekly', verify: false, ...extra,
+  home, node: resolve('/opt/test-only/node'), cli: resolve('/opt/test-only/backthought.mjs'), cadence: 'weekly', verify: false, ...extra,
 });
 
 test('the job name is stable per Foundry home and the job runs the keyless reminder command', () => {
   assert.equal(reminderName('/srv/a'), reminderName('/srv/a/'));
   assert.notEqual(reminderName('/srv/a'), reminderName('/srv/b'));
-  assert.match(reminderName('/srv/a'), /^foundry-vault-reminder-[0-9a-f]{12}$/u);
+  assert.match(reminderName('/srv/a'), /^backthought-vault-reminder-[0-9a-f]{12}$/u);
   assert.deepEqual(reminderArgs(job('/srv/a', { verify: true })).slice(1), ['vault', 'reminder', '--vault', resolve('/srv/a'), '--verify']);
   assert.ok(!reminderArgs(job('/srv/a')).some(arg => /passphrase|recovery/u.test(arg)));
 });
@@ -112,8 +112,8 @@ test('Windows: per-user schtasks, logged-on only, a visible console that waits f
   // The action is the fixed console program with a fixed argv; only the validated paths vary (finding 21, R18-4).
   assert.match(xml, /<Command>%SystemRoot%\\System32\\cmd\.exe<\/Command>/u);
   const args = windowsConsoleArguments(job(home, { cadence: 'weekly', verify: true }));
-  assert.equal(args, `/d /v:off /s /c ""${resolve('/opt/test-only/node')}" "${resolve('/opt/test-only/foundry.mjs')}" vault reminder `
-    + `--vault "${resolve(home)}" --verify & set /p FOUNDRY_REMINDER_ENTER=Press Enter to close this window."`);
+  assert.equal(args, `/d /v:off /s /c ""${resolve('/opt/test-only/node')}" "${resolve('/opt/test-only/backthought.mjs')}" vault reminder `
+    + `--vault "${resolve(home)}" --verify & set /p BACKTHOUGHT_REMINDER_ENTER=Press Enter to close this window."`);
   assert.ok(xml.includes(`<Arguments>${args.replace(/&/gu, '&amp;').replace(/"/gu, '&quot;')}</Arguments>`));
   assert.equal(WINDOWS_CONSOLE, '%SystemRoot%\\System32\\cmd.exe');
   assert.deepEqual(readdirSync(home), [], 'the XML file is removed');
@@ -172,7 +172,7 @@ test('Linux: systemd --user units with a persistent timer; remove disables, conf
   assert.match(timer, /^Persistent=true$/mu);
   const service = readFileSync(join(unitDir, `${result.name}.service`), 'utf8');
   assert.match(service, /^Type=oneshot$/mu);
-  assert.match(service, /^ExecStart="[^"]+node" "[^"]+foundry\.mjs" "vault" "reminder" "--vault" "[^"]+"$/mu);
+  assert.match(service, /^ExecStart="[^"]+node" "[^"]+backthought\.mjs" "vault" "reminder" "--vault" "[^"]+"$/mu);
   assert.ok(system.calls.some(call => call.argv.join(' ') === `systemctl --user enable --now ${result.name}.timer`));
   assert.ok(system.calls.every(call => call.argv[0] !== 'sh' && call.argv[0] !== 'bash'));
   assert.deepEqual(reminderStatus(home, { platform: 'linux', run: system.run, configHome: config }).installed, ['systemd']);
@@ -226,7 +226,7 @@ test('Linux: without a user systemd the reminder falls back to a marked crontab 
   assert.equal(lines.length, 2);
   assert.equal(lines[0], '0 3 * * * /usr/bin/true # TEST ONLY other job');
   assert.equal(lines[1], cronLine(job(home, { cadence: 'daily', verify: true })));
-  assert.match(lines[1], /^@daily printf '[^'%]+' \| xargs -0 sh -c 'exec "\$@"' f # foundry-vault-reminder-[0-9a-f]{12}$/u);
+  assert.match(lines[1], /^@daily printf '[^'%]+' \| xargs -0 sh -c 'exec "\$@"' f # backthought-vault-reminder-[0-9a-f]{12}$/u);
   // Installing again replaces the line instead of adding a second one.
   installReminder(job(home, { cadence: 'weekly' }), { platform: 'linux', run: system.run, configHome: config });
   assert.equal(system.crontab().trim().split('\n').filter(line => line.includes(result.name)).length, 1);
@@ -310,13 +310,13 @@ test('the cron line runs a Node executable whose path contains "=" through a rea
 test('a cron argv whose executable path contains "=" round-trips exactly (finding 49)', () => {
   // `env --` read the first word as `NAME=value` when a folder name contains `=`; the decoded argv is run directly,
   // so `=` has no special meaning.
-  const argv = [resolve('/srv/a=b/node'), resolve('/srv/a=b/foundry.mjs'), 'vault', 'reminder', '--vault', resolve('/srv/a=b')];
+  const argv = [resolve('/srv/a=b/node'), resolve('/srv/a=b/backthought.mjs'), 'vault', 'reminder', '--vault', resolve('/srv/a=b')];
   const command = cronCommand(argv);
   assert.ok(!command.includes('env --'), command);
   assert.deepEqual(decodeCron(command), argv);
   assert.match(command, /^printf '[^']*' \| xargs -0 sh -c 'exec "\$@"' f$/u);
   assert.match(cronLine(job('/srv/a=b')),
-    /printf '[^']*' \| xargs -0 sh -c 'exec "\$@"' f # foundry-vault-reminder-[0-9a-f]{12}$/u);
+    /printf '[^']*' \| xargs -0 sh -c 'exec "\$@"' f # backthought-vault-reminder-[0-9a-f]{12}$/u);
 });
 
 /** The cron command field of a job's line: everything after the `@cadence` word, in UTF-8 bytes. */
@@ -505,7 +505,7 @@ test('Linux notification: notify-send with explicit argv only when a session bus
   assert.equal(calls.length, 0);
   assert.equal(notifyDesktop('TEST ONLY due', { env: { XDG_RUNTIME_DIR: '/run/user/1000' }, run, exists: path => path === '/run/user/1000/bus' }), 'notify-send');
   assert.equal(notifyDesktop('TEST ONLY due', { env: { DBUS_SESSION_BUS_ADDRESS: 'unix:path=/x' }, run, exists: () => false }), 'notify-send');
-  assert.deepEqual(calls[0], ['notify-send', '--app-name=Foundry', '--', 'Foundry second copy', 'TEST ONLY due']);
+  assert.deepEqual(calls[0], ['notify-send', '--app-name=BackThought', '--', 'BackThought second copy', 'TEST ONLY due']);
   const missing = () => ({ status: null, stdout: '', stderr: '' });
   assert.equal(notifyDesktop('TEST ONLY due', { env: { DBUS_SESSION_BUS_ADDRESS: 'unix:path=/x' }, run: missing }), 'none');
 });

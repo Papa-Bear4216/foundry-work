@@ -412,7 +412,7 @@ test('P-2b gate 7: after erasing partner, its consent record and custom binding 
   const consentSeq = JSON.parse((await h.ok(['consent', 'list', '--json'])).stdout).consents.find(c => c.profile === 'partner').eventSeq;
   const early = await h.run(redactArgv([consentSeq]));
   assert.equal(early.code, 2);
-  assert.equal(early.stderr, `foundry: ${REDACT_REFUSALS['subject-not-erased']} [REDACT_NOT_ALLOWED]\n`);
+  assert.equal(early.stderr, `backthought: ${REDACT_REFUSALS['subject-not-erased']} [REDACT_NOT_ALLOWED]\n`);
 
   // Erase partner: now the consent record is listed too (vault order), never with its note.
   await h.ok(['profile', 'erase', 'partner', '--confirm', 'partner']);
@@ -558,7 +558,7 @@ test('P-2b gate 9: every refusal reason; a batch with one bad seq writes nothing
   for (const [reason, seq] of cases) {
     const refused = await h.run(redactArgv([seq]));
     assert.equal(refused.code, 2, `${reason}: ${refused.stderr}`);
-    assert.equal(refused.stderr, `foundry: ${REDACT_REFUSALS[reason]} [REDACT_NOT_ALLOWED]\n`, reason);
+    assert.equal(refused.stderr, `backthought: ${REDACT_REFUSALS[reason]} [REDACT_NOT_ALLOWED]\n`, reason);
     assert.ok(!refused.stderr.includes(String(seq)), `${reason}: the seq is not echoed`);
   }
   // A batch with one good and one bad seq: the whole batch is refused before anything is written.
@@ -740,7 +740,7 @@ test('R31-4, R32-4: every batch on a vault with a torn open tail is refused reco
   for (const seqs of [[keptSeq, 999_999], [keptSeq]]) {
     const batch = await h.run(redactArgv(seqs));
     assert.equal(batch.code, 2, batch.stderr);
-    assert.equal(batch.stderr, `foundry: ${REDACT_REFUSALS['recovery-needed']} [REDACT_NOT_ALLOWED]
+    assert.equal(batch.stderr, `backthought: ${REDACT_REFUSALS['recovery-needed']} [REDACT_NOT_ALLOWED]
 `, `batch ${seqs.join(',')}`);
     assert.deepEqual(vaultSnapshot(vaultDir), snapshot, `batch ${seqs.join(',')}: read-only, the torn tail was not even repaired`);
   }
@@ -761,7 +761,7 @@ test('R31-4: a vault that only the writer can recover is refused before anything
   const snapshot = vaultSnapshot(vaultDir);
   const refused = await h.run(redactArgv([keptSeq]));
   assert.equal(refused.code, 2, refused.stderr);
-  assert.equal(refused.stderr, `foundry: ${REDACT_REFUSALS['recovery-needed']} [REDACT_NOT_ALLOWED]
+  assert.equal(refused.stderr, `backthought: ${REDACT_REFUSALS['recovery-needed']} [REDACT_NOT_ALLOWED]
 `);
   assert.deepEqual(vaultSnapshot(vaultDir), snapshot);
 });
@@ -1080,7 +1080,7 @@ test('R34-1: after an erase stopped just past the replacement publication, a res
     const refused = await h.run(argv);
     assert.equal(refused.code, 2, `${argv[0]}: ${refused.stderr}`);
     // R34-1 (c): fixed text that asks for the current keyring and never suggests `index rebuild`.
-    assert.equal(refused.stderr, `foundry: ${KEYRING_OLDER_TEXT} [KEYRING_OLDER]
+    assert.equal(refused.stderr, `backthought: ${KEYRING_OLDER_TEXT} [KEYRING_OLDER]
 `, argv.join(' '));
     assert.doesNotMatch(refused.stderr, /index rebuild/u);
   }
@@ -1151,7 +1151,7 @@ test('R33-2: redact status and erase status create, change, rename and delete no
   assert.deepEqual(await entryChangesDuring(h.home, statuses), [], 'no entry of the home changed');
   assert.deepEqual(listing(), before);
   // A stale lock (a dead holder on this host): status neither recovers nor removes it, and still answers.
-  const lockPath = join(h.home, 'foundry.lock');
+  const lockPath = join(h.home, 'backthought.lock');
   writeFileSync(lockPath, JSON.stringify({ pid: 2147483646, command: 'search', started: new Date(0).toISOString(), host: hostname() }));
   before = listing();
   assert.deepEqual(await entryChangesDuring(h.home, statuses), [], 'the stale lock was not recovered');

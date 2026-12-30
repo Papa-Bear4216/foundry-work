@@ -181,7 +181,7 @@ length of a transfer.
 - Restoring an older copy never brings withdrawn data back into view, and re-importing the
   same archive does not restore a redacted item.
 - The person who asked cannot check the erasure themselves: the vault's owner holds the
-  keys. Foundry provides a technical property, not proof to a third party.
+  keys. BackThought provides a technical property, not proof to a third party.
 - The product gives no legal advice. The docs point out that recording calls and storing
   other people's messages is regulated differently in different places, and that the user
   is responsible for their own use.

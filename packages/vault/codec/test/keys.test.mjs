@@ -498,13 +498,14 @@ test('the input guard inspects parsed options, declared positionals and scoped e
   assert.doesNotThrow(() => guardSecretInput(parsed(['--all', 'target']), {}, 1));
 
   for (const name of [
+    'BACKTHOUGHT_PASS', 'BACKTHOUGHT_PASSPHRASE', 'BACKTHOUGHT_MASTER_KEY', 'BACKTHOUGHT_RECOVERY_KEY', 'BACKTHOUGHT_TOKEN',
     'FOUNDRY_PASS', 'FOUNDRY_PASSWD', 'FOUNDRY_PASSWORD', 'FOUNDRY_VAULT_PASSPHRASE', 'FOUNDRY_VAULT_SECRET',
     'FOUNDRY_MASTER_KEY', 'FOUNDRY_RECOVERY_KEY', 'FOUNDRY_TOKEN', 'VAULT_PASSWORD',
   ]) {
     assert.throws(() => guardSecretInput(parsed([]), { [name]: '' }), /Secret environment variables are refused/u);
   }
   assert.doesNotThrow(() => guardSecretInput(parsed([]), {
-    FOUNDRY_PASSPHRASE: undefined, RESTIC_PASSWORD: first, BUILD_PASS: first, RECOVERY_MODE: first,
+    BACKTHOUGHT_PASSPHRASE: undefined, FOUNDRY_PASSPHRASE: undefined, RESTIC_PASSWORD: first, BUILD_PASS: first, RECOVERY_MODE: first,
   }));
 });
 

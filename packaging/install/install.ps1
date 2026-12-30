@@ -1,4 +1,4 @@
-# Foundry local-archive installer for Windows (x64, per-user, PowerShell 5.1+).
+# BackThought local-archive installer for Windows (x64, per-user, PowerShell 5.1+).
 # Never downloads from the network. Installs a verified local zip archive beside this script (or -Archive <path>).
 # Usage:
 #   powershell -ExecutionPolicy Bypass -File .\install.ps1 [-Archive <path>] [-Uninstall] [-AllowDowngrade]
@@ -12,12 +12,12 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
 # Stamped by packaging/bundle/build-bundle.mjs during bundle creation.
-$ExpectedVersion = '__FOUNDRY_VERSION__'
-$ExpectedArchiveName = '__FOUNDRY_ARCHIVE_NAME__'
-$ExpectedSha256 = '__FOUNDRY_ARCHIVE_SHA256__'
+$ExpectedVersion = '__BACKTHOUGHT_VERSION__'
+$ExpectedArchiveName = '__BACKTHOUGHT_ARCHIVE_NAME__'
+$ExpectedSha256 = '__BACKTHOUGHT_ARCHIVE_SHA256__'
 
 function Fail([string]$Message) {
-  [Console]::Error.WriteLine("foundry install: $Message")
+  [Console]::Error.WriteLine("backthought install: $Message")
   exit 1
 }
 
@@ -94,11 +94,11 @@ function Get-NativeArchitecture {
 }
 
 function Broadcast-EnvironmentChange {
-  if (-not ('FoundryEnvNotify' -as [type])) {
+  if (-not ('BackThoughtEnvNotify' -as [type])) {
     Add-Type -TypeDefinition @"
 using System;
 using System.Runtime.InteropServices;
-public static class FoundryEnvNotify {
+public static class BackThoughtEnvNotify {
   [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
   public static extern IntPtr SendMessageTimeout(
     IntPtr hWnd, uint Msg, UIntPtr wParam, string lParam, uint fuFlags, uint uTimeout, out UIntPtr lpdwResult);
@@ -107,7 +107,7 @@ public static class FoundryEnvNotify {
   }
   try {
     $res = [UIntPtr]::Zero
-    [void][FoundryEnvNotify]::SendMessageTimeout([IntPtr]0xffff, 0x001A, [UIntPtr]::Zero, 'Environment', 0x0002, 2000, [ref]$res)
+    [void][BackThoughtEnvNotify]::SendMessageTimeout([IntPtr]0xffff, 0x001A, [UIntPtr]::Zero, 'Environment', 0x0002, 2000, [ref]$res)
   } catch {
     # Non-fatal on headless sessions without a desktop window station.
   }
@@ -278,12 +278,12 @@ if ([string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
   Fail 'LOCALAPPDATA environment variable is not set.'
 }
 
-$InstallRoot = Join-Path (Join-Path $env:LOCALAPPDATA 'Programs') 'Foundry'
+$InstallRoot = Join-Path (Join-Path $env:LOCALAPPDATA 'Programs') 'BackThought'
 $VersionsDir = Join-Path $InstallRoot 'versions'
 $BinDir = Join-Path $InstallRoot 'bin'
-$LauncherPath = Join-Path $BinDir 'foundry.cmd'
-$VaultDefault = if (-not [string]::IsNullOrWhiteSpace($env:USERPROFILE)) { Join-Path $env:USERPROFILE 'Foundry' } else { '%USERPROFILE%\Foundry' }
-$ConfigDir = Join-Path $env:LOCALAPPDATA 'Foundry-config'
+$LauncherPath = Join-Path $BinDir 'backthought.cmd'
+$VaultDefault = if (-not [string]::IsNullOrWhiteSpace($env:USERPROFILE)) { Join-Path $env:USERPROFILE 'BackThought' } else { '%USERPROFILE%\BackThought' }
+$ConfigDir = Join-Path $env:LOCALAPPDATA 'BackThought-config'
 
 if ($Uninstall) {
   if (Test-IsReparsePoint $InstallRoot) { Fail "Refusing reparse point at install root: $InstallRoot" }
@@ -309,19 +309,19 @@ if ($Uninstall) {
   }
   Remove-EmptyDirectoriesBottomUp $InstallRoot @($BinDir, $VersionsDir, $InstallRoot)
   Update-UserPath $BinDir $true
-  Write-Output 'Foundry uninstalled. Only manifest-listed files and the Foundry launcher were removed.'
+  Write-Output 'BackThought uninstalled. Only manifest-listed files and the BackThought launcher were removed.'
   Write-Output "Untouched vault location (default): $VaultDefault"
   Write-Output "Untouched config location: $ConfigDir"
   exit 0
 }
 
 # 1. Check stamped constants and native OS architecture (refuse ARM64 / non-AMD64).
-if ($ExpectedVersion -match '^__FOUNDRY_' -or $ExpectedSha256 -notmatch '^[0-9a-fA-F]{64}$') {
+if ($ExpectedVersion -match '^__BACKTHOUGHT_' -or $ExpectedSha256 -notmatch '^[0-9a-fA-F]{64}$') {
   Fail 'This install.ps1 template has not been stamped with a release version and SHA-256.'
 }
 $arch = Get-NativeArchitecture
 if ($arch -ne 'AMD64') {
-  Fail "Unsupported Windows architecture '$arch'. Foundry v1 supports Windows x64 (AMD64) only; ARM64 is not supported."
+  Fail "Unsupported Windows architecture '$arch'. BackThought v1 supports Windows x64 (AMD64) only; ARM64 is not supported."
 }
 
 # Resolve local archive path (never downloads).
@@ -346,12 +346,12 @@ if (Test-Path -LiteralPath $currentMetaPath) {
 if (-not [string]::IsNullOrWhiteSpace($currentVersion)) {
   $cmp = Compare-Semver $ExpectedVersion $currentVersion
   if ($cmp -lt 0 -and -not $AllowDowngrade) {
-    Fail "Installed Foundry version $currentVersion is newer than $ExpectedVersion. Pass -AllowDowngrade to override."
+    Fail "Installed BackThought version $currentVersion is newer than $ExpectedVersion. Pass -AllowDowngrade to override."
   }
 }
 
 # 2. Copy archive to a new private temp directory, then hash THAT copy.
-$tempDir = New-PrivateTempDir 'foundry-inst-'
+$tempDir = New-PrivateTempDir 'backthought-inst-'
 $stagingDir = $null
 try {
   $localCopy = Join-Path $tempDir $ExpectedArchiveName
@@ -366,7 +366,7 @@ try {
   $stagingDir = Join-Path $VersionsDir ('.staging-' + [guid]::NewGuid().ToString('N').Substring(0, 12))
   New-Item -ItemType Directory -Path $stagingDir -Force | Out-Null
   $stagingFull = [System.IO.Path]::GetFullPath($stagingDir).TrimEnd('\') + '\'
-  $expectedPrefix = "foundry-$ExpectedVersion-win32-x64/"
+  $expectedPrefix = "backthought-$ExpectedVersion-win32-x64/"
 
   Add-Type -AssemblyName System.IO.Compression.FileSystem
   $zip = [System.IO.Compression.ZipFile]::OpenRead($localCopy)
@@ -397,16 +397,16 @@ try {
 
   Assert-ManifestValid $stagingDir
 
-  # 4. Run staged `foundry check --json` (must load bundled Node and SQLCipher addon).
-  $stagedCmd = Join-Path $stagingDir 'foundry.cmd'
-  if (-not (Test-Path -LiteralPath $stagedCmd)) { Fail 'Staged bundle is missing foundry.cmd.' }
+  # 4. Run staged `backthought check --json` (must load bundled Node and SQLCipher addon).
+  $stagedCmd = Join-Path $stagingDir 'backthought.cmd'
+  if (-not (Test-Path -LiteralPath $stagedCmd)) { Fail 'Staged bundle is missing backthought.cmd.' }
   $cmdExe = Join-Path $env:SystemRoot 'System32\cmd.exe'
   $checkProc = Start-Process -FilePath $cmdExe -ArgumentList @('/d', '/s', '/c', "`"`"$stagedCmd`" check --json`"") -NoNewWindow -Wait -PassThru
   if ($checkProc.ExitCode -ne 0) {
-    Fail "Staged 'foundry check' failed with exit code $($checkProc.ExitCode). Existing installation was left untouched."
+    Fail "Staged 'backthought check' failed with exit code $($checkProc.ExitCode). Existing installation was left untouched."
   }
 
-  # 5. Rename into versions\<ver> (same-version repair via rename-aside), then atomically replace bin\foundry.cmd.
+  # 5. Rename into versions\<ver> (same-version repair via rename-aside), then atomically replace bin\backthought.cmd.
   $targetVersionDir = Join-Path $VersionsDir $ExpectedVersion
   $backupDir = $null
   if (Test-Path -LiteralPath $targetVersionDir) {
@@ -424,11 +424,11 @@ try {
   }
 
   New-Item -ItemType Directory -Path $BinDir -Force | Out-Null
-  $launcherTmp = Join-Path $BinDir ('.foundry-' + [guid]::NewGuid().ToString('N').Substring(0, 8) + '.cmd')
+  $launcherTmp = Join-Path $BinDir ('.backthought-' + [guid]::NewGuid().ToString('N').Substring(0, 8) + '.cmd')
   $launcherBody = @(
     '@echo off'
     'setlocal DisableDelayedExpansion'
-    "`"%~dp0..\versions\$ExpectedVersion\foundry.cmd`" %* & exit /b"
+    "`"%~dp0..\versions\$ExpectedVersion\backthought.cmd`" %* & exit /b"
     ''
   ) -join "`r`n"
   $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
@@ -452,9 +452,9 @@ try {
     }
   }
 
-  Write-Output "Installed Foundry $ExpectedVersion to $targetVersionDir"
+  Write-Output "Installed BackThought $ExpectedVersion to $targetVersionDir"
   Write-Output "Launcher: $LauncherPath"
-  Write-Output 'Open a new terminal and run `foundry check` to verify.'
+  Write-Output 'Open a new terminal and run `backthought check` to verify.'
 } finally {
   if ($null -ne $stagingDir -and (Test-Path -LiteralPath $stagingDir)) {
     try {

@@ -110,7 +110,7 @@ test('(P-2d 1) export with the keyring: credential, one event, listed apart in v
   const exported = await keyedExport(h, 'with-key.iso');
   assert.equal(exported.code, 0, exported.stderr);
   assert.equal(exported.kdf, 1, 'one fresh credential, no key cache');
-  assert.match(exported.stderr, /^foundry: warning: --include-keyring-irreversible .*can never be destroyed/u);
+  assert.match(exported.stderr, /^backthought: warning: --include-keyring-irreversible .*can never be destroyed/u);
   const json = JSON.parse(exported.stdout);
   assert.equal(json.keyringIncluded, true);
   assert.match(json.isoExport, /^iso-[0-9a-f]{8}$/u);
@@ -216,8 +216,8 @@ test('(P-2d 2) export without the flag: no credential, no event, no register, be
   const plainText = await runInline(h.dir, ['vault', 'export-iso', join(h.dir, 'plain-text.iso'), '--vault', h.home]);
   assert.equal(plainText.code, 0, plainText.stderr);
   assert.ok(plainText.stdout.includes(`\n${json.openFilesNotExported} file(s) of the open segment are not on the image; `
-    + 'run `foundry vault seal` first to include them.\n'), plainText.stdout);
-  assert.doesNotMatch(plainText.stdout, /^Run `foundry vault seal`/mu);
+    + 'run `backthought vault seal` first to include them.\n'), plainText.stdout);
+  assert.doesNotMatch(plainText.stdout, /^Run `backthought vault seal`/mu);
   const refused = await runInline(h.dir, ['vault', 'export-iso', join(h.dir, 'x.iso'), '--vault', h.home, '--passphrase-stdin'], STDIN);
   assert.equal(refused.code, 1);
   assert.match(refused.stderr, /\[USAGE\]\n$/u);
@@ -291,10 +291,10 @@ test('(P-2d fix r1 M7, B3) output refusals come before the lock, the credential 
   assert.ok(!existsSync(join(h.home, REGISTER_NAME)));
   const register = await runInline(h.dir, keyedArgs(join(h.home, REGISTER_NAME)), noStdin);
   assert.equal(register.code, 1);
-  assert.match(register.stderr, /image must be written outside the Foundry folder \[USAGE\]\n$/u);
+  assert.match(register.stderr, /image must be written outside the BackThought folder \[USAGE\]\n$/u);
   assert.equal(register.kdf, 0);
   const homeRoot = await runInline(h.dir, keyedArgs(join(h.home, 'x.iso')), noStdin);
-  assert.match(homeRoot.stderr, /outside the Foundry folder \[USAGE\]\n$/u);
+  assert.match(homeRoot.stderr, /outside the BackThought folder \[USAGE\]\n$/u);
   assert.equal(exportEvents(h.home).length, 0);
   assert.ok(!existsSync(join(h.home, REGISTER_NAME)), 'nothing was recorded');
 });
@@ -325,7 +325,7 @@ test('(P-2d fix r1 B2) the reported open count is what the image leaves out; the
   assert.match(own.stdout, /^Recorded as ISO export iso-[0-9a-f]{8}: .* Its own record is in the open segment, so it is not on this image\.$/mu);
   // Fix r2 (m3): the count is on its own line; the hint is not there (only the export's own record is missing).
   assert.match(own.stdout, /^1 file\(s\) of the open segment are not on the image\.$/mu);
-  assert.doesNotMatch(own.stdout, /foundry vault seal/u);
+  assert.doesNotMatch(own.stdout, /backthought vault seal/u);
   const ownJson = await runInline(dir, ['vault', 'export-iso', join(dir, 'own.json.iso'), '--vault', fresh,
     '--include-keyring-irreversible', '--passphrase-stdin', '--json'], STDIN);
   const parsed = JSON.parse(ownJson.stdout);
@@ -337,7 +337,7 @@ test('(P-2d fix r1 B2) the reported open count is what the image leaves out; the
   assert.equal(parsed.openFilesNotExported, plain.openFilesNotExported, 'the same open files the image leaves out');
   const text = await runInline(dir, ['vault', 'export-iso', join(dir, 'text.iso'), '--vault', fresh,
     '--include-keyring-irreversible', '--passphrase-stdin'], STDIN);
-  assert.match(text.stdout, /^\d+ file\(s\) of the open segment are not on the image\.\nRun `foundry vault seal` first to include them\.$/mu);
+  assert.match(text.stdout, /^\d+ file\(s\) of the open segment are not on the image\.\nRun `backthought vault seal` first to include them\.$/mu);
 });
 
 test('(P-2d fix r2 m3) a first export from an empty open segment reports its own record as the one open file', async t => {
@@ -380,7 +380,7 @@ test('(P-2d fix r1 M6) a drive copy labelled like an export is shown as a drive 
   const json = JSON.parse((await h.ok(['erase', 'status', ERASED, '--json'])).stdout);
   assert.deepEqual(json.keyDestroyed, { onCopies: 1, ofCopies: 3, stillHolding: [name, name] });
   const text = (await h.ok(['erase', 'status', ERASED])).stdout;
-  assert.match(text, new RegExp(`; not confirmed: ${name} \\(a copy is confirmed after a \`foundry vault seal\``, 'u'));
+  assert.match(text, new RegExp(`; not confirmed: ${name} \\(a copy is confirmed after a \`backthought vault seal\``, 'u'));
   assert.match(text, new RegExp(`; still holds the old key: ${name} \\(an ISO export with the keyring cannot be resealed\\)$`, 'mu'));
   // After the drive's seal only the export is left, and it is still shown as an export.
   await h.ok(['vault', 'seal', join(h.dir, 'drive')], { ...STDIN, hooks: { secondCopyProbe: ntfs } });

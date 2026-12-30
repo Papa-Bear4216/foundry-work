@@ -16,7 +16,7 @@ import {
   WIZARD_COMMANDS, WIZARD_STATE_FILE, writeHomePointer, writeSettings, writeWizardProgress,
 } from '../dist/index.js';
 
-const REAL_CLI = fileURLToPath(new URL('../../cli/bin/foundry.mjs', import.meta.url));
+const REAL_CLI = fileURLToPath(new URL('../../cli/bin/backthought.mjs', import.meta.url));
 
 function rawHttp(port, { method = 'GET', path = '/', headers = {}, body = '' } = {}) {
   return new Promise((resolveReq, rejectReq) => {
@@ -70,6 +70,7 @@ function isolatedEnv(root) {
   mkdirSync(userHome, { recursive: true });
   return {
     ...process.env,
+    BACKTHOUGHT_HOME: undefined,
     FOUNDRY_HOME: undefined,
     LOCALAPPDATA: localApp,
     XDG_CONFIG_HOME: xdg,
@@ -82,19 +83,19 @@ describe('A-63 home pointer file', () => {
   it('computes platform pointer paths and validates paths strictly', () => {
     assert.equal(
       pointerPath({ LOCALAPPDATA: 'C:\\Users\\alice\\AppData\\Local', USERPROFILE: 'C:\\Users\\alice' }, 'win32'),
-      'C:\\Users\\alice\\AppData\\Local\\Foundry-config\\home.json',
+      'C:\\Users\\alice\\AppData\\Local\\BackThought-config\\home.json',
     );
     assert.equal(
       pointerPath({ LOCALAPPDATA: 'relative\\bad', USERPROFILE: 'C:\\Users\\alice' }, 'win32'),
-      'C:\\Users\\alice\\AppData\\Local\\Foundry-config\\home.json',
+      'C:\\Users\\alice\\AppData\\Local\\BackThought-config\\home.json',
     );
     assert.equal(
       pointerPath({ XDG_CONFIG_HOME: '/srv/acct/.cfg', HOME: '/srv/acct' }, 'linux'),
-      '/srv/acct/.cfg/foundry/home.json',
+      '/srv/acct/.cfg/backthought/home.json',
     );
     assert.equal(
       pointerPath({ XDG_CONFIG_HOME: 'relative/cfg', HOME: '/srv/acct' }, 'linux'),
-      '/srv/acct/.config/foundry/home.json',
+      '/srv/acct/.config/backthought/home.json',
     );
 
     // Windows rejects \foo, UNC, \\?\, \\.\, roots, relative, non-normalized, reserved names, ADS, trailing space/dot

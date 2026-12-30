@@ -33,7 +33,7 @@ import { rankedLock } from 'vault';
 import { CliError } from './errors.ts';
 import { errnoCode, fileErrorMessage, NOT_REGULAR, readSmallRegularFile, withFixedFileErrors } from './files.ts';
 
-export const LOCK_NAME = 'foundry.lock';
+export const LOCK_NAME = 'backthought.lock';
 export const RECOVERY_NAME = `${LOCK_NAME}.recover`;
 
 export interface LockInfo {
@@ -151,8 +151,8 @@ function recoverStale(path: string, holder: LockInfo, info: LockInfo, hooks: Loc
   const guard = `${path}.recover`; // `H/foundry.lock.recover` (RECOVERY_NAME)
   requireRegularOrAbsent(guard);
   if (!tryCreate(guard, info, hooks)) {
-    throw new CliError('BUSY', `another foundry command is recovering the lock; try again shortly. If no foundry command is `
-      + `running, delete the file ${RECOVERY_NAME} in the Foundry folder`);
+    throw new CliError('BUSY', `another backthought command is recovering the lock; try again shortly. If no backthought command is `
+      + `running, delete the file ${RECOVERY_NAME} in the BackThought folder`);
   }
   try {
     const again = readLock(path);
@@ -203,18 +203,18 @@ function takeLock(path: string, command: string, notice: (line: string) => void,
     if (holder === 'missing') continue; // released in between: try again
     if (holder === 'not-regular') throw notRegularError();
     if (holder === 'unreadable') {
-      throw new CliError('BUSY', `the lock file ${LOCK_NAME} in the Foundry folder cannot be read; another foundry command `
-        + `may be starting. If no foundry command is running, delete that file and try again`);
+      throw new CliError('BUSY', `the lock file ${LOCK_NAME} in the BackThought folder cannot be read; another backthought command `
+        + `may be starting. If no backthought command is running, delete that file and try again`);
     }
     if (holder.host === info.host && !isProcessAlive(holder.pid)) {
       if (recoverStale(path, holder, info, hooks)) {
-        notice(`foundry: notice: recovered a stale lock from process ${holder.pid} (${holder.command}, started ${holder.started})\n`);
+        notice(`backthought: notice: recovered a stale lock from process ${holder.pid} (${holder.command}, started ${holder.started})\n`);
       }
       continue;
     }
     throw new CliError('BUSY',
-      `another foundry command is running (process ${holder.pid}, ${holder.command}, started ${holder.started}`
+      `another backthought command is running (process ${holder.pid}, ${holder.command}, started ${holder.started}`
       + `${holder.host === info.host ? '' : ', on another computer'})`);
   }
-  throw new CliError('BUSY', 'another foundry command took the lock first');
+  throw new CliError('BUSY', 'another backthought command took the lock first');
 }

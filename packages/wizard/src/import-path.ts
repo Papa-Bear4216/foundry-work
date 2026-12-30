@@ -258,7 +258,7 @@ export function checkImportPath(
     return {
       ok: false,
       warnings: [],
-      error: 'The archive path cannot be inside your Foundry vault folder or contain it.',
+      error: 'The archive path cannot be inside your BackThought vault folder or contain it.',
     };
   }
 
@@ -280,7 +280,7 @@ export function checkImportPath(
       const freeBytes = Number(fsStats.bavail) * Number(fsStats.bsize);
       if (Number.isFinite(freeBytes) && freeBytes < estimatedBytes * 2) {
         warnings.push(
-          'Free disk space on your Foundry drive is low compared to this archive. Free up space before importing large archives.',
+          'Free disk space on your BackThought drive is low compared to this archive. Free up space before importing large archives.',
         );
       }
     } catch {

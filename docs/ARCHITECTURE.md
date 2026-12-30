@@ -606,7 +606,7 @@ Limits, to be printed in the docs and shown in the erase dialog:
 
 1. Erasure is only as complete as the destruction of every copy of the key. An old keyring
    on a forgotten backup, or burned to write-once media, keeps the data readable to anyone
-   who also has the passphrase or recovery key. Copies Foundry did not make are invisible
+   who also has the passphrase or recovery key. Copies BackThought did not make are invisible
    to it: file-history and shadow-copy features of the operating system, and the version
    history of a cloud-sync folder. The wizard warns when the vault folder is inside one.
 2. Flash storage may retain old blocks of an overwritten keyring. Someone with the
@@ -614,11 +614,11 @@ Limits, to be printed in the docs and shown in the erase dialog:
    product's reach; it is not a forensic guarantee.
 3. Ciphertext of erased data stays in sealed segments forever. Its size and the fact that
    it existed remain visible.
-4. Data already copied out of Foundry (exports, screenshots, model prompts sent elsewhere
+4. Data already copied out of BackThought (exports, screenshots, model prompts sent elsewhere
    by the user) is outside its control.
 5. Erasing one item by re-key costs a rewrite of that collection.
 6. The person who asked cannot check it. The vault's owner holds the keys, so erasure is
-   the owner's act and the owner's word. Foundry provides a technical property. It does
+   the owner's act and the owner's word. BackThought provides a technical property. It does
    not provide proof to a third party or compliance with any particular law.
 
 ## 6. Index

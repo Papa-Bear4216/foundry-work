@@ -11,7 +11,7 @@ import { runCli } from '../dist/cli.js';
 import { getKdfCallCountForTest, resetKdfCallCountForTest } from '../../vault/codec/dist/keyring.js';
 
 /** The checked-in launcher that `package.json` `bin` points at (it loads `dist/main.js`). */
-export const BIN = fileURLToPath(new URL('../bin/foundry.mjs', import.meta.url));
+export const BIN = fileURLToPath(new URL('../bin/backthought.mjs', import.meta.url));
 export const PASSPHRASE = 'TEST ONLY cli passphrase';
 
 /** Restore write bits on a tree (sealed POSIX vault segments are read-only) so a test can remove or replace it. */
@@ -41,7 +41,7 @@ export function scratch(t, prefix = 'foundry-cli-') {
 export function cleanEnv(extra = {}) {
   const env = {};
   for (const [name, value] of Object.entries(process.env)) {
-    if (!/^(FOUNDRY_|VAULT_)/iu.test(name)) env[name] = value;
+    if (!/^(BACKTHOUGHT_|FOUNDRY_|VAULT_)/iu.test(name)) env[name] = value;
   }
   return { ...env, ...extra };
 }

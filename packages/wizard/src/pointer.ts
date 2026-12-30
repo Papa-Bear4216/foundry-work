@@ -27,7 +27,7 @@ import { dirname, join, posix, win32 } from 'node:path';
 import process from 'node:process';
 
 export const HOME_POINTER_ERROR_CODE = 'INVALID_HOME_POINTER';
-export const HOME_POINTER_ERROR_MESSAGE = 'Foundry home pointer is invalid. Run the setup wizard to repair it.';
+export const HOME_POINTER_ERROR_MESSAGE = 'BackThought home pointer is invalid. Run the setup wizard to repair it.';
 const MAX_POINTER_BYTES = 16 * 1024;
 const MAX_HOME_PATH_CHARS = 4096;
 const WINDOWS_DRIVE_PREFIX = /^[A-Za-z]:\\/u;
@@ -96,7 +96,7 @@ export function defaultHomePath(
   platform: string = process.platform,
 ): string {
   const base = userHome(env, platform);
-  return platform === 'win32' ? win32.normalize(win32.join(base, 'Foundry')) : posix.normalize(posix.join(base, 'Foundry'));
+  return platform === 'win32' ? win32.normalize(win32.join(base, 'BackThought')) : posix.normalize(posix.join(base, 'BackThought'));
 }
 
 /** Absolute path of the per-user home pointer file. */
@@ -110,13 +110,13 @@ export function pointerPath(
       && !localAppData.startsWith('\\\\') && !CONTROL_CHARS.test(localAppData)
       ? win32.normalize(localAppData)
       : win32.join(userHome(env, platform), 'AppData', 'Local');
-    return win32.join(base, 'Foundry-config', 'home.json');
+    return win32.join(base, 'BackThought-config', 'home.json');
   }
   const xdg = env.XDG_CONFIG_HOME;
   const base = typeof xdg === 'string' && xdg.startsWith('/') && !CONTROL_CHARS.test(xdg)
     ? posix.normalize(xdg)
     : posix.join(userHome(env, platform), '.config');
-  return posix.join(base, 'foundry', 'home.json');
+  return posix.join(base, 'backthought', 'home.json');
 }
 
 /**

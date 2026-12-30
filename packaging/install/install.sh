@@ -1,21 +1,21 @@
 #!/bin/sh
-# Foundry local-archive installer for Linux (x86_64, glibc 2.35+, per-user, non-root).
+# BackThought local-archive installer for Linux (x86_64, glibc 2.35+, per-user, non-root).
 # Never downloads from the network. Installs a verified local tar.gz archive beside this script (or --archive <path>).
 # Usage:
 #   sh ./install.sh [--archive <path>] [--uninstall] [--allow-downgrade]
 set -eu
 
 # Stamped by packaging/bundle/build-bundle.mjs during bundle creation.
-EXPECTED_VERSION='__FOUNDRY_VERSION__'
-EXPECTED_ARCHIVE_NAME='__FOUNDRY_ARCHIVE_NAME__'
-EXPECTED_SHA256='__FOUNDRY_ARCHIVE_SHA256__'
+EXPECTED_VERSION='__BACKTHOUGHT_VERSION__'
+EXPECTED_ARCHIVE_NAME='__BACKTHOUGHT_ARCHIVE_NAME__'
+EXPECTED_SHA256='__BACKTHOUGHT_ARCHIVE_SHA256__'
 
 ARCHIVE_ARG=''
 UNINSTALL=0
 ALLOW_DOWNGRADE=0
 
 fail() {
-  printf 'foundry install: %s\n' "$1" >&2
+  printf 'backthought install: %s\n' "$1" >&2
   exit 1
 }
 
@@ -52,7 +52,7 @@ done
 
 # Refuse root for BOTH install and uninstall before touching any path or manifest.
 if [ "$(id -u)" -eq 0 ]; then
-  fail 'Do not run the Foundry installer as root. Install or uninstall per-user under your own account.'
+  fail 'Do not run the BackThought installer as root. Install or uninstall per-user under your own account.'
 fi
 
 case "${XDG_DATA_HOME:-}" in
@@ -60,14 +60,14 @@ case "${XDG_DATA_HOME:-}" in
   *)  DATA_HOME="$HOME/.local/share" ;;
 esac
 case "${XDG_CONFIG_HOME:-}" in
-  /*) CONFIG_DIR="$XDG_CONFIG_HOME/foundry" ;;
-  *)  CONFIG_DIR="$HOME/.config/foundry" ;;
+  /*) CONFIG_DIR="$XDG_CONFIG_HOME/backthought" ;;
+  *)  CONFIG_DIR="$HOME/.config/backthought" ;;
 esac
 
-INSTALL_ROOT="$DATA_HOME/foundry-app"
+INSTALL_ROOT="$DATA_HOME/backthought-app"
 VERSIONS_DIR="$INSTALL_ROOT/versions"
 BIN_DIR="$HOME/.local/bin"
-SYMLINK_PATH="$BIN_DIR/foundry"
+SYMLINK_PATH="$BIN_DIR/backthought"
 CURRENT_META="$INSTALL_ROOT/current.version"
 
 is_safe_rel_path() {
@@ -155,7 +155,7 @@ is_our_symlink() {
   [ -L "$SYMLINK_PATH" ] || return 1
   link_target=$(readlink "$SYMLINK_PATH" 2>/dev/null || true)
   case "$link_target" in
-    "$VERSIONS_DIR/"*/foundry) return 0 ;;
+    "$VERSIONS_DIR/"*/backthought) return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -167,10 +167,10 @@ if [ "$UNINSTALL" -eq 1 ]; then
     if is_our_symlink; then
       rm -f "$SYMLINK_PATH"
     else
-      fail "Refusing to remove $SYMLINK_PATH because it does not point to Foundry."
+      fail "Refusing to remove $SYMLINK_PATH because it does not point to BackThought."
     fi
   elif [ -e "$SYMLINK_PATH" ]; then
-    fail "Refusing to remove $SYMLINK_PATH because it is not a Foundry symlink."
+    fail "Refusing to remove $SYMLINK_PATH because it is not a BackThought symlink."
   fi
   [ ! -L "$CURRENT_META" ] && rm -f "$CURRENT_META" 2>/dev/null || true
   if [ -d "$VERSIONS_DIR" ]; then
@@ -185,24 +185,24 @@ if [ "$UNINSTALL" -eq 1 ]; then
   fi
   rmdir "$VERSIONS_DIR" 2>/dev/null || true
   rmdir "$INSTALL_ROOT" 2>/dev/null || true
-  printf 'Foundry uninstalled. Only manifest-listed files and the Foundry symlink were removed.\n'
-  printf 'Untouched vault location (default): %s\n' "$HOME/Foundry"
+  printf 'BackThought uninstalled. Only manifest-listed files and the BackThought symlink were removed.\n'
+  printf 'Untouched vault location (default): %s\n' "$HOME/BackThought"
   printf 'Untouched config location: %s\n' "$CONFIG_DIR"
   exit 0
 fi
 
 # 1. Check stamped constants and platform requirements (Linux x86_64, glibc >= 2.35).
 case "$EXPECTED_VERSION" in
-  __FOUNDRY_*) fail 'This install.sh template has not been stamped with a release version and SHA-256.' ;;
+  __BACKTHOUGHT_*) fail 'This install.sh template has not been stamped with a release version and SHA-256.' ;;
 esac
 case "$EXPECTED_SHA256" in
-  ''|__FOUNDRY_*) fail 'This install.sh template has not been stamped with an archive SHA-256.' ;;
+  ''|__BACKTHOUGHT_*) fail 'This install.sh template has not been stamped with an archive SHA-256.' ;;
 esac
 
 OS_NAME=$(uname -s 2>/dev/null || true)
 ARCH_NAME=$(uname -m 2>/dev/null || true)
-[ "$OS_NAME" = 'Linux' ] || fail "Unsupported OS '$OS_NAME'. Foundry v1 supports Linux x86_64 only."
-[ "$ARCH_NAME" = 'x86_64' ] || fail "Unsupported architecture '$ARCH_NAME'. Foundry v1 supports Linux x86_64 only."
+[ "$OS_NAME" = 'Linux' ] || fail "Unsupported OS '$OS_NAME'. BackThought v1 supports Linux x86_64 only."
+[ "$ARCH_NAME" = 'x86_64' ] || fail "Unsupported architecture '$ARCH_NAME'. BackThought v1 supports Linux x86_64 only."
 
 GLIBC_OUT=$(getconf GNU_LIBC_VERSION 2>/dev/null || true)
 case "$GLIBC_OUT" in
@@ -212,7 +212,7 @@ case "$GLIBC_OUT" in
     GLIBC_REST="${GLIBC_VER#*.}"
     GLIBC_MIN="${GLIBC_REST%%.*}"
     if [ "$GLIBC_MAJ" -lt 2 ] || { [ "$GLIBC_MAJ" -eq 2 ] && [ "$GLIBC_MIN" -lt 35 ]; }; then
-      fail "glibc $GLIBC_VER is too old. Foundry v1 requires glibc 2.35 or later."
+      fail "glibc $GLIBC_VER is too old. BackThought v1 requires glibc 2.35 or later."
     fi
     ;;
   *)
@@ -220,9 +220,9 @@ case "$GLIBC_OUT" in
     ;;
 esac
 
-# Refuse to overwrite a $HOME/.local/bin/foundry that does not belong to Foundry.
+# Refuse to overwrite a $HOME/.local/bin/backthought that does not belong to BackThought.
 if [ -e "$SYMLINK_PATH" ] || [ -L "$SYMLINK_PATH" ]; then
-  is_our_symlink || fail "Refusing to overwrite existing non-Foundry command at $SYMLINK_PATH"
+  is_our_symlink || fail "Refusing to overwrite existing non-BackThought command at $SYMLINK_PATH"
 fi
 
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -237,12 +237,12 @@ fi
 if [ -f "$CURRENT_META" ]; then
   INSTALLED_VER=$(cat "$CURRENT_META" 2>/dev/null || true)
   if [ -n "$INSTALLED_VER" ] && semver_lt "$EXPECTED_VERSION" "$INSTALLED_VER" && [ "$ALLOW_DOWNGRADE" -ne 1 ]; then
-    fail "Installed Foundry version $INSTALLED_VER is newer than $EXPECTED_VERSION. Pass --allow-downgrade to override."
+    fail "Installed BackThought version $INSTALLED_VER is newer than $EXPECTED_VERSION. Pass --allow-downgrade to override."
   fi
 fi
 
 # 2. Copy archive to a private temp directory (0700), then hash THAT copy.
-TEMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/foundry-inst.XXXXXX")
+TEMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/backthought-inst.XXXXXX")
 chmod 700 "$TEMP_DIR"
 STAGING_DIR=''
 cleanup() {
@@ -266,7 +266,7 @@ if [ "$ACTUAL_SHA256" != "$EXPECTED_LOWER" ]; then
 fi
 
 # 3. Verify tar paths before extracting into versions/.staging-<random>.
-EXPECTED_PREFIX="foundry-$EXPECTED_VERSION-linux-x64/"
+EXPECTED_PREFIX="backthought-$EXPECTED_VERSION-linux-x64/"
 tar -tzf "$LOCAL_COPY" | while IFS= read -r entry; do
   case "$entry" in
     "$EXPECTED_PREFIX"*)
@@ -288,9 +288,9 @@ tar -xzf "$LOCAL_COPY" --strip-components=1 -C "$STAGING_DIR"
 [ -f "$STAGING_DIR/MANIFEST.sha256" ] || fail 'Extracted archive is missing MANIFEST.sha256.'
 (cd "$STAGING_DIR" && sha256sum -c MANIFEST.sha256 >/dev/null) || fail 'Manifest checksum verification failed.'
 
-# 4. Run staged `foundry check --json` (must load bundled Node and SQLCipher addon).
-[ -x "$STAGING_DIR/foundry" ] || fail 'Staged bundle is missing executable foundry launcher.'
-"$STAGING_DIR/foundry" check --json >/dev/null || fail "Staged 'foundry check' failed. Existing installation was left untouched."
+# 4. Run staged `backthought check --json` (must load bundled Node and SQLCipher addon).
+[ -x "$STAGING_DIR/backthought" ] || fail 'Staged bundle is missing executable backthought launcher.'
+"$STAGING_DIR/backthought" check --json >/dev/null || fail "Staged 'backthought check' failed. Existing installation was left untouched."
 
 # 5. Move into versions/<ver> (same-version repair via rename-aside), then atomically replace symlink.
 TARGET_DIR="$VERSIONS_DIR/$EXPECTED_VERSION"
@@ -308,8 +308,8 @@ fi
 STAGING_DIR=''
 
 mkdir -p "$BIN_DIR"
-TMP_LINK="$BIN_DIR/.foundry.tmp.$$"
-ln -s "$TARGET_DIR/foundry" "$TMP_LINK"
+TMP_LINK="$BIN_DIR/.backthought.tmp.$$"
+ln -s "$TARGET_DIR/backthought" "$TMP_LINK"
 mv -Tf "$TMP_LINK" "$SYMLINK_PATH"
 
 TMP_META="$INSTALL_ROOT/.current.tmp.$$"
@@ -329,7 +329,7 @@ for old in "$VERSIONS_DIR"/*; do
   fi
 done
 
-printf 'Installed Foundry %s to %s\n' "$EXPECTED_VERSION" "$TARGET_DIR"
+printf 'Installed BackThought %s to %s\n' "$EXPECTED_VERSION" "$TARGET_DIR"
 printf 'Command: %s\n' "$SYMLINK_PATH"
 case ":${PATH:-}:" in
   *":$BIN_DIR:"*) ;;

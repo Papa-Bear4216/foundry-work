@@ -47,11 +47,11 @@ Archive identifier scan passed.
 
 ## Not Established (Owner-Gated / Deferred Before P-8)
 
-> **Windows 11 Smart App Control: untested and not supported in unsigned v0.1.0 (`D-25`).** GitHub runners do not enforce Smart App Control, and passing CI is not evidence that Foundry runs with it enabled. Never disable Windows Smart App Control to run Foundry; Smart App Control verification (`O-2`) moves to the first SignPath-signed build after public release.
+> **Windows 11 Smart App Control: untested and not supported in unsigned v0.1.0 (`D-25`).** GitHub runners do not enforce Smart App Control, and passing CI is not evidence that BackThought runs with it enabled. Never disable Windows Smart App Control to run BackThought; Smart App Control verification (`O-2`) moves to the first SignPath-signed build after public release.
 
 | Item | Status | Notes |
 |---|---|---|
-| **Q-2:** Final public product name, package scope, and hosting organization | **NOT RUN** | Owner decision required before P-8 public repo creation. |
+| **Q-2:** Final public product name, package scope, and hosting organization | **DECIDED (D-26)** | Product name `BackThought`, CLI and npm package `backthought`, public repository `Dysfunction-Junction/backthought`. Historical candidate rows above were measured on pre-rename run 52636220903; Stage 2 re-runs `measure-v1.mjs` against the public `0.1.0` bundle. |
 | **Q-4:** Windows code-signing decision | **DECIDED (D-16, D-19, D-25)** | Unsigned $0 v0.1.0 ships with SHA-256 hashes and build provenance; apply to SignPath Foundation ($0 open-source code signing) immediately after public v0.1.0 release. |
 | **O-2 / D-22 / D-25:** Windows 11 Smart App Control test (Mark of the Web, enforcing mode) | **DEFERRED TO SIGNED BUILD (D-25)** | Untested and not supported in unsigned v0.1.0; never advise users to disable Smart App Control. Clean Windows 11 Smart App Control test moves to the first SignPath-signed build. |
 | **Public-repo provenance & re-measurement** | **NOT RUN** | Pre-P-8 artifacts from this working repo are never shipped; the clean single-commit public repo must rebuild, re-attest, and re-measure. |

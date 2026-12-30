@@ -41,7 +41,7 @@ export async function runCheckCommand(run: CheckRun, home: string, io: CommandIo
 
 /** The packaged CLI entry the wizard's children run (`bin/foundry.mjs` next to `dist/`). */
 export function cliEntry(): string {
-  return fileURLToPath(new URL('../bin/foundry.mjs', import.meta.url));
+  return fileURLToPath(new URL('../bin/backthought.mjs', import.meta.url));
 }
 
 /** `foundry wizard [--vault <dir>] [--timeout <s>] [--no-browser]`. */
@@ -51,7 +51,7 @@ export async function runWizardCommand(run: WizardRun, io: CommandIo,
   let handle: Awaited<ReturnType<typeof wizard.startWizard>>;
   try {
     wizard = await import('foundry-wizard');
-    const explicitVault = run.vault ?? (env.FOUNDRY_HOME ? env.FOUNDRY_HOME : undefined);
+    const explicitVault = run.vault ?? (env.BACKTHOUGHT_HOME ? env.BACKTHOUGHT_HOME : undefined);
     handle = await wizard.startWizard({
       cliEntry: cliEntry(),
       ...(explicitVault !== undefined ? { vault: explicitVault } : {}),
@@ -65,7 +65,7 @@ export async function runWizardCommand(run: WizardRun, io: CommandIo,
     io.err(errorLine(mapped));
     return mapped.exit;
   }
-  io.out('Foundry setup is running on this computer only. Open this address in your browser:\n\n'
+  io.out('BackThought setup is running on this computer only. Open this address in your browser:\n\n'
     + `    ${handle.url}\n\n`
     + 'The address works once. Closing the last setup tab stops the setup; Ctrl+C stops it here.\n');
   if (run.openBrowser) wizard.openBrowser(handle.url);
@@ -74,7 +74,7 @@ export async function runWizardCommand(run: WizardRun, io: CommandIo,
     case 'closed':
       return 0;
     case 'heartbeat':
-      io.err('foundry: notice: the setup page stopped answering, so the setup stopped; run `foundry wizard` again to go on\n');
+      io.err('backthought: notice: the setup page stopped answering, so the setup stopped; run `backthought wizard` again to go on\n');
       return 0;
     case 'timeout':
       io.err(errorLine({ code: 'TIMEOUT', message: `the command passed its time limit of ${run.timeoutSeconds} second(s)`, exit: 2 }));

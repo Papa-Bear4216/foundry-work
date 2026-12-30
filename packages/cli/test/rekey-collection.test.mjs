@@ -19,7 +19,7 @@ const NEW_PASSPHRASE = 'TEST ONLY collection rekey passphrase';
 const WORDS = { a: 'quorbalene', b: 'vintrossel', c: 'glemmarith' };
 const PARTNER_WORD = 'drossenwile';
 const Y2023 = { mbox: 'Tue Apr 11 14:30:00 +0000 2023', rfc: 'Tue, 11 Apr 2023 14:30:00 +0000' };
-const IN_PROGRESS = /a collection rekey is not finished; run `foundry vault rekey <collection>`/u;
+const IN_PROGRESS = /a collection rekey is not finished; run `backthought vault rekey <collection>`/u;
 
 function message(id, subject, body) {
   return [
@@ -472,7 +472,7 @@ test('check 4: a stop after the destroy, before the index step: guidance, and th
   const oldKey = lineage(h.home, h.collection)[0].id;
   const crashed = await h.run(rekeyArgv(h.collection), { hooks: crashAt('after-finish') });
   assert.equal(crashed.code, 2);
-  assert.match(crashed.stderr, /the collection key is already rotated; run `foundry index rebuild`; do not run the rekey again/u);
+  assert.match(crashed.stderr, /the collection key is already rotated; run `backthought index rebuild`; do not run the rekey again/u);
   assert.equal(keyStates(h.home)[oldKey], 'destroyed');
   for (const word of Object.values(WORDS)) assert.equal((await h.hits(word)).length, 1, `${word} found once without a rerun`);
   await assertNotErased(h);

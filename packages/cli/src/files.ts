@@ -20,7 +20,7 @@ import { CliError } from './errors.ts';
 
 /** The fixed message for a file-system failure of the home folder, the lock or the recovery file. */
 export function fileErrorMessage(code: string): string {
-  return `a file operation on the Foundry folder or its lock file failed (${code})`;
+  return `a file operation on the BackThought folder or its lock file failed (${code})`;
 }
 
 /** The fixed reason for a lock, recovery or marker path that exists but is not a regular file. */

@@ -43,12 +43,12 @@ const VAULT_MESSAGES: Readonly<Record<string, string>> = {
 
 const INDEX_MESSAGES: Readonly<Record<string, string>> = {
   ADDON: 'the encrypted index engine could not be loaded',
-  KEY: 'the index key does not match the vault keyring; run `foundry index rebuild`',
-  FORMAT: 'the index files are damaged; run `foundry index rebuild`',
+  KEY: 'the index key does not match the vault keyring; run `backthought index rebuild`',
+  FORMAT: 'the index files are damaged; run `backthought index rebuild`',
   CONFIG: 'the index folder belongs to another vault or uses another setting',
   EXTENSION: 'the index engine lacks a required extension',
   PLAIN_POLICY: 'an unencrypted index is not allowed here',
-  PROJECTION: 'the index cannot be brought up to date; run `foundry index rebuild`',
+  PROJECTION: 'the index cannot be brought up to date; run `backthought index rebuild`',
   // R34-1: fixed text; a rebuild would meet the same refusal, so it never suggests one.
   KEYRING_OLDER: 'the vault keyring is older than the one this index last saw (a restored backup?); restore your current keyring and try again',
 };
@@ -70,11 +70,11 @@ const PROFILE_MESSAGES: Readonly<Record<string, string>> = {
   INVALID_SOURCE: 'source identifier is invalid or produces an oversized collection name',
   INVALID_CONSENT_BASIS: 'consent basis must be one of: exported-by-them, parent-or-guardian, shared-conversation or other',
   CONSENT_NOT_APPLICABLE: 'profile "me" is the vault owner and does not need a consent note',
-  CONSENT_REQUIRED: 'consent must be recorded for this profile before importing; run `foundry consent record`',
+  CONSENT_REQUIRED: 'consent must be recorded for this profile before importing; run `backthought consent record`',
   INVALID_CONSENT_NOTE: 'consent note must be nonempty well-formed UTF-8 (at most 2048 bytes, no control characters); basis "other" needs a --note',
   INVALID_SENSITIVITY: 'sensitivity tier must be one of: public, personal, private, secret, clinical or child',
   INVALID_SENSITIVITY_RULE: 'user sensitivity rule is invalid',
-  PRE_PROFILE_VAULT: 'this vault holds items from before profiles existed; create a new Foundry folder and import again',
+  PRE_PROFILE_VAULT: 'this vault holds items from before profiles existed; create a new BackThought folder and import again',
 };
 
 const IMPORT_MESSAGES: Readonly<Record<string, string>> = {
@@ -90,22 +90,22 @@ const SECOND_COPY_MESSAGES: Readonly<Record<string, string>> = {
   ROLLBACK_DETECTED: 'STOP: the second copy is older than the last seal recorded for it, or newer than this vault (a rolled-back or swapped drive); nothing was changed',
   TAMPER_DETECTED: 'STOP: the second copy and this vault hold different chains; nothing was changed',
   VAULT_MISMATCH: 'the folder holds a copy of a different vault',
-  NOT_A_COPY: 'the folder is not a second copy of a vault; run `foundry vault copy init <folder>` first',
+  NOT_A_COPY: 'the folder is not a second copy of a vault; run `backthought vault copy init <folder>` first',
   TARGET_NOT_EMPTY: 'the folder is not empty and is not a second copy of this vault',
   TARGET_UNSUITABLE: 'the folder cannot hold a second copy (a drive root, or inside or around the vault)',
   COPY_BUSY: 'another program is writing to the second copy',
   COPY_VERIFY_FAILED: 'the second copy failed its keyless check; nothing was changed',
-  WORKING_VAULT_DAMAGED: 'this vault failed its check while it was copied; run `foundry vault verify`',
+  WORKING_VAULT_DAMAGED: 'this vault failed its check while it was copied; run `backthought vault verify`',
   OUTPUT_EXISTS: 'the output file already exists; choose a new file name',
-  REGISTER: 'the second-copy register in the Foundry folder is damaged',
-  COPY_UNKNOWN: 'no registered second copy matches; run `foundry vault copy init <folder>`, or give --copy <label>',
+  REGISTER: 'the second-copy register in the BackThought folder is damaged',
+  COPY_UNKNOWN: 'no registered second copy matches; run `backthought vault copy init <folder>`, or give --copy <label>',
   COPY_AMBIGUOUS: 'more than one second copy is registered; give --copy <label>',
   INVALID_LABEL: 'the label must be 1 to 32 letters, digits, dots, dashes or underscores, and new',
   INVALID_CADENCE: 'the cadence must be daily, weekly, monthly or manual',
   SCHEDULER_UNSUPPORTED: 'reminders can be scheduled on Windows and Linux only',
   SCHEDULER_FAILED: 'the scheduler did not accept the reminder',
   COPY_MISMATCH: 'the folder holds a different second copy than the one selected (its copy id differs); give --copy <label>, '
-    + 'or take it over with `foundry vault copy init <folder> --adopt`',
+    + 'or take it over with `backthought vault copy init <folder> --adopt`',
   ISO_TOO_MANY_EXTENTS: 'a vault file is too large for the disc image (more than 100 sections of 4 GiB)',
   OUTPUT_UNSUITABLE: 'the output file cannot go inside the vault or the second copy; choose a folder outside both',
   KEYRING_INVALID: 'the keyring is damaged or belongs to another vault, so it was not put on the image; nothing was written',
@@ -116,7 +116,7 @@ const SECOND_COPY_MESSAGES: Readonly<Record<string, string>> = {
 /** Fixed texts for a second-copy error with one particular fixed reason (`code:reason`), in place of the code's text. */
 const SECOND_COPY_REASON_MESSAGES: Readonly<Record<string, string>> = {
   'COPY_MISMATCH:adopt-again': 'an unfinished `copy init --adopt` of this folder was found, and the folder has no copy id '
-    + 'that ties it to that run; to finish the takeover, run `foundry vault copy init <folder> --adopt` again',
+    + 'that ties it to that run; to finish the takeover, run `backthought vault copy init <folder> --adopt` again',
   'TARGET_NOT_EMPTY:pending-identity': 'the folder holds a COPY.json.pending file that no unfinished `copy init` on this '
     + 'device wrote; it was left in place: check what it is, delete it by hand if it is not needed, then run the command again',
   // R6 item 3 / A-45: true for a session that stopped after its recovery removed unfinished folders, and for a
@@ -125,7 +125,7 @@ const SECOND_COPY_REASON_MESSAGES: Readonly<Record<string, string>> = {
     + 'between), so the command stopped before it wrote any new copy data to it (unfinished folders left by an '
     + 'interrupted session may already have been removed); run the command again',
   'COPY_UNVERIFIABLE:needs-replay': 'the second-copy register on this device may be behind the vault\'s events, so its '
-    + 'recorded seal cannot be trusted for this check; run `foundry vault seal <folder>` (it rebuilds the register '
+    + 'recorded seal cannot be trusted for this check; run `backthought vault seal <folder>` (it rebuilds the register '
     + 'first), or check the copy with --anchor <compact anchor>',
 };
 
@@ -149,7 +149,7 @@ export const REDACT_REFUSALS: Readonly<Record<string, string>> = {
   'not-redactable': 'only an imported item, or the consent record or custom collection name of an erased profile or '
     + 'collection, can be redacted; nothing was changed',
   'recovery-needed': 'the vault has an interrupted earlier write that must be finished before a redaction can be '
-    + 'checked (run `foundry profile list` once, then redact again); nothing was changed',
+    + 'checked (run `backthought profile list` once, then redact again); nothing was changed',
 };
 
 /**
@@ -159,10 +159,10 @@ export const REDACT_REFUSALS: Readonly<Record<string, string>> = {
 export const REDACT_LIMITS: readonly string[] = [
   'Limits of this redaction:',
   '1. The item is hidden now and removed from the index. The encrypted original stays readable in the working vault'
-    + ' until `foundry vault rekey <collection>` copies the rest of its collection to a new key and destroys the old key,'
-    + ' and on each second copy until that copy\'s next `foundry vault seal` after the rekey. Items of that collection'
+    + ' until `backthought vault rekey <collection>` copies the rest of its collection to a new key and destroys the old key,'
+    + ' and on each second copy until that copy\'s next `backthought vault seal` after the rekey. Items of that collection'
     + ' with the same bytes are not copied either. The ciphertext stays on disk; only the key is destroyed.'
-    + ' `foundry vault rekey --all` keeps the old key.',
+    + ' `backthought vault rekey --all` keeps the old key.',
   '2. The redaction keeps a keyed fingerprint (tombstone) of the original bytes, so the same bytes are refused at every'
     + ' later import, under any file name or collection. The trade: the vault\'s owner can later confirm that a given'
     + ' file was once redacted.',
@@ -204,7 +204,7 @@ export const ERASE_LIMITS: readonly string[] = [
   'Limits of this erasure:',
   '1. Erasure is only as complete as the destruction of every copy of the key. An old keyring on a forgotten backup,'
     + ' or burned to write-once media, keeps the data readable to anyone who also has the passphrase or recovery key.'
-    + ' Copies Foundry did not make are invisible to it: file-history and shadow-copy features of the operating system,'
+    + ' Copies BackThought did not make are invisible to it: file-history and shadow-copy features of the operating system,'
     + ' and the version history of a cloud-sync folder.',
   '2. Flash storage may retain old blocks of an overwritten keyring. Someone with the passphrase and forensic tools is'
     + ' not ruled out. Erasure removes the data from the product\'s reach; it is not a forensic guarantee.',
@@ -214,7 +214,7 @@ export const ERASE_LIMITS: readonly string[] = [
 /** P-2a (A-48 limit a): one fixed sentence, shown with the limits. */
 /** R26-7: the fixed disclosure sentence of an erase (plain output, and the `disclosure` field of `--json`). */
 export const ERASE_CONSENT_NOTE = 'Consent records and their notes, and the names of custom collections, stay under '
-  + 'the owner\'s (me) system key; this erasure does not remove them. After it, `foundry redact <event>` hides them; '
+  + 'the owner\'s (me) system key; this erasure does not remove them. After it, `backthought redact <event>` hides them; '
   + 'their encrypted records stay in the vault: no rekey removes them (a collection rekey never touches the system key).';
 
 const RECOVERY_FORMAT = new Set([
@@ -298,7 +298,7 @@ export function mapError(
 
 /** The one stderr line for a mapped error. Fixed guidance texts go into the same line, before the code. */
 export function errorLine(mapped: MappedError, guidance: readonly string[] = []): string {
-  return `foundry: ${[mapped.message, ...guidance].join('; ')} [${mapped.code}]\n`;
+  return `backthought: ${[mapped.message, ...guidance].join('; ')} [${mapped.code}]\n`;
 }
 
 /**
@@ -312,5 +312,5 @@ export function debugText(error: unknown, secrets: readonly string[]): string {
     text = text.split(secret).join('[REDACTED]');
     for (const line of secret.split(/\r?\n/u)) if (line.length >= 4) text = text.split(line).join('[REDACTED]');
   }
-  return `foundry: debug: ${text}\n`;
+  return `backthought: debug: ${text}\n`;
 }

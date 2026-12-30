@@ -231,7 +231,7 @@ test('B5: import into a vault with a pre-P-1 item event fails PRE_PROFILE_VAULT 
   for (const debug of [[], ['--debug']]) {
     const res = await runInline(dir, ['import', archive, ...keyed(home, recoveryKey), ...debug], { stdin: recoveryKey + '\n' });
     assert.equal(res.code, 2);
-    assert.match(res.stderr, /items from before profiles existed; create a new Foundry folder and import again \[PRE_PROFILE_VAULT\]\n$/u, res.stderr);
+    assert.match(res.stderr, /items from before profiles existed; create a new BackThought folder and import again \[PRE_PROFILE_VAULT\]\n$/u, res.stderr);
     assert.doesNotMatch(res.stderr, /repeating the import is safe/u);
   }
   assert.equal(loadVaultProfileState(vaultDir, credential).lastEventSeq, before, 'the refused import wrote nothing');

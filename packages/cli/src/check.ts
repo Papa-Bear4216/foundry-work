@@ -76,7 +76,7 @@ export function wholeGib(bytes: number): number {
 /** PRODUCT_SPEC 4 tiers. Tier 2 builds on tier 1, so it needs tier 1's minimum too. Pure, for unit tests. */
 export function tierFor(totalBytes: number, cores: number | null, discreteGpu: boolean | null): { tier: 0 | 1 | 2 | null; reason: string } {
   const has = `${gibText(totalBytes)} of memory and ${cores === null ? 'an unknown number of' : cores} processor cores`;
-  if (totalBytes < 4 * GIB) return { tier: null, reason: `${has}: below the 4 GiB minimum for Foundry` };
+  if (totalBytes < 4 * GIB) return { tier: null, reason: `${has}: below the 4 GiB minimum for BackThought` };
   if (totalBytes < 8 * GIB || cores === null || cores < 4) return { tier: 0, reason: `${has}: tier 1 needs 8 GiB and 4 cores` };
   if (totalBytes >= 16 * GIB) return { tier: 2, reason: `${has}: tier 2 needs 16 GiB or a separate graphics card` };
   if (discreteGpu === true) return { tier: 2, reason: `${has} and a separate graphics card: tier 2 needs 16 GiB or a separate graphics card` };
@@ -648,7 +648,7 @@ export function checkText(report: CheckReport): string {
   return `Memory: ${gibText(report.ram.totalBytes)} in total, ${gibText(report.ram.freeBytes)} free now.\n`
     + `Processor: ${cpu.cores === null ? 'unknown number of' : cpu.cores} cores (${cpu.logical} threads).\n`
     + `Graphics: ${graphics}.\n`
-    + `Drive of the Foundry folder: ${gibText(disk.freeBytes)} free, file system ${disk.fileSystem ?? 'unknown'}.\n`
+    + `Drive of the BackThought folder: ${gibText(disk.freeBytes)} free, file system ${disk.fileSystem ?? 'unknown'}.\n`
     + (disk.fileSystemRefused ? 'This drive is formatted FAT32 or FAT: it cannot hold a vault. Choose another drive.\n' : '')
     + `Disk health: ${health}.\n`
     + `${tier.tier === null ? 'Below the minimum' : `Tier ${tier.tier}`}: ${tier.reason}.\n`

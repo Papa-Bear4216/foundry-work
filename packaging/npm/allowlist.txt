@@ -1,4 +1,4 @@
-bin/foundry.mjs
+bin/backthought.mjs
 dist/args.js
 dist/check.js
 dist/classify.js

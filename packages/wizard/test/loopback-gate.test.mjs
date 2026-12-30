@@ -10,7 +10,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const PRELOAD_URL = pathToFileURL(fileURLToPath(new URL('../../cli/test/gates/offline-preload.mjs', import.meta.url))).href;
 const SERVER_URL = pathToFileURL(fileURLToPath(new URL('../dist/server.js', import.meta.url))).href;
-const REAL_CLI = fileURLToPath(new URL('../../cli/bin/foundry.mjs', import.meta.url));
+const REAL_CLI = fileURLToPath(new URL('../../cli/bin/backthought.mjs', import.meta.url));
 
 function rawHttp(port, { method = 'GET', path = '/', headers = {}, body = '' } = {}) {
   return new Promise((resolveReq, rejectReq) => {

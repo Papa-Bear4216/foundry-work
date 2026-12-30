@@ -58,7 +58,7 @@ test('planted marker: passphrase and recovery key never reach output, errors or 
     const result = runBin(dir, argv, { stdin });
     assert.equal(result.code, code, `${label}: ${result.stderr}`);
     clean(result, secrets, label);
-    if (code === 2) assert.match(result.stderr, /foundry: debug: /u, `${label}: --debug shows details`);
+    if (code === 2) assert.match(result.stderr, /backthought: debug: /u, `${label}: --debug shows details`);
   }
 });
 
@@ -70,8 +70,8 @@ test('planted marker: the home-folder error is fixed text (no --vault or FOUNDRY
     for (const [label, argv, env, stdin] of [
       ['verify --vault', ['vault', 'verify', '--vault', pasted, ...debug], {}, ''],
       ['search --vault', ['search', 'q', '--vault', pasted, '--passphrase-stdin', ...debug], {}, PASS],
-      ['verify FOUNDRY_HOME', ['vault', 'verify', ...debug], { FOUNDRY_HOME: pasted }, ''],
-      ['search FOUNDRY_HOME', ['search', 'q', '--passphrase-stdin', ...debug], { FOUNDRY_HOME: pasted }, PASS],
+      ['verify BACKTHOUGHT_HOME', ['vault', 'verify', ...debug], { BACKTHOUGHT_HOME: pasted }, ''],
+      ['search BACKTHOUGHT_HOME', ['search', 'q', '--passphrase-stdin', ...debug], { BACKTHOUGHT_HOME: pasted }, PASS],
     ]) {
       const result = runBin(dir, argv, { env, stdin });
       const name = `${label} ${debug.join(' ')}`;
@@ -89,16 +89,16 @@ test('planted marker: the home-folder error is fixed text (no --vault or FOUNDRY
   for (const debug of [[], ['--debug']]) {
     for (const [label, argv, env] of [
       ['init --vault on a file', ['init', '--vault', pastedFile, '--passphrase-stdin', ...debug], {}],
-      ['init FOUNDRY_HOME on a file', ['init', '--passphrase-stdin', ...debug], { FOUNDRY_HOME: pastedFile }],
+      ['init BACKTHOUGHT_HOME on a file', ['init', '--passphrase-stdin', ...debug], { BACKTHOUGHT_HOME: pastedFile }],
     ]) {
       const result = runBin(dir, argv, { env, stdin: PASS });
       const name = `${label} ${debug.join(' ')}`;
       assert.equal(result.code, 2, `${name}: ${result.stderr}`);
-      assert.match(result.stderr, /foundry: a file operation on the Foundry folder or its lock file failed \(E[A-Z0-9]+\) \[IO\]\n$/u, name);
+      assert.match(result.stderr, /backthought: a file operation on the BackThought folder or its lock file failed \(E[A-Z0-9]+\) \[IO\]\n$/u, name);
       clean(result, [PASS], name);
       assert.ok(!result.stderr.includes(pastedFile), `${name}: the home path is not echoed`);
       assert.doesNotMatch(result.stderr, /scandir|not a directory|mkdir/iu, `${name}: no message text from Node`);
-      if (debug.length) assert.match(result.stderr, /foundry: debug: /u, `${name}: --debug still prints its (fixed) details`);
+      if (debug.length) assert.match(result.stderr, /backthought: debug: /u, `${name}: --debug still prints its (fixed) details`);
       else assert.equal(result.stderr.split('\n').length, 2, `${name}: one stderr line`);
     }
   }
@@ -109,7 +109,7 @@ test('planted marker: the home-folder error is fixed text (no --vault or FOUNDRY
     for (const [label, argv, env, target] of [
       ['marker write --vault', ['init', '--vault', join(dir, `${MARKER}-init-a`), '--passphrase-stdin', ...debug], {},
         join(dir, `${MARKER}-init-a`)],
-      ['marker write FOUNDRY_HOME', ['init', '--passphrase-stdin', ...debug], { FOUNDRY_HOME: join(dir, `${MARKER}-init-b`) },
+      ['marker write BACKTHOUGHT_HOME', ['init', '--passphrase-stdin', ...debug], { BACKTHOUGHT_HOME: join(dir, `${MARKER}-init-b`) },
         join(dir, `${MARKER}-init-b`)],
     ]) {
       const fd = stdinFile(dir, PASS + '\n');
@@ -120,11 +120,11 @@ test('planted marker: the home-folder error is fixed text (no --vault or FOUNDRY
         const name = `${label} ${debug.join(' ')}`;
         assert.equal(result.status, 2, `${name}: ${result.stderr}`);
         assert.match(result.stderr,
-          /foundry: a file operation on the Foundry folder or its lock file failed \(ENAMETOOLONG\) \[IO\]\n$/u, name);
+          /backthought: a file operation on the BackThought folder or its lock file failed \(ENAMETOOLONG\) \[IO\]\n$/u, name);
         clean({ stdout: result.stdout, stderr: result.stderr }, [PASS], name);
         assert.ok(!result.stderr.includes(target), `${name}: the home path is not echoed`);
         assert.doesNotMatch(result.stderr, /name too long|\.foundry-init-owner|test hook/iu, `${name}: no message text from Node`);
-        if (debug.length) assert.match(result.stderr, /foundry: debug: /u, `${name}: --debug still prints its (fixed) details`);
+        if (debug.length) assert.match(result.stderr, /backthought: debug: /u, `${name}: --debug still prints its (fixed) details`);
         else assert.equal(result.stderr.split('\n').length, 2, `${name}: one stderr line`);
         assert.deepEqual(readdirSync(target), [], `${name}: no staging folder, marker, vault or lock is left`);
       } finally {
@@ -137,11 +137,11 @@ test('planted marker: the home-folder error is fixed text (no --vault or FOUNDRY
   // `init` success never echoes --vault or FOUNDRY_HOME, and NOT_EMPTY never echoes a non-generated `.init-*` name.
   for (const [label, argv, env, target] of [
     ['init ok --vault', ['init', '--vault', join(dir, `${MARKER}-ok-a`), '--passphrase-stdin'], {}, join(dir, `${MARKER}-ok-a`)],
-    ['init ok FOUNDRY_HOME', ['init', '--passphrase-stdin'], { FOUNDRY_HOME: join(dir, `${MARKER}-ok-b`) }, join(dir, `${MARKER}-ok-b`)],
+    ['init ok BACKTHOUGHT_HOME', ['init', '--passphrase-stdin'], { BACKTHOUGHT_HOME: join(dir, `${MARKER}-ok-b`) }, join(dir, `${MARKER}-ok-b`)],
   ]) {
     const result = runBin(dir, argv, { env, stdin: PASS + '\n' });
     assert.equal(result.code, 0, `${label}: ${result.stderr}`);
-    assert.match(result.stdout, /^Created a new Foundry vault\.\n\nRECOVERY KEY\./u, label);
+    assert.match(result.stdout, /^Created a new BackThought vault\.\n\nRECOVERY KEY\./u, label);
     clean(result, [PASS], label);
     assert.ok(!result.stdout.includes(target) && !result.stderr.includes(target), `${label}: home path not echoed`);
   }
@@ -179,8 +179,8 @@ test('planted marker: the home-folder error is fixed text (no --vault or FOUNDRY
           });
         const label = `final index update ${argv.join(' ')} ${debug.join(' ')}`;
         assert.equal(result.status, 2, `${label}: ${result.stderr}`);
-        assert.match(result.stderr, /the index is behind; run `foundry index rebuild`[^\n]* \[IO\]\n$/u, label);
-        if (debug.length) assert.match(result.stderr, /foundry: debug: Error: test hook: final index update: \[REDACTED\]/u, label);
+        assert.match(result.stderr, /the index is behind; run `backthought index rebuild`[^\n]* \[IO\]\n$/u, label);
+        if (debug.length) assert.match(result.stderr, /backthought: debug: Error: test hook: final index update: \[REDACTED\]/u, label);
         else assert.equal(result.stderr.split('\n').length, 2, `${label}: one stderr line`);
         clean({ stdout: result.stdout, stderr: result.stderr }, [PASS, recoveryKey], label);
       } finally {
@@ -199,7 +199,7 @@ test('secrets on the command line or in secret-looking environment variables are
     assert.equal(result.code, 1, argv.join(' '));
     clean(result, [PASS], argv[0]);
   }
-  for (const name of ['FOUNDRY_PASSPHRASE', 'FOUNDRY_RECOVERY_KEY', 'VAULT_SECRET']) {
+  for (const name of ['BACKTHOUGHT_PASSPHRASE', 'FOUNDRY_PASSPHRASE', 'FOUNDRY_RECOVERY_KEY', 'VAULT_SECRET']) {
     const result = runBin(dir, ['vault', 'verify', '--vault', home], { env: { [name]: PASS } });
     assert.equal(result.code, 1, name);
     assert.match(result.stderr, /secret environment variables .* are refused \[USAGE\]/u);
@@ -228,7 +228,7 @@ test('crash text: an unexpected error whose message quotes the secrets prints a 
         const label = `${argv.join(' ')} ${debug.join(' ')}`;
         assert.equal(result.status, 2, label);
         assert.match(result.stderr, /\[INTERNAL\]\n$/u, label);
-        if (debug.length) assert.match(result.stderr, /foundry: debug: Error: test hook: \[REDACTED\]/u, label);
+        if (debug.length) assert.match(result.stderr, /backthought: debug: Error: test hook: \[REDACTED\]/u, label);
         clean({ stdout: result.stdout, stderr: result.stderr }, [PASS, NEW_PASS, recoveryKey], label);
       } finally {
         closeSync(fd);

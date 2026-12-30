@@ -154,7 +154,7 @@ async function resolveWizardUrl(waitObj) {
 async function runWindowsTestsAsync(assetsDir, version) {
   const sysRoot = process.env.SystemRoot || process.env.WINDIR;
   const ps = join(sysRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
-  const archiveName = `foundry-${version}-win32-x64.zip`;
+  const archiveName = `backthought-${version}-win32-x64.zip`;
   const archiveSrc = join(assetsDir, archiveName);
   const installerSrc = join(assetsDir, 'install.ps1');
   assert(existsSync(archiveSrc), `Missing ${archiveSrc}`);
@@ -187,8 +187,8 @@ async function runWindowsTestsAsync(assetsDir, version) {
       NODE_OPTIONS: '--require=/nonexistent/hostile-preload.cjs --max-old-space-size=1',
       NODE_PATH: join(work, 'hostile-node-path'),
     };
-    const installRoot = join(localAppData, 'Programs', 'Foundry');
-    const launcher = join(installRoot, 'bin', 'foundry.cmd');
+    const installRoot = join(localAppData, 'Programs', 'BackThought');
+    const launcher = join(installRoot, 'bin', 'backthought.cmd');
 
     // 1. 1-byte archive flip -> refused, zero files extracted, PATH unchanged.
     const flippedZip = join(work, 'flipped.zip');
@@ -207,7 +207,7 @@ async function runWindowsTestsAsync(assetsDir, version) {
       env: hostileEnv, encoding: 'utf8', windowsHide: true,
     });
     assert.equal(okRes.status, 0, `install.ps1 failed: ${okRes.stderr}\n${okRes.stdout}`);
-    assert(existsSync(launcher), 'Installed bin\\foundry.cmd missing');
+    assert(existsSync(launcher), 'Installed bin\\backthought.cmd missing');
 
     const afterUserPath = readWindowsRegPath('CurrentUser', 'Environment');
     assert(afterUserPath.includes(testVarToken), 'HKCU Path lost unexpanded %VAR% entry');
@@ -298,7 +298,7 @@ async function runWindowsTestsAsync(assetsDir, version) {
       env: hostileEnv, encoding: 'utf8', windowsHide: true,
     });
     assert.equal(uninstRes.status, 0, `Uninstall failed: ${uninstRes.stderr}`);
-    assert(!existsSync(launcher), 'Uninstall must remove bin\\foundry.cmd');
+    assert(!existsSync(launcher), 'Uninstall must remove bin\\backthought.cmd');
     assert(!existsSync(join(installRoot, 'versions', version)), 'Uninstall must remove version dir');
     assert(existsSync(userKeep), 'Uninstall must NEVER delete non-manifest user files in install root');
     assert.equal(hashDirectoryTree(vaultDir), vaultHashBefore, 'Uninstall must leave vault hash byte-identical');
@@ -314,7 +314,7 @@ async function runWindowsTestsAsync(assetsDir, version) {
 }
 
 async function runLinuxTestsAsync(assetsDir, version) {
-  const archiveName = `foundry-${version}-linux-x64.tar.gz`;
+  const archiveName = `backthought-${version}-linux-x64.tar.gz`;
   const archiveSrc = join(assetsDir, archiveName);
   const installerSrc = join(assetsDir, 'install.sh');
   assert(existsSync(archiveSrc), `Missing ${archiveSrc}`);
@@ -342,8 +342,8 @@ async function runLinuxTestsAsync(assetsDir, version) {
       NODE_OPTIONS: '--require=/nonexistent/hostile-preload.cjs --max-old-space-size=1',
       NODE_PATH: join(work, 'hostile-node-path'),
     };
-    const installRoot = join(fakeHome, '.local', 'share', 'foundry-app');
-    const symlinkPath = join(fakeHome, '.local', 'bin', 'foundry');
+    const installRoot = join(fakeHome, '.local', 'share', 'backthought-app');
+    const symlinkPath = join(fakeHome, '.local', 'bin', 'backthought');
 
     // 0. Platform refusal tests via stubbed `uname` and `getconf` (A-66 §5).
     const testStub = (name, stubScript, stubCmd) => {
@@ -382,7 +382,7 @@ async function runLinuxTestsAsync(assetsDir, version) {
     // 3. Real install.
     const okRes = spawnSync('/bin/sh', [installerSrc], { env: baseEnv, encoding: 'utf8' });
     assert.equal(okRes.status, 0, `install.sh failed: ${okRes.stderr}\n${okRes.stdout}`);
-    assert(lstatSync(symlinkPath).isSymbolicLink(), 'Installed foundry symlink missing');
+    assert(lstatSync(symlinkPath).isSymbolicLink(), 'Installed backthought symlink missing');
     assert(readlinkSync(symlinkPath).startsWith(join(installRoot, 'versions')), 'Symlink must point into install root');
     // Never edit shell rc files.
     assert(!existsSync(join(fakeHome, '.bashrc')) && !existsSync(join(fakeHome, '.profile')), 'Installer must never edit rc files');
@@ -451,7 +451,7 @@ async function runLinuxTestsAsync(assetsDir, version) {
 
     const uninstRes = spawnSync('/bin/sh', [installerSrc, '--uninstall'], { env: baseEnv, encoding: 'utf8' });
     assert.equal(uninstRes.status, 0, `Uninstall failed: ${uninstRes.stderr}`);
-    assert(!existsSync(symlinkPath), 'Uninstall must remove foundry symlink');
+    assert.equal(lstatSync(symlinkPath, { throwIfNoEntry: false }), undefined, 'Uninstall must remove backthought symlink');
     assert(!existsSync(join(installRoot, 'versions', version)), 'Uninstall must remove version dir');
     assert(existsSync(userKeep), 'Uninstall must NEVER delete non-manifest user files in install root');
     assert.equal(hashDirectoryTree(vaultDir), vaultHashBefore, 'Uninstall must leave vault hash byte-identical');

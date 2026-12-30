@@ -66,7 +66,7 @@ export interface SchedulerEnvironment {
  */
 export function reminderName(home: string, platform: string = hostPlatform): string {
   const identity = platform === 'win32' ? win32.resolve(home).toLowerCase() : resolve(home);
-  return `foundry-vault-reminder-${createHash('sha256').update(Buffer.from(identity)).digest('hex').slice(0, 12)}`;
+  return `backthought-vault-reminder-${createHash('sha256').update(Buffer.from(identity)).digest('hex').slice(0, 12)}`;
 }
 
 export function reminderArgs(job: ReminderJob): string[] {
@@ -118,7 +118,7 @@ export function windowsConsoleArguments(job: ReminderJob): string {
   for (const value of [job.node, ...args]) assertSafeWindowsArgument(value);
   const quoted = (value: string) => `"${value}"`;
   const words = [quoted(job.node), quoted(args[0]!), ...args.slice(1).map(value => (/^[A-Za-z-]+$/u.test(value) ? value : quoted(value)))];
-  return `/d /v:off /s /c "${words.join(' ')} & set /p FOUNDRY_REMINDER_ENTER=${WINDOWS_PROMPT}"`;
+  return `/d /v:off /s /c "${words.join(' ')} & set /p BACKTHOUGHT_REMINDER_ENTER=${WINDOWS_PROMPT}"`;
 }
 
 /** Task Scheduler 1.2 XML for a per-user, least-privilege, keyless reminder in a visible console window. */
@@ -136,7 +136,7 @@ export function windowsTaskXml(job: ReminderJob, now: Date = new Date()): string
     '<?xml version="1.0" encoding="UTF-16"?>',
     '<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">',
     '  <RegistrationInfo>',
-    `    <Description>Foundry second-copy reminder (${job.cadence}). Keyless: it checks the last seal time and never reads a key.</Description>`,
+    `    <Description>BackThought second-copy reminder (${job.cadence}). Keyless: it checks the last seal time and never reads a key.</Description>`,
     '  </RegistrationInfo>',
     '  <Triggers>',
     `    <CalendarTrigger><StartBoundary>${start}</StartBoundary><Enabled>true</Enabled>${schedule}</CalendarTrigger>`,
@@ -203,7 +203,7 @@ export function systemdUnits(job: ReminderJob): { service: string; timer: string
   return {
     service: [
       '[Unit]',
-      'Description=Foundry second-copy reminder (keyless)',
+      'Description=BackThought second-copy reminder (keyless)',
       '',
       '[Service]',
       'Type=oneshot',
@@ -212,7 +212,7 @@ export function systemdUnits(job: ReminderJob): { service: string; timer: string
     ].join('\n'),
     timer: [
       '[Unit]',
-      `Description=Foundry second-copy reminder, ${job.cadence}`,
+      `Description=BackThought second-copy reminder, ${job.cadence}`,
       '',
       '[Timer]',
       `OnCalendar=${SYSTEMD_CALENDAR[job.cadence]}`,
@@ -418,7 +418,7 @@ export function notifyDesktop(
   const bus = (env.DBUS_SESSION_BUS_ADDRESS ?? '') !== ''
     || (runtime !== undefined && runtime.startsWith('/') && exists(posix.join(runtime, 'bus')));
   if (!bus) return 'none';
-  const result = run('notify-send', ['--app-name=Foundry', '--', 'Foundry second copy', text]);
+  const result = run('notify-send', ['--app-name=BackThought', '--', 'BackThought second copy', text]);
   return ok(result) ? 'notify-send' : 'none';
 }
 
