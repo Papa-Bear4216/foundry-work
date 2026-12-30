@@ -42,7 +42,7 @@ nothing stays running in the background.
   musl and older glibc are refused.
 - **macOS:** Deferred.
 
-> **NOT RUN. Owner-gated, blocks P-8.** GitHub runners do not enforce Smart App Control. Passing CI is not evidence that Foundry runs with it enabled.
+> **Windows 11 Smart App Control: untested and not supported in unsigned v0.1.0 (`D-25`).** GitHub runners do not enforce Smart App Control, and passing CI is not evidence that Foundry runs with it enabled. Never disable Windows Smart App Control to run Foundry; Smart App Control verification (`O-2`) moves to the first SignPath-signed build after public release.
 
 | Tier | Machine | What runs |
 |---|---|---|

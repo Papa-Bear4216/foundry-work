@@ -37,7 +37,7 @@ places the `foundry` launcher in `%LOCALAPPDATA%\Programs\Foundry\bin\`, and
 adds that folder to your user `PATH` (without modifying the system `PATH` or
 expanding existing `%VAR%` entries). Open a new terminal and run `foundry check`.
 
-> **NOT RUN. Owner-gated, blocks P-8.** GitHub runners do not enforce Smart App Control. Passing CI is not evidence that Foundry runs with it enabled.
+> **Windows 11 Smart App Control: untested and not supported in unsigned v0.1.0 (`D-25`).** GitHub runners do not enforce Smart App Control, and passing CI is not evidence that Foundry runs with it enabled. Never disable Windows Smart App Control to run Foundry; Smart App Control verification (`O-2`) moves to the first SignPath-signed build after public release.
 
 WinGet is deferred from v1 because WinGet rejects `.cmd` nested portable
 launchers and Foundry does not ship an unsigned `.exe` wrapper.
