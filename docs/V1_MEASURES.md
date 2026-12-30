@@ -47,13 +47,13 @@ Archive identifier scan passed.
 
 ## Not Established (Owner-Gated / Deferred Before P-8)
 
-> **NOT RUN. Owner-gated, blocks P-8.** GitHub runners do not enforce Smart App Control. Passing CI is not evidence that Foundry runs with it enabled.
+> **Windows 11 Smart App Control: untested and not supported in unsigned v0.1.0 (`D-25`).** GitHub runners do not enforce Smart App Control, and passing CI is not evidence that Foundry runs with it enabled. Never disable Windows Smart App Control to run Foundry; Smart App Control verification (`O-2`) moves to the first SignPath-signed build after public release.
 
 | Item | Status | Notes |
 |---|---|---|
 | **Q-2:** Final public product name, package scope, and hosting organization | **NOT RUN** | Owner decision required before P-8 public repo creation. |
-| **Q-4:** Windows code-signing decision | **NOT RUN** | Candidate binaries are unsigned; owner decides after O-2 Smart App Control test. |
-| **O-2 / D-22:** Windows 11 Smart App Control test (Mark of the Web, enforcing mode) | **NOT RUN** | Owner-gated on a clean Windows 11 machine; blocks P-8. Never advise users to disable Smart App Control. |
+| **Q-4:** Windows code-signing decision | **DECIDED (D-16, D-19, D-25)** | Unsigned $0 v0.1.0 ships with SHA-256 hashes and build provenance; apply to SignPath Foundation ($0 open-source code signing) immediately after public v0.1.0 release. |
+| **O-2 / D-22 / D-25:** Windows 11 Smart App Control test (Mark of the Web, enforcing mode) | **DEFERRED TO SIGNED BUILD (D-25)** | Untested and not supported in unsigned v0.1.0; never advise users to disable Smart App Control. Clean Windows 11 Smart App Control test moves to the first SignPath-signed build. |
 | **Public-repo provenance & re-measurement** | **NOT RUN** | Pre-P-8 artifacts from this working repo are never shipped; the clean single-commit public repo must rebuild, re-attest, and re-measure. |
 | **WinGet install from public source** | **DEFERRED** | Deferred from v1 after `winget validate` v1.30.320 rejected `.cmd` nested portable launchers (`The file type of the referenced file is not allowed`); no unsigned `.exe` wrapper is shipped. |
 | **Disclosure / fallback:** Measurement hardware vs Tier 0 target | **DISCLOSED** | Measured on win32-x64 (16 GiB RAM, non-Tier-0 host); results are host/runner hardware, not a 4 GiB Tier 0 PC. |

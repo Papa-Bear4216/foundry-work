@@ -55,14 +55,14 @@ for (const [tag, authoritative] of Object.entries(expectedBlocks)) {
   );
 }
 
-// 2. Smart App Control verbatim O-2/D-22 notice must appear in docs/LIMITS.md, docs/USER_GUIDE.md, and README.md.
-const SAC_NOTICE = '**NOT RUN. Owner-gated, blocks P-8.** GitHub runners do not enforce Smart App Control. Passing CI is not evidence that Foundry runs with it enabled.';
+// 2. Smart App Control verbatim D-25 notice must appear in docs/LIMITS.md, docs/USER_GUIDE.md, and README.md.
+const SAC_NOTICE = '**Windows 11 Smart App Control: untested and not supported in unsigned v0.1.0 (`D-25`).** GitHub runners do not enforce Smart App Control, and passing CI is not evidence that Foundry runs with it enabled. Never disable Windows Smart App Control to run Foundry; Smart App Control verification (`O-2`) moves to the first SignPath-signed build after public release.';
 for (const [name, content] of [
   ['docs/LIMITS.md', limits],
   ['docs/USER_GUIDE.md', guide],
   ['README.md', readme],
 ]) {
-  assert(content.includes(SAC_NOTICE), `${name} must include the verbatim Smart App Control O-2/D-22 notice`);
+  assert(content.includes(SAC_NOTICE), `${name} must include the verbatim Smart App Control D-25 notice`);
 }
 
 // 3. docs/USER_GUIDE.md must include Markdown links to LIMITS.md beside both second-copy and erasure sections.
