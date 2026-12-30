@@ -1,58 +1,110 @@
 # Foundry
 
-> Working name. Status: **specification only, no code yet.** The documents in `docs/` are the build plan.
+> Working name. Status: **v1 candidate, not released.** Pre-release builds from this working repository are never shipped; public release awaits owner verification and P-8 publication.
 
-Foundry is a personal databank that runs on a computer you own. You point it at your data
-exports (starting with Google Takeout), it encrypts everything into a vault on your disk,
-keeps a second copy on a drive you choose, and lets you search your own history. Nothing is
-uploaded anywhere. It costs nothing to run beyond hardware you already have.
+Foundry is an offline personal databank that runs on a computer you own. You point it at
+your data exports (starting with Google Takeout), it encrypts everything into an append-only,
+hash-chained vault on your disk, seals a tamper-evident second copy onto an external drive
+you choose, and lets you search your own history locally. Nothing is uploaded anywhere, and
+nothing stays running in the background.
 
-## What it will do (v1)
+> **Important — read before using:** See **[docs/LIMITS.md](docs/LIMITS.md)** for the exact
+> limits of cryptographic erasure, second-copy tamper evidence, and the threat model.
 
-1. **Setup wizard.** Asks where the databank lives and which drive holds the second copy,
-   checks RAM and CPU, and sets a passphrase plus a printable recovery key.
-2. **Guided import.** Walks you through requesting a Google Takeout export and imports the
-   archive when it arrives. More sources follow the same pattern.
-3. **Encrypted vault.** Raw data is stored once, encrypted, in append-only segments that are
-   hash-chained so later changes are detectable.
-4. **Search.** Full-text search over everything imported, on-device.
-5. **Second copy.** An offline drive that is connected only for short, scheduled sessions
-   and sealed afterwards (v1), or an always-on device on your own network (later).
+## What v1 does
 
-## What it will not do
+1. **Setup wizard (`foundry wizard`):** Loopback-only (`127.0.0.1`, random port, one-time
+   token, exits when closed) six-step setup covering hardware check, vault location,
+   passphrase + printable 14-group recovery key, second-copy drive, profiles/consent, and
+   first Takeout import. Every step has a command-line equivalent.
+2. **Guided Takeout import (`foundry import`):** Streams multi-part Google Takeout `.zip`
+   archives (Mail, Contacts, Calendar) without unpacking to disk, with idempotent re-import
+   and redaction-tombstone enforcement.
+3. **Encrypted append-only vault (`FVR1` + `foundry-keyring/2`):** Per-profile and
+   per-collection random keys, signed segment manifests, and an independent Python reference
+   reader (`packages/vault/reference/reader.py`).
+4. **Encrypted local search (`foundry search`):** SQLCipher-encrypted working index
+   (fail-closed, FTS5 BM25) over everything imported, with zero network traffic.
+5. **Offline second copy & restore drill (`foundry vault copy/seal/drill/restore`):**
+   Mode B external-drive sessions (FAT32 refused), rollback/tamper detection, printable text
+   and QR anchors, OS reminder scheduling, write-once ISO export, and read-only restore
+   drills.
+6. **Key-destruction erasure & item redaction (`foundry profile/collection erase`, `foundry redact`, `foundry vault rekey`):**
+   Reports `hidden`, `removed from the index`, and `key destroyed on N of M copies` separately.
 
-- No cloud service, no account, no telemetry.
-- No promise that a language model never makes things up. The promise is narrower: answers
-  cite a stored record or say "not found".
-- No promise that a drive lasts forever. The vault detects tampering and damage; it does
-  not prevent fire, loss or wear. That is why a second copy and scheduled checks are built in.
+## Tested platforms (v1)
 
-## Platforms
+- **Windows 10/11 (x64 only):** Per-user zip bundle + local `install.ps1` (PowerShell 5.1+,
+  no administrator rights). Windows on ARM64 is refused. WinGet is deferred from v1 because
+  `winget validate` rejects `.cmd` nested portable launchers and Foundry does not ship an
+  unsigned wrapper `.exe`.
+- **Linux (x86_64, glibc 2.35+):** Per-user `.tar.gz` bundle + local `install.sh` (non-root).
+  musl and older glibc are refused.
+- **macOS:** Deferred.
 
-Windows 10/11 and Linux (x64) in v1. macOS is deferred.
+> **NOT RUN. Owner-gated, blocks P-8.** GitHub runners do not enforce Smart App Control. Passing CI is not evidence that Foundry runs with it enabled.
 
 | Tier | Machine | What runs |
 |---|---|---|
-| 0 | 4 GiB RAM | Vault, import, full-text search. No language model. |
-| 1 | 8 GiB RAM, 4 cores | Tier 0 plus on-demand embeddings and a small local model. |
-| 2 | 16 GiB RAM or a GPU | Tier 1 plus a larger model and an answer verifier. |
+| 0 | 4 GiB RAM | Vault, import, full-text search, second copy, restore drill, setup wizard. Zero resident daemons. |
+| 1 | 8 GiB RAM, 4 cores | Tier 0 (plus opt-in local embeddings/models in Phase 3+). |
+| 2 | 16 GiB RAM or a GPU | Tier 1 (plus opt-in larger local models/verifier in Phase 3+). |
 
-## Documents
+## Install and verify
+
+Foundry installers **never download files from the internet**. Download the archive, matching
+installer script, and `SHA256SUMS` for a published release into the same folder, verify the
+checksum and build provenance (`gh attestation verify`), and run the local installer:
+
+- **Windows:** `powershell -ExecutionPolicy Bypass -File .\install.ps1`
+- **Linux:** `sh ./install.sh`
+
+See **[docs/USER_GUIDE.md](docs/USER_GUIDE.md)** for full install, verification, upgrade,
+uninstall, and troubleshooting steps.
+
+## Quick start
+
+```sh
+foundry check
+foundry wizard
+```
+
+Or command-line only:
+
+```sh
+foundry init
+foundry import /path/to/takeout.zip
+foundry search "quarterly invoice"
+```
+
+## Documentation
 
 | Document | Read it when |
 |---|---|
-| [docs/PRODUCT_SPEC.md](docs/PRODUCT_SPEC.md) | You want to know what the product does and for whom. |
-| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | You are building the vault, index, importers or wizard. |
-| [docs/STEP_ZERO_FACTS_LEDGER.md](docs/STEP_ZERO_FACTS_LEDGER.md) | You are building the first deliverable. |
-| [docs/ROADMAP.md](docs/ROADMAP.md) | You are picking up a work package. |
-| [docs/DECISIONS.md](docs/DECISIONS.md) | You want to know what is settled, assumed, or still open. |
+| [docs/LIMITS.md](docs/LIMITS.md) | You want the exact limits of erasure, tamper evidence, threat model, and signing status. |
+| [docs/USER_GUIDE.md](docs/USER_GUIDE.md) | You want step-by-step instructions for install, import, search, second copy, restore, and erasure. |
+| [docs/V1_MEASURES.md](docs/V1_MEASURES.md) | You want measured v1 performance, memory, offline, restore, and identifier-scan evidence. |
+| [docs/PRODUCT_SPEC.md](docs/PRODUCT_SPEC.md) | You want the full product specification and v1 success measures. |
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | You are building or auditing the vault, index, importers, or wizard. |
+| [docs/ROADMAP.md](docs/ROADMAP.md) | You want work-package status across Phases 1–6. |
+| [docs/DECISIONS.md](docs/DECISIONS.md) | You want to know what is settled, assumed, or still open for P-8. |
 
-## Build order
+## Verification from source
 
-Step Zero (the verified facts ledger) is built first, because the agents that build the
-rest use it to stop guessing. Then the thin slice: Takeout archive in, encrypted vault,
-search out. Then the wizard, the second copy, and more sources.
+Requires Node.js `24.22.3` (`package.json` `engines.node`):
+
+```sh
+npm ci --ignore-scripts --no-audit --no-fund
+npm run check:identifiers
+npm run check:archive-scanner
+npm run check:limits-sync
+npm run check:no-bare-node
+npm run check:licenses
+npm run check:runtime-dependencies
+npm run typecheck
+npm run build
+```
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+MIT. See [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES).
