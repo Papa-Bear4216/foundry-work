@@ -24,7 +24,7 @@ import { initVault, PASSPHRASE, runWorker, takeoutFolder } from './helpers.mjs';
 import { LineEditor, readTwoSecrets, stripOneLineEnding } from '../dist/secrets.js';
 import { BIN, cleanEnv, scratch, stdinFile } from './helpers.mjs';
 import { closeSync, readdirSync } from 'node:fs';
-import { MUSL_LINE, needsGlibc } from '../bin/foundry.mjs';
+import { MUSL_LINE, needsGlibc } from '../bin/backthought.mjs';
 
 const parse = (argv, env = {}) => parseCommandLine(argv, env);
 
@@ -34,7 +34,7 @@ test('ruling 5b: needsGlibc refuses Linux without glibc only', () => {
   assert.equal(needsGlibc('linux', undefined), true);
   assert.equal(needsGlibc('win32', {}), false);
   assert.equal(needsGlibc('win32', { glibcVersionRuntime: undefined }), false);
-  assert.equal(MUSL_LINE, 'foundry: this build needs Linux with glibc (musl is not supported) [UNSUPPORTED_PLATFORM]\n');
+  assert.equal(MUSL_LINE, 'backthought: this build needs Linux with glibc (musl is not supported) [UNSUPPORTED_PLATFORM]\n');
 });
 
 test('ruling 5b: the launcher checks the platform before the program loads (faked report header)', () => {
@@ -61,13 +61,13 @@ test('ruling 5b: the launcher checks the platform before the program loads (fake
   assert.match(win.stdout, /getReport calls: 0\n$/u);
 });
 
-test('location rule: --vault, then FOUNDRY_HOME, then <home>/Foundry', () => {
-  assert.equal(resolveHome('somewhere', { FOUNDRY_HOME: 'other' }), resolve('somewhere'));
-  assert.equal(resolveHome(undefined, { FOUNDRY_HOME: 'other' }), resolve('other'));
-  assert.equal(resolveHome(undefined, { FOUNDRY_HOME: '' }), join(homedir(), 'Foundry'));
-  assert.equal(resolveHome(undefined, {}), join(homedir(), 'Foundry'));
-  // FOUNDRY_HOME is not a secret-looking name: the guard accepts it.
-  assert.equal(parse(['vault', 'verify'], { FOUNDRY_HOME: 'x' }).command, 'vault verify');
+test('location rule: --vault, then BACKTHOUGHT_HOME, then <home>/BackThought', () => {
+  assert.equal(resolveHome('somewhere', { BACKTHOUGHT_HOME: 'other' }), resolve('somewhere'));
+  assert.equal(resolveHome(undefined, { BACKTHOUGHT_HOME: 'other' }), resolve('other'));
+  assert.equal(resolveHome(undefined, { BACKTHOUGHT_HOME: '' }), join(homedir(), 'BackThought'));
+  assert.equal(resolveHome(undefined, {}), join(homedir(), 'BackThought'));
+  // BACKTHOUGHT_HOME is not a secret-looking name: the guard accepts it.
+  assert.equal(parse(['vault', 'verify'], { BACKTHOUGHT_HOME: 'x' }).command, 'vault verify');
 });
 
 test('commands, default timeouts, --timeout bounds and filters', () => {
@@ -195,7 +195,7 @@ test('the secret guard runs first: secret options, extra positionals and secret 
     ['collection', 'list', 'surplus-secret']]) {
     assert.throws(() => parse(argv), error => !(error instanceof CliError) && /secrets/iu.test(error.message));
   }
-  for (const name of ['FOUNDRY_PASSPHRASE', 'FOUNDRY_RECOVERY_KEY', 'VAULT_TOKEN']) {
+  for (const name of ['BACKTHOUGHT_PASSPHRASE', 'FOUNDRY_PASSPHRASE', 'FOUNDRY_RECOVERY_KEY', 'VAULT_TOKEN']) {
     assert.throws(() => parse(['vault', 'verify'], { [name]: 'x' }), /Secret environment variables/u);
   }
 });
@@ -262,7 +262,7 @@ test('error mapping: typed codes give one fixed line; messages of library errors
     assert.equal(mapped.code, code);
     assert.equal(mapped.exit, 2);
     const line = errorLine(mapped);
-    assert.match(line, /^foundry: [^\n]+ \[[A-Z_]+\]\n$/u);
+    assert.match(line, /^backthought: [^\n]+ \[[A-Z_]+\]\n$/u);
     assert.ok(!line.includes(marker));
   }
   assert.match(mapError(typed('VaultFormatError', 'ERASED'), { erasedInImport: true }).message,
@@ -273,7 +273,7 @@ test('error mapping: typed codes give one fixed line; messages of library errors
 
 test('lock: exclusive, BUSY names the holder, stale lock of a dead process is recovered, other host is never stale', t => {
   const dir = scratch(t);
-  const path = join(dir, 'foundry.lock');
+  const path = join(dir, 'backthought.lock');
   const held = acquireLock(path, 'import', () => assert.fail('no notice'));
   const content = JSON.parse(readFileSync(path, 'utf8'));
   assert.deepEqual(Object.keys(content).sort(), ['command', 'host', 'pid', 'started']);
@@ -470,8 +470,8 @@ test('calendar search text: the 8 MiB input cut keeps the completed fields of a 
 
 test('one failure line: guidance goes into the same line before the code; part stamps notice a removed part', async t => {
   assert.equal(errorLine({ code: 'IO', message: 'a file operation failed (EIO)', exit: 2 }, ['first hint', 'second hint']),
-    'foundry: a file operation failed (EIO); first hint; second hint [IO]\n');
-  assert.equal(errorLine({ code: 'AUTH', message: 'wrong', exit: 2 }), 'foundry: wrong [AUTH]\n');
+    'backthought: a file operation failed (EIO); first hint; second hint [IO]\n');
+  assert.equal(errorLine({ code: 'AUTH', message: 'wrong', exit: 2 }), 'backthought: wrong [AUTH]\n');
 
   const dir = scratch(t);
   for (const name of ['takeout-x-001.zip', 'takeout-x-002.zip', 'takeout-y-001.zip', 'notes.zip']) writeFileSync(join(dir, name), name);
@@ -495,7 +495,7 @@ function deadPid() {
 
 test("lock recovery: two contenders against one stale lock; only one proceeds and the winner's lock survives", t => {
   const dir = scratch(t);
-  const path = join(dir, 'foundry.lock');
+  const path = join(dir, 'backthought.lock');
   const stale = { pid: deadPid(), command: 'import', started: '2026-01-01T00:00:00.000Z', host: hostname() };
   writeFileSync(path, JSON.stringify(stale));
   // Contender B has read the dead holder. Before B acts on it, contender A recovers the same stale lock and takes it.
@@ -510,7 +510,7 @@ test("lock recovery: two contenders against one stale lock; only one proceeds an
   assert.equal(winnerNotices.length, 1, 'the winner recovered the stale lock');
   assert.deepEqual(loserNotices, [], 'the loser removed nothing');
   assert.deepEqual(JSON.parse(readFileSync(path, 'utf8')), winner.info, "the winner's live lock survives");
-  assert.deepEqual(readdirSync(dir), ['foundry.lock'], 'no recovery file is left');
+  assert.deepEqual(readdirSync(dir), ['backthought.lock'], 'no recovery file is left');
   winner.release();
   assert.equal(existsSync(path), false);
 
@@ -518,27 +518,27 @@ test("lock recovery: two contenders against one stale lock; only one proceeds an
   writeFileSync(path, JSON.stringify(stale));
   writeFileSync(`${path}.recover`, JSON.stringify(stale));
   assert.throws(() => acquireLock(path, 'search', () => assert.fail('no notice')),
-    e => e.code === 'BUSY' && /delete the file foundry\.lock\.recover in the Foundry folder/u.test(e.message) && !e.message.includes(dir));
+    e => e.code === 'BUSY' && /delete the file backthought\.lock\.recover in the BackThought folder/u.test(e.message) && !e.message.includes(dir));
   assert.deepEqual(JSON.parse(readFileSync(path, 'utf8')), stale);
   assert.ok(existsSync(`${path}.recover`));
 });
 
 test('lock: an unreadable lock gives BUSY naming the file and is never removed by age; a failed metadata write leaves no lock', t => {
   const dir = scratch(t);
-  const path = join(dir, 'foundry.lock');
+  const path = join(dir, 'backthought.lock');
   writeFileSync(path, '{"pid":');
   const hourAgo = new Date(Date.now() - 3_600_000);
   utimesSync(path, hourAgo, hourAgo);
   assert.throws(() => acquireLock(path, 'search', () => assert.fail('no notice')), e => e.code === 'BUSY'
-    && /the lock file foundry\.lock in the Foundry folder cannot be read/u.test(e.message)
-    && /If no foundry command is running, delete that file/u.test(e.message) && !e.message.includes(dir));
+    && /the lock file backthought\.lock in the BackThought folder cannot be read/u.test(e.message)
+    && /If no backthought command is running, delete that file/u.test(e.message) && !e.message.includes(dir));
   assert.equal(readFileSync(path, 'utf8'), '{"pid":', 'the unreadable lock is left as it was');
 
   const other = join(dir, 'second.lock');
   const failure = Object.assign(new Error(`TEST ONLY disk full at ${dir}`), { code: 'ENOSPC' });
   // A file-system error of the lock becomes fixed text with its code only (review item 14): no path, no message.
   const fixedEnospc = e => e instanceof CliError && e.code === 'IO'
-    && e.message === 'a file operation on the Foundry folder or its lock file failed (ENOSPC)';
+    && e.message === 'a file operation on the BackThought folder or its lock file failed (ENOSPC)';
   assert.throws(() => acquireLock(other, 'import', () => {}, { writeMetadata: () => { throw failure; } }), fixedEnospc);
   assert.equal(existsSync(other), false, 'the file this command created is removed');
   const partial = join(dir, 'third.lock');
@@ -548,20 +548,20 @@ test('lock: an unreadable lock gives BUSY naming the file and is never removed b
   assert.equal(existsSync(partial), false, 'a half-written lock is removed too');
 });
 
-const NOT_REGULAR_LINE = 'a file operation on the Foundry folder or its lock file failed (not a regular file)';
+const NOT_REGULAR_LINE = 'a file operation on the BackThought folder or its lock file failed (not a regular file)';
 
 test('lock path must be a regular file: a folder at the lock or recovery path gives BUSY with the fixed message, nothing opened or removed', async t => {
   const dir = scratch(t);
   const isNotRegular = e => e instanceof CliError && e.code === 'BUSY' && e.exit === 2 && e.message === NOT_REGULAR_LINE;
 
   // A folder at the lock path.
-  const lockDir = join(dir, 'a', 'foundry.lock');
+  const lockDir = join(dir, 'a', 'backthought.lock');
   mkdirSync(lockDir, { recursive: true });
   assert.throws(() => acquireLock(lockDir, 'search', () => assert.fail('no notice')), isNotRegular);
   assert.ok(statSync(lockDir).isDirectory(), 'the folder is kept');
 
   // A folder at the recovery path while a stale lock waits for recovery.
-  const lockPath = join(dir, 'b', 'foundry.lock');
+  const lockPath = join(dir, 'b', 'backthought.lock');
   mkdirSync(`${lockPath}.recover`, { recursive: true });
   const stale = { pid: deadPid(), command: 'import', started: '2026-01-01T00:00:00.000Z', host: hostname() };
   writeFileSync(lockPath, JSON.stringify(stale));
@@ -571,7 +571,7 @@ test('lock path must be a regular file: a folder at the lock or recovery path gi
 
   // Through the command line: `init` on a home whose lock path is a folder. One fixed line, no path, also with --debug.
   const home = join(dir, 'home');
-  mkdirSync(join(home, 'foundry.lock'), { recursive: true });
+  mkdirSync(join(home, 'backthought.lock'), { recursive: true });
   for (const debug of [[], ['--debug']]) {
     let stderr = '';
     const fd = stdinFile(dir, 'TEST ONLY lock type passphrase\n');
@@ -584,10 +584,10 @@ test('lock path must be a regular file: a folder at the lock or recovery path gi
     } finally {
       closeSync(fd);
     }
-    assert.ok(stderr.endsWith(`foundry: ${NOT_REGULAR_LINE} [BUSY]\n`), stderr);
+    assert.ok(stderr.endsWith(`backthought: ${NOT_REGULAR_LINE} [BUSY]\n`), stderr);
     assert.ok(!stderr.includes(home), 'the home path is not echoed');
   }
-  assert.deepEqual(readdirSync(home), ['foundry.lock'], 'no vault and no staging folder');
+  assert.deepEqual(readdirSync(home), ['backthought.lock'], 'no vault and no staging folder');
 });
 
 test('stdin flags refuse a terminal on stdin: exit 1 with a usage line before any read or lock', async t => {
@@ -608,7 +608,7 @@ test('stdin flags refuse a terminal on stdin: exit 1 with a usage line before an
       stdout: () => assert.fail('no output'), stderr: text => { stderr += text; },
     });
     assert.equal(code, 1, argv.join(' '));
-    assert.equal(stderr, `foundry: ${message} [USAGE]\n`);
+    assert.equal(stderr, `backthought: ${message} [USAGE]\n`);
     assert.deepEqual(asked, [0]);
     assert.equal(existsSync(home), false, 'nothing was created');
   }
@@ -627,7 +627,7 @@ test('stdin flags refuse a terminal on stdin: exit 1 with a usage line before an
 // A-51 (AR-2). TEST ONLY: lock files in a scratch folder.
 test('A-51: the home lock registers rank 1 in this (the supervisor) thread; a busy second take stays BUSY; a second home is allowed', t => {
   const dir = scratch(t);
-  const path = join(dir, 'foundry.lock');
+  const path = join(dir, 'backthought.lock');
   assert.deepEqual(heldLockNames(), []);
   const held = acquireLock(path, 'import', () => assert.fail('no notice'));
   try {
@@ -679,7 +679,7 @@ test('A-51, AR2-F3: a second home while the supervisor holds the first works; a 
   const second = await initVault(join(dir, 'b'));
   // The reviewer's scenario: this thread (the supervisor) holds the first home's lock; `vault verify` on the second
   // home takes the second home's lock (rank 1 is exempt from the equal-rank check) and succeeds.
-  const held = acquireLock(join(first.home, 'foundry.lock'), 'import', () => assert.fail('no notice'));
+  const held = acquireLock(join(first.home, 'backthought.lock'), 'import', () => assert.fail('no notice'));
   try {
     const verified = await runWorker(dir, ['vault', 'verify', '--vault', second.home]);
     assert.equal(verified.code, 0, verified.stderr);
@@ -693,7 +693,7 @@ test('A-51, AR2-F3: a second home while the supervisor holds the first works; a 
     assert.equal(refused.code, 2);
     assert.match(refused.stderr, /\[INTERNAL\]/u);
     assert.doesNotMatch(refused.stderr, /\[IO\]/u);
-    assert.equal(existsSync(join(second.home, 'foundry.lock')), false, 'no home lock file was created');
+    assert.equal(existsSync(join(second.home, 'backthought.lock')), false, 'no home lock file was created');
   } finally {
     scratchLock.close();
   }
@@ -706,7 +706,7 @@ test('A-51, AR2-F6: a real order violation raised from the stderr callback durin
   mkdirSync(join(dir, 'home'));
   const { home } = await initVault(join(dir, 'home'));
   const stale = { pid: deadPid(), command: 'import', started: '2026-01-01T00:00:00.000Z', host: hostname() };
-  writeFileSync(join(home, 'foundry.lock'), JSON.stringify(stale));
+  writeFileSync(join(home, 'backthought.lock'), JSON.stringify(stale));
   // The reviewer's scenario: the programmatic stderr callback receives the recovery notice and, in it, a real lock
   // order violation happens (an index writer is held, then a vault writer is requested).
   let violations = 0;
@@ -733,7 +733,7 @@ test('A-51, AR2-F6: a real order violation raised from the stderr callback durin
   assert.equal(code, 2);
   assert.match(stderr, /\[INTERNAL\]/u);
   assert.doesNotMatch(stderr, /\[IO\]/u);
-  assert.equal(existsSync(join(home, 'foundry.lock.recover')), false, 'no recovery file is left');
+  assert.equal(existsSync(join(home, 'backthought.lock.recover')), false, 'no recovery file is left');
   assert.deepEqual(heldLockNames(), []);
 });
 
@@ -743,8 +743,8 @@ test('A-66: foundry init refuses a vault inside the per-user Foundry install roo
     ? cleanEnv({ LOCALAPPDATA: dir })
     : cleanEnv({ XDG_DATA_HOME: dir });
   const installRoot = process.platform === 'win32'
-    ? join(dir, 'Programs', 'Foundry')
-    : join(dir, 'foundry-app');
+    ? join(dir, 'Programs', 'BackThought')
+    : join(dir, 'backthought-app');
   const insideVault = join(installRoot, 'my-vault');
   const fd = stdinFile(dir, 'pass-1234\npass-1234\n');
   let stderr = '';

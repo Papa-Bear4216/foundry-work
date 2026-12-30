@@ -85,7 +85,7 @@ export function resolveHome(
   platform: string = process.platform,
 ): string {
   if (vault !== undefined) return resolve(vault);
-  const fromEnv = env.FOUNDRY_HOME;
+  const fromEnv = env.BACKTHOUGHT_HOME;
   if (fromEnv) return resolve(fromEnv);
   try {
     const pointed = readHomePointer(env, platform);
@@ -96,7 +96,7 @@ export function resolveHome(
     }
     throw error;
   }
-  return resolve(join(homedir(), 'Foundry'));
+  return resolve(join(homedir(), 'BackThought'));
 }
 
 function version(): string {
@@ -110,7 +110,7 @@ function version(): string {
 function guardMessage(error: unknown): CliError {
   const text = error instanceof Error ? error.message : '';
   return usage(text.startsWith('Secret environment variables')
-    ? 'secret environment variables (FOUNDRY_*/VAULT_* names with PASS, SECRET, KEY, RECOVERY or TOKEN) are refused'
+    ? 'secret environment variables (BACKTHOUGHT_*/FOUNDRY_*/VAULT_* names with PASS, SECRET, KEY, RECOVERY or TOKEN) are refused'
     : 'unexpected arguments; secrets are read only from a prompt or stdin, never from arguments');
 }
 
@@ -284,7 +284,7 @@ function refuseLinkedFolders(home: string): void {
     if (info === undefined) continue;
     if (info.isSymbolicLink() || !samePath(realpathSync.native(path), join(realpathSync.native(home), which))) {
       throw new CliError('LINKED_FOLDER',
-        `the ${which} folder in the Foundry folder is a symbolic link or junction; Foundry needs a real folder there`);
+        `the ${which} folder in the BackThought folder is a symbolic link or junction; BackThought needs a real folder there`);
     }
   }
 }
@@ -341,12 +341,12 @@ function foundryInstallRoots(env: Record<string, string | undefined> = process.e
     const localAppData = env.LOCALAPPDATA && isAbsolute(env.LOCALAPPDATA)
       ? env.LOCALAPPDATA
       : join(homedir(), 'AppData', 'Local');
-    roots.push(join(localAppData, 'Programs', 'Foundry'));
+    roots.push(join(localAppData, 'Programs', 'BackThought'));
   } else {
     const xdgData = env.XDG_DATA_HOME && env.XDG_DATA_HOME.startsWith('/')
       ? env.XDG_DATA_HOME
       : join(homedir(), '.local', 'share');
-    roots.push(join(xdgData, 'foundry-app'));
+    roots.push(join(xdgData, 'backthought-app'));
   }
   // If running from a bundled runtime `<installRoot>/versions/<ver>/runtime/node[.exe]`, also guard that root.
   const runtimeDir = dirname(resolve(process.execPath));
@@ -367,7 +367,7 @@ function refuseInsideInstallRoot(home: string, env: Record<string, string | unde
     if (isSameOrInside(canonicalRoot, canonicalHome)) {
       throw new CliError(
         'TARGET_UNSUITABLE',
-        'the vault folder cannot be inside the Foundry install directory; choose another folder with --vault',
+        'the vault folder cannot be inside the BackThought install directory; choose another folder with --vault',
       );
     }
   }
@@ -390,13 +390,13 @@ function checkHome(run: Run, home: string, env: Record<string, string | undefine
         recoverableInit = candidate;
       } else {
         const detail = isOwnedInitStaging(home, candidate)
-          ? `the target folder holds the folder ${JSON.stringify(candidate)}; if it is a leftover of an interrupted \`foundry init\`, delete it and try again`
-          : 'the target folder holds a `.init-*` folder; if it is a leftover of an interrupted `foundry init`, delete it and try again';
+          ? `the target folder holds the folder ${JSON.stringify(candidate)}; if it is a leftover of an interrupted \`backthought init\`, delete it and try again`
+          : 'the target folder holds a `.init-*` folder; if it is a leftover of an interrupted `backthought init`, delete it and try again';
         throw new CliError('NOT_EMPTY', detail);
       }
     } else if (initCandidates.length > 0) {
       throw new CliError('NOT_EMPTY',
-        'the target folder holds a `.init-*` folder; if it is a leftover of an interrupted `foundry init`, delete it and try again');
+        'the target folder holds a `.init-*` folder; if it is a leftover of an interrupted `backthought init`, delete it and try again');
     }
     if (names.some(name => name !== recoverableInit && !ignoredByInit(home, name))) {
       throw new CliError('NOT_EMPTY', 'the target folder exists and is not empty; choose another folder with --vault');
@@ -405,7 +405,7 @@ function checkHome(run: Run, home: string, env: Record<string, string | undefine
   }
   // Fixed text: the location comes from --vault or FOUNDRY_HOME, where a secret could have been pasted by mistake.
   if (!existsSync(join(homePaths(home).vault, 'VAULT.json'))) {
-    throw new CliError('NO_VAULT', 'no vault found in the Foundry folder; run `foundry init`, or give --vault <dir>');
+    throw new CliError('NO_VAULT', 'no vault found in the BackThought folder; run `backthought init`, or give --vault <dir>');
   }
 }
 
@@ -491,7 +491,7 @@ function runInWorker(
         return;
       }
       // Crash text never carries the message (it could quote input); --debug adds the error's name only.
-      if (request.debug) io.err(`foundry: debug: the worker thread failed (${error.name})\n`);
+      if (request.debug) io.err(`backthought: debug: the worker thread failed (${error.name})\n`);
       io.err(errorLine(
         { code: 'INTERNAL', message: 'an unexpected internal error occurred', exit: 2 },
         postPublishGuidance(handle),
@@ -547,7 +547,7 @@ export async function runCli(argv: readonly string[], options: RunOptions = {}):
     return mapped.exit;
   }
   if (parsed.kind === 'version') {
-    io.out(`foundry ${version()}\n`);
+    io.out(`backthought ${version()}\n`);
     return 0;
   }
   if (parsed.kind === 'help') {

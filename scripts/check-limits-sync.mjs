@@ -56,7 +56,7 @@ for (const [tag, authoritative] of Object.entries(expectedBlocks)) {
 }
 
 // 2. Smart App Control verbatim D-25 notice must appear in docs/LIMITS.md, docs/USER_GUIDE.md, and README.md.
-const SAC_NOTICE = '**Windows 11 Smart App Control: untested and not supported in unsigned v0.1.0 (`D-25`).** GitHub runners do not enforce Smart App Control, and passing CI is not evidence that Foundry runs with it enabled. Never disable Windows Smart App Control to run Foundry; Smart App Control verification (`O-2`) moves to the first SignPath-signed build after public release.';
+const SAC_NOTICE = '**Windows 11 Smart App Control: untested and not supported in unsigned v0.1.0 (`D-25`).** GitHub runners do not enforce Smart App Control, and passing CI is not evidence that BackThought runs with it enabled. Never disable Windows Smart App Control to run BackThought; Smart App Control verification (`O-2`) moves to the first SignPath-signed build after public release.';
 for (const [name, content] of [
   ['docs/LIMITS.md', limits],
   ['docs/USER_GUIDE.md', guide],

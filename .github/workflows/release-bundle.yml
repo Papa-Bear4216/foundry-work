@@ -147,16 +147,16 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p assets
-          cp "assets-win/foundry-${CANDIDATE_VERSION}-win32-x64.zip" assets-win/install.ps1 assets/
-          cp "assets-linux/foundry-${CANDIDATE_VERSION}-linux-x64.tar.gz" assets-linux/install.sh assets/
-          (cd assets && sha256sum "foundry-${CANDIDATE_VERSION}-linux-x64.tar.gz" "foundry-${CANDIDATE_VERSION}-win32-x64.zip" install.ps1 install.sh) > assets/SHA256SUMS
+          cp "assets-win/backthought-${CANDIDATE_VERSION}-win32-x64.zip" assets-win/install.ps1 assets/
+          cp "assets-linux/backthought-${CANDIDATE_VERSION}-linux-x64.tar.gz" assets-linux/install.sh assets/
+          (cd assets && sha256sum "backthought-${CANDIDATE_VERSION}-linux-x64.tar.gz" "backthought-${CANDIDATE_VERSION}-win32-x64.zip" install.ps1 install.sh) > assets/SHA256SUMS
       - name: Archive scanner self-test
         run: node scripts/check-archive-identifiers.mjs --self-test
       - name: Scan every release archive and loose asset
         run: |
           node scripts/check-archive-identifiers.mjs \
             --dir assets \
-            --expected "foundry-${CANDIDATE_VERSION}-linux-x64.tar.gz,foundry-${CANDIDATE_VERSION}-win32-x64.zip,install.ps1,install.sh,SHA256SUMS"
+            --expected "backthought-${CANDIDATE_VERSION}-linux-x64.tar.gz,backthought-${CANDIDATE_VERSION}-win32-x64.zip,install.ps1,install.sh,SHA256SUMS"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-assets-scanned

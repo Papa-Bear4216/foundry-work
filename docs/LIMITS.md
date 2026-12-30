@@ -1,13 +1,13 @@
-# Foundry Limits
+# BackThought Limits
 
-Read this document before relying on Foundry for erasure, tamper detection, or
+Read this document before relying on BackThought for erasure, tamper detection, or
 long-term storage. Each section below reproduces the normative specification
 from [ARCHITECTURE.md](ARCHITECTURE.md) verbatim between markers so it cannot
 drift from the system design, followed by plain-language guidance.
 
 ## 1. Erasure and its limits
 
-Plain-language summary: Foundry stores records in append-only encrypted
+Plain-language summary: BackThought stores records in append-only encrypted
 segments, so "erasing" a profile or collection destroys its encryption keys
 rather than rewriting old sealed files. Always update every second-copy drive
 after an erasure so old keys do not survive on offline copies.
@@ -17,7 +17,7 @@ Limits, to be printed in the docs and shown in the erase dialog:
 
 1. Erasure is only as complete as the destruction of every copy of the key. An old keyring
    on a forgotten backup, or burned to write-once media, keeps the data readable to anyone
-   who also has the passphrase or recovery key. Copies Foundry did not make are invisible
+   who also has the passphrase or recovery key. Copies BackThought did not make are invisible
    to it: file-history and shadow-copy features of the operating system, and the version
    history of a cloud-sync folder. The wizard warns when the vault folder is inside one.
 2. Flash storage may retain old blocks of an overwritten keyring. Someone with the
@@ -25,18 +25,18 @@ Limits, to be printed in the docs and shown in the erase dialog:
    product's reach; it is not a forensic guarantee.
 3. Ciphertext of erased data stays in sealed segments forever. Its size and the fact that
    it existed remain visible.
-4. Data already copied out of Foundry (exports, screenshots, model prompts sent elsewhere
+4. Data already copied out of BackThought (exports, screenshots, model prompts sent elsewhere
    by the user) is outside its control.
 5. Erasing one item by re-key costs a rewrite of that collection.
 6. The person who asked cannot check it. The vault's owner holds the keys, so erasure is
-   the owner's act and the owner's word. Foundry provides a technical property. It does
+   the owner's act and the owner's word. BackThought provides a technical property. It does
    not provide proof to a third party or compliance with any particular law.
 <!-- /ARCH-5.7 -->
 
 ## 2. What the second-copy chain proves (and does not prove)
 
 Plain-language summary: Sealed segments are tamper-evident, never tamper-proof.
-Keep your printed anchor or your working copy so Foundry can detect if an
+Keep your printed anchor or your working copy so BackThought can detect if an
 offline drive is rolled back or replaced with an older copy.
 
 <!-- ARCH-8.2 -->
@@ -53,7 +53,7 @@ original. A damaged copy is repaired from the other copy, which is why there are
 
 ## 3. Threat model
 
-Plain-language summary: Foundry protects your vault at rest and detects offline
+Plain-language summary: BackThought protects your vault at rest and detects offline
 tampering, but it cannot defend against malware running under your own user
 account while the vault is unlocked.
 
@@ -80,14 +80,14 @@ cookie named for its port, enforces `Host` and `Origin` on POST with no CORS, se
 
 ## 4. Platform and signing status (Windows Smart App Control)
 
-> **Windows 11 Smart App Control: untested and not supported in unsigned v0.1.0 (`D-25`).** GitHub runners do not enforce Smart App Control, and passing CI is not evidence that Foundry runs with it enabled. Never disable Windows Smart App Control to run Foundry; Smart App Control verification (`O-2`) moves to the first SignPath-signed build after public release.
+> **Windows 11 Smart App Control: untested and not supported in unsigned v0.1.0 (`D-25`).** GitHub runners do not enforce Smart App Control, and passing CI is not evidence that BackThought runs with it enabled. Never disable Windows Smart App Control to run BackThought; Smart App Control verification (`O-2`) moves to the first SignPath-signed build after public release.
 
 - **Windows SmartScreen / Smart App Control:** Release candidates are currently
   unsigned. A SHA-256 checksum proves the archive is intact; it does not make
   Windows trust the publisher. Never disable Windows Smart App Control to run
-  Foundry.
+  BackThought.
 - **WinGet:** Deferred from v1. `winget validate` rejects `.cmd` launchers in
-  `NestedInstallerFiles`, and Foundry does not ship an unsigned wrapper `.exe`.
+  `NestedInstallerFiles`, and BackThought does not ship an unsigned wrapper `.exe`.
 - **Supported v1 platforms:** Windows 10/11 (x64 only; Windows on ARM64 is
   refused) and Linux (x86_64 with glibc 2.35 or later; musl and root installs
   are refused). macOS is deferred.

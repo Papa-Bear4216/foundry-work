@@ -11,7 +11,7 @@ import {
   parseWindowsAnswer, physicalCoresFromCpuinfo, runHelper, summariseGpus, tierFor, wholeGib, windowsQueryScript,
 } from '../dist/check.js';
 
-const BIN = fileURLToPath(new URL('../bin/foundry.mjs', import.meta.url));
+const BIN = fileURLToPath(new URL('../bin/backthought.mjs', import.meta.url));
 const FAKE_CLI = fileURLToPath(new URL('../../wizard/test/fixtures/fake-cli.mjs', import.meta.url));
 const DEADLINE_PRELOAD = new URL('./fixtures/check-deadline.mjs', import.meta.url).href;
 const CHECK_MODULE = new URL('../dist/check.js', import.meta.url).href;

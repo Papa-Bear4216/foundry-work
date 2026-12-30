@@ -11,7 +11,7 @@ import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { startWizard } from '../dist/server.js';
 
-const REAL_CLI = fileURLToPath(new URL('../../cli/bin/foundry.mjs', import.meta.url));
+const REAL_CLI = fileURLToPath(new URL('../../cli/bin/backthought.mjs', import.meta.url));
 const FAKE_CLI = fileURLToPath(new URL('./fixtures/fake-cli.mjs', import.meta.url));
 const SERVER_URL = new URL('../dist/server.js', import.meta.url).href;
 

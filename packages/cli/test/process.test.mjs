@@ -17,16 +17,16 @@ const PACKAGE_DIR = fileURLToPath(new URL('..', import.meta.url));
 
 test('the bin launcher: checked into git, package.json bin points at it, and it runs --version with exit 0 after a build', () => {
   const manifest = JSON.parse(readFileSync(join(PACKAGE_DIR, 'package.json'), 'utf8'));
-  assert.deepEqual(manifest.bin, { foundry: './bin/foundry.mjs' });
-  assert.equal(join(PACKAGE_DIR, manifest.bin.foundry), BIN);
-  const tracked = spawnSync('git', ['ls-files', '--error-unmatch', 'bin/foundry.mjs'], {
+  assert.deepEqual(manifest.bin, { backthought: './bin/backthought.mjs' });
+  assert.equal(join(PACKAGE_DIR, manifest.bin.backthought), BIN);
+  const tracked = spawnSync('git', ['ls-files', '--error-unmatch', 'bin/backthought.mjs'], {
     cwd: PACKAGE_DIR, encoding: 'utf8', timeout: 60_000, windowsHide: true,
   });
   assert.equal(tracked.status, 0, `the launcher is in git: ${tracked.stderr}`);
-  assert.equal(tracked.stdout.trim(), 'bin/foundry.mjs');
+  assert.equal(tracked.stdout.trim(), 'bin/backthought.mjs');
   const version = spawnSync(process.execPath, [BIN, '--version'], { env: cleanEnv(), encoding: 'utf8', timeout: 60_000, windowsHide: true });
   assert.equal(version.status, 0, version.stderr);
-  assert.match(version.stdout, /^foundry \d+\.\d+\.\d+\n$/u);
+  assert.match(version.stdout, /^backthought \d+\.\d+\.\d+\n$/u);
 });
 
 test('the bin: exit 0 on success, 1 on usage errors, 2 on typed failures; --help and --version take no lock', async t => {
@@ -37,24 +37,24 @@ test('the bin: exit 0 on success, 1 on usage errors, 2 on typed failures; --help
   assert.match(ok.stdout, /^Vault OK/u);
   const help = runBin(dir, ['--help']);
   assert.equal(help.code, 0);
-  assert.match(help.stdout, /^Usage: foundry <command>/u);
-  assert.match(runBin(dir, ['--version']).stdout, /^foundry \d+\.\d+\.\d+\n$/u);
+  assert.match(help.stdout, /^Usage: backthought <command>/u);
+  assert.match(runBin(dir, ['--version']).stdout, /^backthought \d+\.\d+\.\d+\n$/u);
   const usage = runBin(dir, ['frobnicate']);
   assert.equal(usage.code, 1);
-  assert.match(usage.stderr, /^foundry: [^\n]+ \[USAGE\]\n$/u);
+  assert.match(usage.stderr, /^backthought: [^\n]+ \[USAGE\]\n$/u);
   const noTerminal = runBin(dir, ['search', 'q', '--vault', home]);
   assert.equal(noTerminal.code, 1, 'no terminal and no --*-stdin flag is a usage error');
   assert.match(noTerminal.stderr, /no terminal for a prompt/u);
   const typed = runBin(dir, ['search', 'q', '--vault', home, '--passphrase-stdin'], { stdin: 'TEST ONLY wrong' });
   assert.equal(typed.code, 2);
-  assert.match(typed.stderr, /^foundry: [^\n]+ \[[A-Z_]+\]\n$/u);
-  assert.equal(existsSync(join(home, 'foundry.lock')), false, 'the lock is removed after every command');
+  assert.match(typed.stderr, /^backthought: [^\n]+ \[[A-Z_]+\]\n$/u);
+  assert.equal(existsSync(join(home, 'backthought.lock')), false, 'the lock is removed after every command');
 });
 
 test('lock: a second command fails fast with BUSY; a stale lock from a dead process is recovered with a notice', async t => {
   const dir = scratch(t);
   const { home } = await initVault(dir);
-  const lockPath = join(home, 'foundry.lock');
+  const lockPath = join(home, 'backthought.lock');
   const holder = { pid: process.pid, command: 'import', started: '2026-01-01T00:00:00.000Z', host: hostname() };
   writeFileSync(lockPath, JSON.stringify(holder));
   const busy = runBin(dir, ['search', 'q', '--vault', home, '--passphrase-stdin'], { stdin: PASSPHRASE });
@@ -79,7 +79,7 @@ test('worker path: commands run in one worker thread and report output and exit 
   assert.equal(search.stdout, 'No results.\n');
   const wrong = await runWorker(dir, ['search', 'q', '--vault', home, '--passphrase-stdin'], { stdin: 'TEST ONLY wrong' });
   assert.equal(wrong.code, 2);
-  assert.equal(existsSync(join(home, 'foundry.lock')), false);
+  assert.equal(existsSync(join(home, 'backthought.lock')), false);
 });
 
 test('wall-clock limit: a stuck synchronous section ends with TIMEOUT well within 5 s of the limit (worker terminated)', async t => {
@@ -90,9 +90,9 @@ test('wall-clock limit: a stuck synchronous section ends with TIMEOUT well withi
     const result = await runWorker(dir, [...argv, '--vault', home, '--timeout', '1'], { stdin: PASSPHRASE, hooks: { stallSync: true } });
     const elapsed = Date.now() - started;
     assert.equal(result.code, 2);
-    assert.equal(result.stderr, 'foundry: the command passed its time limit of 1 second(s) [TIMEOUT]\n');
+    assert.equal(result.stderr, 'backthought: the command passed its time limit of 1 second(s) [TIMEOUT]\n');
     assert.ok(elapsed < 1000 + 5000, `ended after ${elapsed} ms`);
-    assert.equal(existsSync(join(home, 'foundry.lock')), false, 'the lock is removed on timeout');
+    assert.equal(existsSync(join(home, 'backthought.lock')), false, 'the lock is removed on timeout');
   }
 });
 
@@ -120,7 +120,7 @@ test('wall-clock limit in a real process: exit 2 TIMEOUT within 5 s of the limit
 
 /** The lock left by a stopped bin names that (now dead) process; the next command recovers it with a notice. */
 function assertStaleLockRecovered(dir, home, pid) {
-  const lockPath = join(home, 'foundry.lock');
+  const lockPath = join(home, 'backthought.lock');
   assert.ok(existsSync(lockPath), 'the lock stays after a timeout');
   const left = JSON.parse(readFileSync(lockPath, 'utf8'));
   assert.equal(left.pid, pid);
@@ -160,7 +160,7 @@ test('wall-clock limit while a stdin read waits: a pipe that never sends EOF end
   await stderrDone;
   assert.equal(signal, null, 'the process ended by itself, not by the test');
   assert.equal(code, 2);
-  assert.equal(stderr, 'foundry: the command passed its time limit of 2 second(s) [TIMEOUT]\n');
+  assert.equal(stderr, 'backthought: the command passed its time limit of 2 second(s) [TIMEOUT]\n');
   assert.ok(elapsed < 2000 + 5000, `ended after ${elapsed} ms`);
   assertStaleLockRecovered(dir, home, child.pid);
 
@@ -176,7 +176,7 @@ test('wall-clock limit while a stdin read waits: a pipe that never sends EOF end
 test('programmatic timeout: the lock is held until the worker has stopped; a second command gets BUSY until then', async t => {
   const dir = scratch(t);
   const { home } = await initVault(dir);
-  const lockPath = join(home, 'foundry.lock');
+  const lockPath = join(home, 'backthought.lock');
   const probe = () => {
     try {
       acquireLock(lockPath, 'search', () => {}).release();
@@ -204,7 +204,7 @@ test('programmatic timeout: the lock is held until the worker has stopped; a sec
     await new Promise(resolveWait => setTimeout(resolveWait, 500));
     const second = await runWorker(dir, ['vault', 'verify', '--vault', home]);
     assert.equal(second.code, 2);
-    assert.match(second.stderr, /another foundry command is running .*\[BUSY\]\n$/u);
+    assert.match(second.stderr, /another backthought command is running .*\[BUSY\]\n$/u);
     assert.equal(await first, 2);
     assert.ok(afterTimeout.length > 0, 'the lock was probed between the TIMEOUT line and the end of runCli');
     assert.deepEqual([...new Set(afterTimeout)], ['BUSY'], 'the lock was held until the worker had stopped');
@@ -221,7 +221,7 @@ test('programmatic timeout: the lock is held until the worker has stopped; a sec
 test('programmatic timeout: a worker that terminate cannot interrupt keeps the lock until it has ended (R38-1)', async t => {
   const dir = scratch(t);
   const { home } = await initVault(dir);
-  const lockPath = join(home, 'foundry.lock');
+  const lockPath = join(home, 'backthought.lock');
   const probe = () => {
     try {
       acquireLock(lockPath, 'search', () => {}).release();
@@ -251,7 +251,7 @@ test('programmatic timeout: a worker that terminate cannot interrupt keeps the l
     assert.ok(elapsed >= BLOCK_MS, `runCli returned after ${elapsed} ms, before the ${BLOCK_MS} ms block had ended`);
     assert.ok(probes.length > 0, 'the lock was probed after the deadline');
     assert.deepEqual([...new Set(probes)], ['BUSY'], 'the lock was held until the worker had ended');
-    assert.equal(stderr, 'foundry: the command passed its time limit of 3 second(s) [TIMEOUT]\n', 'one failure line');
+    assert.equal(stderr, 'backthought: the command passed its time limit of 3 second(s) [TIMEOUT]\n', 'one failure line');
     assert.equal(existsSync(lockPath), false, 'then the lock is released');
     assert.equal(probe(), 'acquired');
   } finally {
@@ -288,7 +288,7 @@ test('a stop that races the body failure never loses the body line; it comes fir
     assert.ok(stderr.startsWith(control.stderr), `the body failure line is kept and comes first: ${stderr}`);
     const rest = stderr.slice(control.stderr.length);
     // Known limit (A-54): the stop may add its own line after the body line; never anything else.
-    assert.ok(rest === '' || rest === 'foundry: the command was stopped by SIGINT [INTERRUPTED]\n', rest);
+    assert.ok(rest === '' || rest === 'backthought: the command was stopped by SIGINT [INTERRUPTED]\n', rest);
   } finally {
     closeSync(fd);
   }
@@ -351,7 +351,7 @@ test('programmatic timeout during a terminal prompt: the prompt is cancelled (li
     assert.equal(terminal.input.isRaw, true, `${label}: raw mode is on while the prompt is open`);
     const code = await pending;
     assert.equal(code, 2, label);
-    assert.equal(stderr, 'foundry: the command passed its time limit of 1 second(s) [TIMEOUT]\n', label);
+    assert.equal(stderr, 'backthought: the command passed its time limit of 1 second(s) [TIMEOUT]\n', label);
     assert.ok(Date.now() - started < 1000 + 5000, `${label}: ended in time`);
     assert.equal(terminal.input.listenerCount('data'), 0, `${label}: the data listener is removed`);
     assert.equal(terminal.input.isRaw, false, `${label}: raw mode is restored on the injected input terminal`);
@@ -365,7 +365,7 @@ test('programmatic timeout during a terminal prompt: the prompt is cancelled (li
       assert.equal(bytes.length, Buffer.byteLength('TEST ONLY first new passphrase'), `${label}: the first passphrase was held`);
       assert.ok(allZero(bytes), `${label}: the first passphrase is wiped`);
     }
-    assert.equal(existsSync(join(target, 'foundry.lock')), false, `${label}: the lock is released`);
+    assert.equal(existsSync(join(target, 'backthought.lock')), false, `${label}: the lock is released`);
   }
   assert.equal(existsSync(join(dir, 'fresh', 'vault')), false, 'the cancelled init created no vault');
 });
@@ -390,7 +390,7 @@ test('prompt cancel never throws: a terminal whose setRawMode throws during the 
   failRestore = true;
   const code = await pending;
   assert.equal(code, 2);
-  assert.equal(stderr, 'foundry: the command passed its time limit of 1 second(s) [TIMEOUT]\n');
+  assert.equal(stderr, 'backthought: the command passed its time limit of 1 second(s) [TIMEOUT]\n');
   assert.equal(terminal.input.listenerCount('data'), 0, 'the data listener is removed');
   const editors = terminal.buffers.filter(entry => entry.role === 'editor');
   assert.equal(editors.length, 2);
@@ -398,7 +398,7 @@ test('prompt cancel never throws: a terminal whose setRawMode throws during the 
   const firsts = terminal.buffers.filter(entry => entry.role === 'first');
   assert.equal(firsts.length, 1);
   assert.ok(allZero(firsts[0].bytes), 'the first passphrase is wiped');
-  assert.equal(existsSync(join(dir, 'fresh', 'foundry.lock')), false, 'the lock is released');
+  assert.equal(existsSync(join(dir, 'fresh', 'backthought.lock')), false, 'the lock is released');
   assert.equal(existsSync(join(dir, 'fresh', 'vault')), false);
 
   // Case 2: the terminal was already in raw mode before the prompt: the cancel restores raw mode ON, not off.
@@ -411,7 +411,7 @@ test('prompt cancel never throws: a terminal whose setRawMode throws during the 
     stderr: text => { rawErr += text; },
   });
   assert.equal(rawCode, 2);
-  assert.equal(rawErr, 'foundry: the command passed its time limit of 1 second(s) [TIMEOUT]\n');
+  assert.equal(rawErr, 'backthought: the command passed its time limit of 1 second(s) [TIMEOUT]\n');
   assert.equal(raw.input.listenerCount('data'), 0);
   assert.deepEqual(raw.input.rawCalls, [true, true], 'raw mode on for the prompt, then the previous state (on)');
   assert.equal(raw.input.isRaw, true);
@@ -430,12 +430,12 @@ test('lock path that is a FIFO: exit 2 BUSY with the fixed message, without a bl
   const dir = scratch(t);
   const home = join(dir, 'home');
   mkdirSync(home);
-  const made = spawnSync('mkfifo', [join(home, 'foundry.lock')], { encoding: 'utf8', timeout: 10_000 });
+  const made = spawnSync('mkfifo', [join(home, 'backthought.lock')], { encoding: 'utf8', timeout: 10_000 });
   assert.equal(made.status, 0, made.stderr);
   // A blocking open of a FIFO with no writer never returns: the spawn timeout turns such a regression into a failure.
   const result = runBin(dir, ['init', '--vault', home, '--passphrase-stdin', '--timeout', '5'],
     { stdin: 'TEST ONLY fifo passphrase\n', timeout: 30_000, killSignal: 'SIGKILL' });
   assert.equal(result.signal, null, 'the process ended by itself');
   assert.equal(result.code, 2, result.stderr);
-  assert.equal(result.stderr, 'foundry: a file operation on the Foundry folder or its lock file failed (not a regular file) [BUSY]\n');
+  assert.equal(result.stderr, 'backthought: a file operation on the BackThought folder or its lock file failed (not a regular file) [BUSY]\n');
 });

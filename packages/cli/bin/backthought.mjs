@@ -1,10 +1,10 @@
 #!/usr/bin/env node
-// The `foundry` command. This launcher is checked into git, so npm can link the bin on a clean install before the
+// The `backthought` command. This launcher is checked into git, so npm can link the bin on a clean install before the
 // build has written `dist/`; it only loads the built program.
 import process from 'node:process';
 
 /** The one stderr line on Linux without glibc (for example musl): the shipped Linux addon needs glibc. */
-export const MUSL_LINE = 'foundry: this build needs Linux with glibc (musl is not supported) [UNSUPPORTED_PLATFORM]\n';
+export const MUSL_LINE = 'backthought: this build needs Linux with glibc (musl is not supported) [UNSUPPORTED_PLATFORM]\n';
 
 /** True when `platform` is Linux and the process report header names no glibc runtime. Pure, for unit tests. */
 export function needsGlibc(platform, header) {

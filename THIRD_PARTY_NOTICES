@@ -1,6 +1,6 @@
 THIRD-PARTY SOFTWARE NOTICES AND INFORMATION
 
-Foundry bundles the following third-party components in its platform archives:
+BackThought bundles the following third-party components in its platform archives:
 
 1. Node.js (v24.22.3)
    License: MIT (and bundled component licenses)

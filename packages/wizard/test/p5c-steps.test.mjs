@@ -26,7 +26,7 @@ import {
   writeWizardProgress,
 } from '../dist/index.js';
 
-const REAL_CLI = fileURLToPath(new URL('../../cli/bin/foundry.mjs', import.meta.url));
+const REAL_CLI = fileURLToPath(new URL('../../cli/bin/backthought.mjs', import.meta.url));
 const INTERRUPT_CLI = fileURLToPath(new URL('./fixtures/p5c-interrupt-cli.mjs', import.meta.url));
 const SPEC_PATH = fileURLToPath(new URL('../../../docs/PRODUCT_SPEC.md', import.meta.url));
 const HTML_PATH = fileURLToPath(new URL('../static/index.html', import.meta.url));
@@ -35,7 +35,7 @@ const PASSPHRASE = 'TEST ONLY p5c wizard passphrase';
 function cleanEnv(extra = {}) {
   const env = {};
   for (const [name, value] of Object.entries(process.env)) {
-    if (!/^(FOUNDRY_|VAULT_|NODE_OPTIONS$|LOCALAPPDATA$|XDG_CONFIG_HOME$|HOME$|USERPROFILE$)/iu.test(name)) {
+    if (!/^(BACKTHOUGHT_|FOUNDRY_|VAULT_|NODE_OPTIONS$|LOCALAPPDATA$|XDG_CONFIG_HOME$|HOME$|USERPROFILE$)/iu.test(name)) {
       env[name] = value;
     }
   }
@@ -378,7 +378,7 @@ describe('P-5c end-to-end Steps 4, 5, 6 and /api/unlock', () => {
         typeof finalJob.staleCopyWarning === 'string' && finalJob.staleCopyWarning.includes(STEP6_STALE_COPY_WARNING),
         `expected stale-copy warning, got: ${finalJob.staleCopyWarning}`,
       );
-      assert.match(finalJob.staleCopyWarning, /foundry vault seal/u);
+      assert.match(finalJob.staleCopyWarning, /backthought vault seal/u);
     } finally {
       if (wizard) await wizard.close('closed');
       rmSync(dir, { recursive: true, force: true });

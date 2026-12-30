@@ -34,6 +34,7 @@ function isolatedEnv(dir) {
   mkdirSync(xdg, { recursive: true });
   mkdirSync(userHome, { recursive: true });
   return {
+    BACKTHOUGHT_HOME: undefined,
     FOUNDRY_HOME: undefined,
     LOCALAPPDATA: localApp,
     XDG_CONFIG_HOME: xdg,
@@ -54,7 +55,7 @@ test('A-63 bad pointer fails closed with no fallback and no path leak; explicit 
   for (const argv of [['vault', 'status'], ['vault', 'reminder'], ['check']]) {
     const res = runBin(dir, argv, { env });
     assert.equal(res.code, 2, `${argv.join(' ')} must fail on bad pointer`);
-    assert.match(res.stderr, /Foundry home pointer is invalid\. Run the setup wizard to repair it\. \[INVALID_HOME_POINTER\]/u);
+    assert.match(res.stderr, /BackThought home pointer is invalid\. Run the setup wizard to repair it\. \[INVALID_HOME_POINTER\]/u);
     assert.ok(!res.stderr.includes(secretPath), 'pointer content must not leak');
     assert.ok(!res.stderr.includes(ptr), 'pointer path must not leak');
   }
@@ -68,7 +69,7 @@ test('A-63 bad pointer fails closed with no fallback and no path leak; explicit 
   const initRes = runBin(dir, ['init', '--vault', overrideHome, '--passphrase-stdin', '--json'], { env, stdin: PASSPHRASE + '\n' });
   assert.equal(initRes.code, 0, initRes.stderr);
   assert.equal(runBin(dir, ['vault', 'verify', '--vault', overrideHome], { env }).code, 0);
-  assert.equal(runBin(dir, ['vault', 'verify'], { env: { ...env, FOUNDRY_HOME: overrideHome } }).code, 0);
+  assert.equal(runBin(dir, ['vault', 'verify'], { env: { ...env, BACKTHOUGHT_HOME: overrideHome } }).code, 0);
 
   // Valid pointer resolves without --vault or FOUNDRY_HOME
   rmSync(ptr, { force: true });

@@ -86,7 +86,7 @@ export const DEFAULT_HEARTBEAT_TIMEOUT_MS = 5 * 60 * 1000;
 export const DEFAULT_CLOSE_GRACE_MS = 3000;
 /** The page's heartbeat interval (`HEARTBEAT_MS` in `static/wizard.js`); a page is live for twice this long (R2). */
 export const DEFAULT_HEARTBEAT_INTERVAL_MS = 30_000;
-const COOKIE_PREFIX = 'foundry_wizard_';
+const COOKIE_PREFIX = 'backthought_wizard_';
 const CHILD_STOP_WAIT_MS = 5000;
 /** A page-instance id: 16 random bytes as lowercase hex. */
 const PAGE_ID = /^[0-9a-f]{32}$/u;
@@ -147,9 +147,9 @@ const SECURITY_HEADERS: Readonly<Record<string, string>> = {
     + "img-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
 };
 
-const LINK_USED_PAGE = '<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>Foundry wizard</title></head>'
+const LINK_USED_PAGE = '<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>BackThought wizard</title></head>'
   + '<body><p>This wizard link was already used or is not valid. Each link works once. To start again, stop '
-  + '<code>foundry wizard</code> with Ctrl+C and run it again.</p></body></html>';
+  + '<code>backthought wizard</code> with Ctrl+C and run it again.</p></body></html>';
 
 const REKEY_UNKNOWN_GUIDANCE = 'The key rotation did not report a clean result. Either your previous passphrase '
   + 'or your new passphrase may now be active. Try the lost recovery key flow again using whichever passphrase works.';
@@ -276,7 +276,7 @@ function staleCopyWarningFromStatus(statusJson: unknown): string | undefined {
   if (typeof statusJson !== 'object' || statusJson === null) return undefined;
   const copies = (statusJson as { copies?: unknown }).copies;
   if (!Array.isArray(copies) || copies.length === 0) return undefined;
-  return `${STEP6_STALE_COPY_WARNING}. Run \`foundry vault seal <your-drive-folder>\` to bring your second copy up to date.`;
+  return `${STEP6_STALE_COPY_WARNING}. Run \`backthought vault seal <your-drive-folder>\` to bring your second copy up to date.`;
 }
 
 function delayMs(ms: number): Promise<void> {
@@ -293,12 +293,12 @@ export async function startWizard(options: WizardOptions): Promise<WizardHandle>
   const passphrase = new PassphraseHolder(options.idleWipeMs ?? DEFAULT_IDLE_WIPE_MS);
   const children = new ChildRunner(options.cliEntry, env);
 
-  const rawExplicit = options.vault ?? (env.FOUNDRY_HOME ? env.FOUNDRY_HOME : undefined);
+  const rawExplicit = options.vault ?? (env.BACKTHOUGHT_HOME ? env.BACKTHOUGHT_HOME : undefined);
   let explicitVault: string | undefined;
   if (rawExplicit !== undefined) {
     const resolved = normalizeCandidateHomePath(rawExplicit) ?? normalizeCandidateHomePath(resolvePath(rawExplicit));
     if (resolved === undefined) {
-      throw new Error('the Foundry home folder override is not a valid local folder path');
+      throw new Error('the BackThought home folder override is not a valid local folder path');
     }
     explicitVault = resolved;
   }
@@ -569,7 +569,7 @@ export async function startWizard(options: WizardOptions): Promise<WizardHandle>
         if (!pointerState.replaceable) {
           sendJson(response, 200, {
             ok: false,
-            error: 'The Foundry home pointer is a symbolic link or non-regular file and cannot be replaced automatically. Remove it first.',
+            error: 'The BackThought home pointer is a symbolic link or non-regular file and cannot be replaced automatically. Remove it first.',
           });
           return;
         }
@@ -577,7 +577,7 @@ export async function startWizard(options: WizardOptions): Promise<WizardHandle>
           sendJson(response, 200, {
             ok: false,
             needsPointerConfirm: true,
-            error: 'The existing Foundry home pointer file is invalid. Confirm replacing it to continue.',
+            error: 'The existing BackThought home pointer file is invalid. Confirm replacing it to continue.',
           });
           return;
         }
@@ -613,7 +613,7 @@ export async function startWizard(options: WizardOptions): Promise<WizardHandle>
     } catch (error) {
       const msg = error instanceof HomePointerError
         ? error.message
-        : 'Could not save the Foundry folder location.';
+        : 'Could not save the BackThought folder location.';
       sendJson(response, 200, { ok: false, error: msg });
     }
   };
@@ -690,7 +690,7 @@ export async function startWizard(options: WizardOptions): Promise<WizardHandle>
     }
     const derived = deriveWizardState(activeHome);
     if (!derived.vaultExists) {
-      sendJson(response, 200, { ok: false, error: 'No vault found in the Foundry folder.' });
+      sendJson(response, 200, { ok: false, error: 'No vault found in the BackThought folder.' });
       return;
     }
     try {
@@ -900,7 +900,7 @@ export async function startWizard(options: WizardOptions): Promise<WizardHandle>
         sendJson(response, 409, {
           ok: false,
           code: 'vault_busy',
-          error: 'An import or another Foundry command is still running on this vault. Wait for it to finish and try again.',
+          error: 'An import or another BackThought command is still running on this vault. Wait for it to finish and try again.',
         });
         return;
       }
@@ -908,7 +908,7 @@ export async function startWizard(options: WizardOptions): Promise<WizardHandle>
         sendJson(response, 400, {
           ok: false,
           code: 'no_vault',
-          error: 'No vault was found in the Foundry folder.',
+          error: 'No vault was found in the BackThought folder.',
         });
         return;
       }
@@ -1624,7 +1624,7 @@ export async function startWizard(options: WizardOptions): Promise<WizardHandle>
       return;
     }
     if (page === undefined && pages.size >= MAX_PAGE_INSTANCES) {
-      sendText(response, 429, 'too many page loads; run foundry wizard again');
+      sendText(response, 429, 'too many page loads; run backthought wizard again');
       return;
     }
     if (path === '/api/close') {

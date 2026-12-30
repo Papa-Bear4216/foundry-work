@@ -108,7 +108,7 @@ test('profile, consent, and collection --help take no lock and exit 0', async t 
   ]) {
     const res = await runInline(dir, argv);
     assert.equal(res.code, 0, argv.join(' '));
-    assert.match(res.stdout, /^Usage: foundry /u);
+    assert.match(res.stdout, /^Usage: backthought /u);
     assert.equal(res.kdf, 0);
   }
 });
@@ -159,7 +159,7 @@ test('consent guard on foundry import: non-me profiles fail closed with CONSENT_
   );
   assert.equal(denied.code, 2);
   assert.equal(denied.kdf, 1);
-  assert.match(denied.stderr, /^foundry: [^\n]+ \[CONSENT_REQUIRED\]\n$/u);
+  assert.match(denied.stderr, /^backthought: [^\n]+ \[CONSENT_REQUIRED\]\n$/u);
   assert.doesNotMatch(denied.stderr, /repeating the import is safe|stored so far/u);
   assert.equal(readImportedEvents(home, recoveryKey).length, 0);
 

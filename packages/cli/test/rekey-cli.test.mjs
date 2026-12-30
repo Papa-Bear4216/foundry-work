@@ -372,7 +372,7 @@ test('refusals before any write: empty new passphrase, older keyring, format 1',
     stdin: `${PASSPHRASE}\n\n`,
   });
   assert.equal(empty.code, 2);
-  assert.equal(empty.stderr, 'foundry: the new passphrase must not be empty [EMPTY_PASSPHRASE]\n');
+  assert.equal(empty.stderr, 'backthought: the new passphrase must not be empty [EMPTY_PASSPHRASE]\n');
   assert.equal(empty.kdf, 0);
   assert.ok(original.equals(readFileSync(keyringPath(home))), 'empty passphrase leaves the keyring unchanged');
 
@@ -380,7 +380,7 @@ test('refusals before any write: empty new passphrase, older keyring, format 1',
     stdin: `${PASSPHRASE}\n${PASSPHRASE}\n`,
   });
   assert.equal(reused.code, 2, reused.stderr);
-  assert.equal(reused.stderr, 'foundry: the new passphrase must not be the current credential [PASSPHRASE_REUSED]\n');
+  assert.equal(reused.stderr, 'backthought: the new passphrase must not be the current credential [PASSPHRASE_REUSED]\n');
   assert.equal(reused.kdf, 0);
   assert.ok(original.equals(readFileSync(keyringPath(home))), 'reused passphrase leaves the keyring unchanged');
 
@@ -390,7 +390,7 @@ test('refusals before any write: empty new passphrase, older keyring, format 1',
     { stdin: `${recoveryKey}\n${recoveryKey}\n` },
   );
   assert.equal(reusedRecovery.code, 2, reusedRecovery.stderr);
-  assert.equal(reusedRecovery.stderr, 'foundry: the new passphrase must not be the current credential [PASSPHRASE_REUSED]\n');
+  assert.equal(reusedRecovery.stderr, 'backthought: the new passphrase must not be the current credential [PASSPHRASE_REUSED]\n');
   assert.equal(reusedRecovery.kdf, 0);
   assert.ok(original.equals(readFileSync(keyringPath(home))), 'reused recovery text leaves the keyring unchanged');
 
@@ -405,7 +405,7 @@ test('refusals before any write: empty new passphrase, older keyring, format 1',
     stdin: `${PASSPHRASE}\n${THIRD_PASSPHRASE}\n`,
   });
   assert.equal(older.code, 2, older.stderr);
-  assert.equal(older.stderr, `foundry: ${KEYRING_OLDER} [KEYRING_OLDER]\n`);
+  assert.equal(older.stderr, `backthought: ${KEYRING_OLDER} [KEYRING_OLDER]\n`);
   assert.ok(backupBytesEqual(), 'older-keyring refusal leaves the restored keyring unchanged');
   function backupBytesEqual() {
     return readFileSync(backup).equals(readFileSync(keyringPath(home)));

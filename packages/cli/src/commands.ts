@@ -538,7 +538,7 @@ function removeClaimedInitLeftover(
   hooks: TestHooks,
 ): void {
   const notEmptyLeftover = () => new CliError('NOT_EMPTY',
-    'the target folder holds a `.init-*` folder; if it is a leftover of an interrupted `foundry init`, delete it and try again');
+    'the target folder holds a `.init-*` folder; if it is a leftover of an interrupted `backthought init`, delete it and try again');
 
   // Re-verify no vault exists before claiming.
   const namesBefore = fs.readdirSync(home);
@@ -664,13 +664,13 @@ async function init(ctx: Context): Promise<void> {
     const candidates = existing.filter(entry => entry.startsWith(INIT_PREFIX));
     if (candidates.length > 1) {
       throw new CliError('NOT_EMPTY',
-        'the target folder holds a `.init-*` folder; if it is a leftover of an interrupted `foundry init`, delete it and try again');
+        'the target folder holds a `.init-*` folder; if it is a leftover of an interrupted `backthought init`, delete it and try again');
     }
     if (candidates.length === 1) {
       const leftover = inspectInitLeftover(ctx.request.home, candidates[0]!, fs);
       if (leftover === undefined) {
         throw new CliError('NOT_EMPTY',
-          'the target folder holds a `.init-*` folder; if it is a leftover of an interrupted `foundry init`, delete it and try again');
+          'the target folder holds a `.init-*` folder; if it is a leftover of an interrupted `backthought init`, delete it and try again');
       }
       removeClaimedInitLeftover(ctx.request.home, leftover, fs, ctx.hooks);
     }
@@ -706,7 +706,7 @@ async function init(ctx: Context): Promise<void> {
   }
   if (!removeOwnStaging(staging, true, fs)) {
     // The vault exists now, so the recovery key must still be shown; say which empty folder stays.
-    ctx.io.err(`foundry: notice: the staging folder "${name}" stays in the Foundry folder; delete it\n`);
+    ctx.io.err(`backthought: notice: the staging folder "${name}" stays in the BackThought folder; delete it\n`);
   }
   // Fixed text: never echo the home path (a secret may have been pasted into --vault or FOUNDRY_HOME).
   // W4 (P-5b): reveal the recovery key ONLY after `H/vault` is published.
@@ -714,7 +714,7 @@ async function init(ctx: Context): Promise<void> {
     ctx.out({ ok: true, recoveryKey: identity.recoveryKey });
     return;
   }
-  ctx.out('Created a new Foundry vault.\n\n'
+  ctx.out('Created a new BackThought vault.\n\n'
     + 'RECOVERY KEY. Write this down now and keep it somewhere safe. It is shown only this once:\n\n'
     + `    ${identity.recoveryKey}\n\n`
     + 'You need the recovery key to set a new passphrase if you forget the current one.\n');
@@ -842,7 +842,7 @@ async function resetPassphraseCommand(ctx: Context): Promise<void> {
 const REKEY_RECOVERY_BLOCK = 'RECOVERY KEY. Write this down now and keep it somewhere safe. It is shown only this once:\n\n';
 
 /** Post-publish failure guidance (worker catch and supervisor timeout / SIGINT / abnormal exit). */
-export const REKEY_POST_PUBLISH_GUIDANCE = 'the keys are already rotated; unlock with the NEW passphrase; run `foundry index rebuild`; '
+export const REKEY_POST_PUBLISH_GUIDANCE = 'the keys are already rotated; unlock with the NEW passphrase; run `backthought index rebuild`; '
   + 'run `vault rekey --all` again to get a new recovery key if it was not shown';
 
 function noteRekeyPublished(ctx: Context): void {
@@ -983,7 +983,7 @@ function countRekeyCopies(
 function rekeyCopyLine(copies: { confirmed: number; total: number; isoOld: number } | undefined): string {
   if (copies === undefined) return 'second copies: not counted\n';
   const head = `${copies.confirmed} of ${copies.total} second copies hold the new keys. `;
-  const later = 'until their next `foundry vault seal`.\n';
+  const later = 'until their next `backthought vault seal`.\n';
   if (copies.isoOld === 0) return `${head}The others keep the old keys ${later}`;
   // P-2d (A-57): ISO exports with the keyring keep the old keys forever.
   const iso = copies.isoOld === 1
@@ -1000,19 +1000,19 @@ function rekeyCopyLine(copies: { confirmed: number; total: number; isoOld: numbe
 // recorded old key has its `key.destroyed` event, a finished rekey has no active generation below the current one.
 
 /** P-2c2b: guidance on a failure after the old collection keys are destroyed (worker catch and supervisor stop). */
-export const COLLECTION_REKEY_FINISHED_GUIDANCE = 'the collection key is already rotated; run `foundry index rebuild`; '
+export const COLLECTION_REKEY_FINISHED_GUIDANCE = 'the collection key is already rotated; run `backthought index rebuild`; '
   + 'do not run the rekey again';
 
 /** R-D1b: `vault rekey --all` while a collection rekey is unfinished. The name is never printed (user text, R14). */
-const REKEY_IN_PROGRESS_TEXT = 'a collection rekey is not finished; run `foundry vault rekey <collection>` for that '
-  + 'collection first (`foundry collection list --reveal` shows the names); nothing was changed';
+const REKEY_IN_PROGRESS_TEXT = 'a collection rekey is not finished; run `backthought vault rekey <collection>` for that '
+  + 'collection first (`backthought collection list --reveal` shows the names); nothing was changed';
 
 /** A source record that is not an imported item: copying would drop it, so the rekey refuses before any write. */
 const REKEY_UNCOPYABLE_TEXT = 'this collection holds a record the rekey cannot copy; nothing was changed';
 
 /** B1 (fix r1): a copy event under the new key whose blob record is missing. Old keys stay active; nothing destroyed. */
 const REKEY_DAMAGED_TEXT = 'the vault is damaged: a copied item of this collection has no stored original under the new key; '
-  + 'the old key is kept and nothing was destroyed; run `foundry vault verify`';
+  + 'the old key is kept and nothing was destroyed; run `backthought vault verify`';
 
 /** B4 (fix r1): run a garbage collection after this many copied items (one plaintext is live at a time). */
 const REKEY_GC_EVERY_ITEMS = 64;
@@ -2154,7 +2154,7 @@ function keyLine(keyDestroyed: ErasureStateValue['keyDestroyed']): string {
   const drives = keyDestroyed.stillHolding.filter(label => !label.startsWith(ISO_EXPORT_TOKEN));
   const exports = keyDestroyed.stillHolding.filter(label => label.startsWith(ISO_EXPORT_TOKEN)).map(copyDisplayName);
   const holding = drives.length === 0 ? ''
-    : `; not confirmed: ${drives.join(', ')} (a copy is confirmed after a \`foundry vault seal\``
+    : `; not confirmed: ${drives.join(', ')} (a copy is confirmed after a \`backthought vault seal\``
       + ' that follows the erasure and every later key change)';
   const old = exports.length === 0 ? ''
     : `; still holds the old key: ${exports.join(', ')} (an ISO export with the keyring cannot be resealed)`;
@@ -2365,7 +2365,7 @@ async function redactCandidatesCommand(ctx: Context): Promise<void> {
     const what = (c: { collection: string | null }) => c.collection === null ? 'consent record'
       : reveal ? `collection name ${c.collection}` : 'custom collection name (add --reveal to show it)';
     ctx.out(result.candidates.map(c => `event ${c.seq}  ${c.kind}  ${what(c)}\n`).join('')
-      + `Redact them with: foundry redact <event> [<event> ...] --confirm <the same numbers, comma-separated>\n`);
+      + `Redact them with: backthought redact <event> [<event> ...] --confirm <the same numbers, comma-separated>\n`);
   });
 }
 
@@ -2419,17 +2419,17 @@ function keyringVersionOf(ctx: Context): number | undefined {
 
 function fileSystemNotice(ctx: Context, report: { type?: string }): void {
   if (report.type === undefined) {
-    ctx.io.err('foundry: notice: the file system of the drive could not be detected; FAT32 drives cannot hold a second copy\n');
+    ctx.io.err('backthought: notice: the file system of the drive could not be detected; FAT32 drives cannot hold a second copy\n');
   }
 }
 
 /** Architecture 8.1: a second copy on the same disk does not survive that disk. */
 function diskWarning(ctx: Context, relation: string): void {
   if (relation === 'same-volume' || relation === 'same-disk') {
-    ctx.io.err('foundry: warning: the second copy is on the same disk as this vault, so one disk failure loses both; '
+    ctx.io.err('backthought: warning: the second copy is on the same disk as this vault, so one disk failure loses both; '
       + 'use an external drive\n');
   } else if (relation === 'unknown') {
-    ctx.io.err('foundry: notice: Foundry cannot tell whether the second copy is on another physical disk; '
+    ctx.io.err('backthought: notice: BackThought cannot tell whether the second copy is on another physical disk; '
       + 'make sure it is an external drive\n');
   }
 }
@@ -2455,7 +2455,7 @@ async function keyedRegister(ctx: Context, session: UnlockSession, id: string): 
   } catch (error) {
     if (error instanceof Error && error.name === 'VaultFormatError') {
       throw new CliError('REGISTER', 'the second-copy register must be rebuilt from the vault, and the vault could not be '
-        + 'read (an unfinished write is finished by `foundry profile list`); then repeat this command');
+        + 'read (an unfinished write is finished by `backthought profile list`); then repeat this command');
     }
     throw error;
   }
@@ -2664,7 +2664,7 @@ async function copyInitCommand(ctx: Context): Promise<void> {
       ? `adopted: the folder's copy id ${adoptedFrom ?? '(none)'} is replaced by ${copy.copy_id}`
       : result.created ? 'ready' : 'ready (an earlier copy init of this record was finished)';
     ctx.out(`Second copy "${summary.label}" is ${state}.\n`
-      + `Next: run \`foundry vault seal <folder>\` to copy the vault to it.\n`);
+      + `Next: run \`backthought vault seal <folder>\` to copy the vault to it.\n`);
   });
 }
 
@@ -2852,7 +2852,7 @@ async function sealCommand(ctx: Context): Promise<void> {
         await writeAnchorSvg(ctx, svg, vault.anchorQrSvg(result.anchor));
         anchorSvgWritten = true;
       } catch {
-        ctx.io.err('foundry: warning: the seal is complete, but the anchor SVG file could not be written; '
+        ctx.io.err('backthought: warning: the seal is complete, but the anchor SVG file could not be written; '
           + 'copy the anchor text below instead\n');
       }
     }
@@ -2879,7 +2879,7 @@ async function sealCommand(ctx: Context): Promise<void> {
       + `${vault.anchorText(result.anchor)}\n`
       + `${vault.anchorQrText(result.anchor, { invert: ctx.request.qrInvert === true })}\n`
       + 'Write the anchor down or print it, and keep it away from the drive. It makes a swapped or rolled-back copy\n'
-      + 'tamper-evident: `foundry vault verify-copy <folder> --anchor <compact anchor>` checks a copy against it.\n\n'
+      + 'tamper-evident: `backthought vault verify-copy <folder> --anchor <compact anchor>` checks a copy against it.\n\n'
       + `${AFTER_SEAL}\n`);
   });
 }
@@ -2978,8 +2978,8 @@ export function checkRestoreHome(home: string, lockHeld: boolean): string | unde
   if (hasVault || names.some(name => name !== stage
     && !(name === RESTORE_LOCK_NAME && (lockHeld || earlierLock())))) {
     const leftover = hasVault && stage !== undefined
-      ? `; the unfinished staging folder "${stage}" stays in the Foundry folder; delete it manually`
-      : stage === undefined && stages.length > 0 ? `; check staging candidate "${stages[0]}" in the Foundry folder` : '';
+      ? `; the unfinished staging folder "${stage}" stays in the BackThought folder; delete it manually`
+      : stage === undefined && stages.length > 0 ? `; check staging candidate "${stages[0]}" in the BackThought folder` : '';
     throw new CliError('NOT_EMPTY', `restore needs ${RESTORE_EMPTY}${leftover}`);
   }
   return stage;
@@ -2988,7 +2988,7 @@ export function checkRestoreHome(home: string, lockHeld: boolean): string | unde
 export async function parseRestoreAnchor(value: string | undefined) {
   const { parseAnchor } = await import('vault/second-copy');
   if (!value?.trim()) throw usage('vault restore requires --anchor <text>');
-  try { return parseAnchor(value); } catch { throw usage('--anchor needs the compact text of a Foundry chain-head anchor'); }
+  try { return parseAnchor(value); } catch { throw usage('--anchor needs the compact text of a BackThought chain-head anchor'); }
 }
 
 type RestoreFs = typeof import('node:fs');
@@ -3092,7 +3092,7 @@ async function restoreCommand(ctx: Context): Promise<void> {
   const fs = await import('node:fs');
   const { home, target } = ctx.request;
   if (!target) throw usage('vault restore needs a copy folder');
-  if (!vault.heldLockNames().includes('home')) throw new CliError('CONFIG', 'restore requires the Foundry home lock');
+  if (!vault.heldLockNames().includes('home')) throw new CliError('CONFIG', 'restore requires the BackThought home lock');
   const leftover = checkRestoreHome(home, true);
   const oldStage = leftover === undefined ? undefined : join(home, leftover);
   if (vault.insideCopy(target, home) || (oldStage !== undefined
@@ -3193,7 +3193,7 @@ async function restoreCommand(ctx: Context): Promise<void> {
       fs.renameSync(stagedIndex, ctx.paths.index);
       syncRestoreDirectory(fs, home);
       indexPublished = true;
-      const suggestion = kind === 'recovery' ? 'Run `foundry vault reset-passphrase` to set a new passphrase.' : null;
+      const suggestion = kind === 'recovery' ? 'Run `backthought vault reset-passphrase` to set a new passphrase.' : null;
       const state = `Restored state as of the verified copy anchor (segment ${checked.segment}).`;
       const passphrase = 'The restored keyring opens with the passphrase current at the copy’s last seal.';
       if (ctx.request.json) {
@@ -3211,7 +3211,7 @@ async function restoreCommand(ctx: Context): Promise<void> {
         } else ctx.restoreLeftover = name;
       } catch { ctx.restoreLeftover = name; }
       if (indexPublished && ctx.restoreLeftover) {
-        ctx.io.err(`foundry: notice: the staging folder "${name}" stays in the Foundry folder; delete it manually\n`);
+        ctx.io.err(`backthought: notice: the staging folder "${name}" stays in the BackThought folder; delete it manually\n`);
       }
     }
   } finally {
@@ -3303,7 +3303,7 @@ function checkDrillWithdrawals(
   } finally {
     scan.close();
   }
-  const advice = '; run `foundry vault session` before drilling again';
+  const advice = '; run `backthought vault session` before drilling again';
   if (comparison.destroyedHereStillWrapped.length > 0) {
     throw new CliError('COPY_OLDER_THAN_WITHDRAWAL', 'the copy holds a key destroyed on this device' + advice);
   }
@@ -3356,7 +3356,7 @@ async function drillCommand(ctx: Context): Promise<void> {
         const other = kind === 'recovery' ? 'passphrase' : 'recovery key';
         const otherMatches = kind === 'recovery' ? comparison.passphraseSlotSame : comparison.recoverySlotSame;
         throw new CliError('COPY_CREDENTIAL', `the copy needs the ${needed} that was current at its last seal; `
-          + (otherMatches ? `use the current ${other}, or ` : '') + 'run `foundry vault session` and try again');
+          + (otherMatches ? `use the current ${other}, or ` : '') + 'run `backthought vault session` and try again');
       }
     })();
 
@@ -3484,7 +3484,7 @@ async function reminderCommand(ctx: Context): Promise<void> {
   if (ctx.request.json) ctx.out({ ...result.status, verify: result.verify, verifyError: result.verifyError ?? null, delivered });
   else ctx.out(`${message}\n${check === '' ? '' : `${check}\n`}`);
   if (result.verify === 'failed') {
-    throw new CliError('VERIFY_FAILED', 'the keyless vault check failed; run `foundry vault verify`');
+    throw new CliError('VERIFY_FAILED', 'the keyless vault check failed; run `backthought vault verify`');
   }
 }
 
@@ -3500,7 +3500,7 @@ async function keyringExportOutput(ctx: Context): Promise<string> {
   const output = await checkNewOutput(ctx.request.output!, [ctx.paths.vault]);
   const home = withFixedFileErrors(() => realpathSync.native(ctx.request.home));
   if (vault.pathInside(home, output)) {
-    throw usage('with --include-keyring-irreversible the image must be written outside the Foundry folder');
+    throw usage('with --include-keyring-irreversible the image must be written outside the BackThought folder');
   }
   return output;
 }
@@ -3533,7 +3533,7 @@ async function exportIsoCommand(ctx: Context): Promise<void> {
   const vault = await import('vault/second-copy');
   const includeKeyring = ctx.request.includeKeyring === true;
   if (includeKeyring) {
-    ctx.io.err('foundry: warning: --include-keyring-irreversible puts the keyring on the image. A key on a write-once disc '
+    ctx.io.err('backthought: warning: --include-keyring-irreversible puts the keyring on the image. A key on a write-once disc '
       + 'can never be destroyed: erasing a person or collection later cannot reach that disc.\n');
   }
   const output = includeKeyring ? await keyringExportOutput(ctx) : await checkNewOutput(ctx.request.output!, [ctx.paths.vault]);
@@ -3570,9 +3570,9 @@ async function exportIsoCommand(ctx: Context): Promise<void> {
     // Without the flag: the text of before P-2d, byte for byte (fix r3, r3-2). With it (fix r2, m3): the count on its
     // own line whenever it is non-zero; the seal hint only for other records.
     + (open === undefined
-      ? (others ? `${result.openFiles} file(s) of the open segment are not on the image; run \`foundry vault seal\` first to include them.\n` : '')
+      ? (others ? `${result.openFiles} file(s) of the open segment are not on the image; run \`backthought vault seal\` first to include them.\n` : '')
       : (result.openFiles > 0 ? `${result.openFiles} file(s) of the open segment are not on the image.\n` : '')
-        + (others ? 'Run `foundry vault seal` first to include them.\n' : ''))
+        + (others ? 'Run `backthought vault seal` first to include them.\n' : ''))
     + `${FINALISE_DISC}\n\n`
     + `${vault.anchorText(result.anchor)}\n`);
 }
@@ -3700,7 +3700,7 @@ async function scheduleCommand(ctx: Context): Promise<void> {
       method = vault.removeReminder(ctx.request.home, env).removed.length > 0 ? 'removed' : 'none';
     } else {
       const installed = vault.installReminder({
-        home: ctx.request.home, node: process.execPath, cli: fileURLToPath(new URL('../bin/foundry.mjs', import.meta.url)),
+        home: ctx.request.home, node: process.execPath, cli: fileURLToPath(new URL('../bin/backthought.mjs', import.meta.url)),
         cadence, verify: ctx.request.verifyChain === true,
       }, env);
       method = installed.method;
@@ -3713,10 +3713,10 @@ async function scheduleCommand(ctx: Context): Promise<void> {
   }
   if (ctx.request.json) ctx.out({ ok: true, cadence, method });
   else if (cadence === 'manual') {
-    ctx.out('Cadence: manual. No reminder job is installed; `foundry vault status` still shows the overdue banner after 14 days.\n');
+    ctx.out('Cadence: manual. No reminder job is installed; `backthought vault status` still shows the overdue banner after 14 days.\n');
   } else {
     ctx.out(`Reminder installed (${method}, ${cadence}). It never reads a key: it checks the seal age`
-      + `${ctx.request.verifyChain ? ' and runs the keyless vault check' : ''} and records the result for \`foundry vault status\`.\n`);
+      + `${ctx.request.verifyChain ? ' and runs the keyless vault check' : ''} and records the result for \`backthought vault status\`.\n`);
   }
 }
 
@@ -3790,7 +3790,7 @@ function failureGuidance(ctx: Context): string[] {
   if (ctx.request.command === 'import') {
     const stage = ctx.importStage;
     if (stage === 'final' || (ctx.storedEvents > 0 && stage !== 'done')) {
-      guidance.push('the index is behind; run `foundry index rebuild`');
+      guidance.push('the index is behind; run `backthought index rebuild`');
     }
     if (ctx.storedEvents > 0) guidance.push('items stored so far stay stored');
     if (stage !== 'before') guidance.push('repeating the import is safe');
@@ -3799,13 +3799,13 @@ function failureGuidance(ctx: Context): string[] {
   if (ctx.rekeyPublished) guidance.push(REKEY_POST_PUBLISH_GUIDANCE);
   if (ctx.collectionRekeyFinished) guidance.push(COLLECTION_REKEY_FINISHED_GUIDANCE);
   if (ctx.initLeftover !== undefined) {
-    guidance.push(`the unfinished staging folder "${ctx.initLeftover}" stays in the Foundry folder; `
-      + 'delete it before you run `foundry init` again');
+    guidance.push(`the unfinished staging folder "${ctx.initLeftover}" stays in the BackThought folder; `
+      + 'delete it before you run `backthought init` again');
   }
   if (ctx.restoreLeftover !== undefined) {
     guidance.push(ctx.restorePublished
-      ? `the vault was restored; run \`foundry index rebuild\` and delete the unfinished staging folder "${ctx.restoreLeftover}" in the Foundry folder`
-      : `the unfinished staging folder "${ctx.restoreLeftover}" stays in the Foundry folder`);
+      ? `the vault was restored; run \`backthought index rebuild\` and delete the unfinished staging folder "${ctx.restoreLeftover}" in the BackThought folder`
+      : `the unfinished staging folder "${ctx.restoreLeftover}" stays in the BackThought folder`);
   }
   return guidance;
 }

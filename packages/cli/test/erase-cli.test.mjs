@@ -116,7 +116,7 @@ test('P-2a CLI parse: --confirm is required and must match; me is refused; 0 KDF
   for (const argv of [['profile', 'erase', '--help'], ['collection', 'erase', '--help'], ['erase', 'status', '--help']]) {
     const help = await runInline(dir, argv);
     assert.equal(help.code, 0);
-    assert.match(help.stdout, /^Usage: foundry /u);
+    assert.match(help.stdout, /^Usage: backthought /u);
   }
   const main = await runInline(dir, ['--help']);
   for (const word of ['profile erase', 'collection erase', 'erase status']) assert.ok(main.stdout.includes(word));

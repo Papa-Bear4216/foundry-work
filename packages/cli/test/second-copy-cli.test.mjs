@@ -270,7 +270,7 @@ test('a pending adoption of a folder without COPY.json needs --adopt again; a pl
   // The retry without --adopt stops with fixed text and writes nothing to the drive.
   const refused = await copyInit(dir, home, anonymous);
   assert.equal(refused.code, 2);
-  assert.match(refused.stderr, /run `foundry vault copy init <folder> --adopt` again \[COPY_MISMATCH\]\n$/u);
+  assert.match(refused.stderr, /run `backthought vault copy init <folder> --adopt` again \[COPY_MISMATCH\]\n$/u);
   assert.equal(existsSync(join(anonymous, 'COPY.json')), false);
   assert.equal(existsSync(join(home, INIT_INTENT_NAME)), true, 'the intent is kept for the consented retry');
   const adopted = await copyInit(dir, home, anonymous, ['--adopt', '--json']);
@@ -386,12 +386,12 @@ test('copy init re-inspects the folder under the drive lock: a copy put there af
   });
   assert.equal(run.code, 2);
   assert.match(run.stderr,
-    /^foundry: the second copy changed after it was checked .*before it wrote any new copy data to it .*; run the command again \(CHANGED\) \[COPY_VERIFY_FAILED\]\n$/u);
+    /^backthought: the second copy changed after it was checked .*before it wrote any new copy data to it .*; run the command again \(CHANGED\) \[COPY_VERIFY_FAILED\]\n$/u);
   assert.ok(!run.stderr.includes('nothing was changed'), 'the text never claims that nothing changed');
   // The same fixed text serves a session that stopped after its recovery removed unfinished folders (review r6 item 3).
   const sessionChanged = mapError(Object.assign(new Error('TEST ONLY'), { name: 'SecondCopyError', code: 'COPY_VERIFY_FAILED', reason: 'CHANGED' }));
   assert.match(sessionChanged.message, /unfinished folders left by an interrupted session may already have been removed/u);
-  assert.equal(sessionChanged.message, run.stderr.replace(/^foundry: /u, '').replace(/ \[COPY_VERIFY_FAILED\]\n$/u, ''));
+  assert.equal(sessionChanged.message, run.stderr.replace(/^backthought: /u, '').replace(/ \[COPY_VERIFY_FAILED\]\n$/u, ''));
   // The folder keeps the other copy's identity; nothing of the new record was written to it.
   assert.equal(JSON.parse(readFileSync(join(raced, 'COPY.json'), 'utf8')).copy_id, firstId);
   assert.equal(existsSync(join(raced, 'COPY.json.pending')), false);
@@ -502,13 +502,13 @@ test('a rolled-back drive stops the session with ROLLBACK_DETECTED and changes n
   const lockSeen = [];
   const oldDrive = readdirSync(old).sort();
   const stopped = await seal(dir, home, old, [], {
-    secondCopyProbe: () => { lockSeen.push(existsSync(join(home, 'foundry.lock'))); return ntfs(); },
+    secondCopyProbe: () => { lockSeen.push(existsSync(join(home, 'backthought.lock'))); return ntfs(); },
   });
   assert.equal(stopped.code, 2);
-  assert.match(stopped.stderr, /^foundry: STOP: the second copy is older .*\[ROLLBACK_DETECTED\]\n$/u);
+  assert.match(stopped.stderr, /^backthought: STOP: the second copy is older .*\[ROLLBACK_DETECTED\]\n$/u);
   assert.deepEqual(lockSeen, [false], 'checked once, before the lock');
   assert.equal(stopped.kdf, 0, 'refused before the passphrase is used');
-  assert.equal(existsSync(join(home, 'foundry.lock')), false);
+  assert.equal(existsSync(join(home, 'backthought.lock')), false);
   assert.deepEqual(readdirSync(old).sort(), oldDrive, 'nothing added to the drive');
   assert.deepEqual(readFileSync(join(home, 'vault', 'HEAD.json')), head, 'the working head is unchanged');
   assert.equal(verifyVault(old, { secondCopy: true }).position.segment, 1);
@@ -555,7 +555,7 @@ test('export-iso writes a keyless image by default and warns before an irreversi
   const keyed = await runInline(dir, ['vault', 'export-iso', join(dir, 'with-key.iso'), '--vault', home,
     '--include-keyring-irreversible', '--passphrase-stdin', '--json'], { stdin: `${PASSPHRASE}\n` });
   assert.equal(keyed.code, 0, keyed.stderr);
-  assert.match(keyed.stderr, /^foundry: warning: --include-keyring-irreversible .*can never be destroyed/u);
+  assert.match(keyed.stderr, /^backthought: warning: --include-keyring-irreversible .*can never be destroyed/u);
   assert.equal(JSON.parse(keyed.stdout).keyringIncluded, true);
 });
 
@@ -584,7 +584,7 @@ test('schedule set, status and remove run the scheduler with explicit argv and l
   const name = calls.find(argv => argv[2] === 'enable')[4].replace(/\.timer$/u, '');
   const service = readFileSync(join(unitDir, `${name}.service`), 'utf8');
   assert.match(service, /"vault" "reminder" "--vault" "[^"]+" "--verify"/u);
-  assert.match(service, /bin[\\/]+foundry\.mjs"/u);
+  assert.match(service, /bin[\\/]+backthought\.mjs"/u);
   assert.equal(JSON.parse(readFileSync(join(home, REGISTER_NAME), 'utf8')).cadence, 'daily');
   const status = await runInline(dir, ['vault', 'schedule', 'status', '--vault', home, '--json'], { hooks });
   assert.deepEqual(JSON.parse(status.stdout).installed, ['systemd']);
@@ -605,7 +605,7 @@ test('schedule set, status and remove run the scheduler with explicit argv and l
       if (args[0] === '/Create') task = existsSync(args[args.indexOf('/XML') + 1]);
       if (args[0] === '/Delete') task = false;
       if (args[0] === '/Query') {
-        const name = /foundry-vault-reminder-[0-9a-f]{12}/u.exec(JSON.stringify(win))?.[0];
+        const name = /backthought-vault-reminder-[0-9a-f]{12}/u.exec(JSON.stringify(win))?.[0];
         return { status: 0, stdout: task && name ? `"\\${name}","N/A","Ready"\r\n` : '', stderr: '' };
       }
       return { status: 0, stdout: '', stderr: '' };
@@ -721,7 +721,7 @@ test('verify-copy checks a copy against the printed anchor and the recorded seal
   assert.equal(lost.stdout, '');
   assert.match(lost.stderr, /\[COPY_UNVERIFIABLE\]\n$/u);
   // The seal output points at the new command.
-  assert.match((await seal(dir, home, drive)).stdout, /foundry vault verify-copy <folder> --anchor/u);
+  assert.match((await seal(dir, home, drive)).stdout, /backthought vault verify-copy <folder> --anchor/u);
 });
 
 test('verify-copy without --anchor refuses a register flagged needs_replay (R20-3, 38)', async t => {
@@ -790,7 +790,7 @@ test('anchor SVG: checked before the seal; a failed write after the seal still p
   const svg = join(dir, 'anchor.svg');
   const failed = await seal(dir, home, drive, ['--anchor-svg', svg], { secondCopyProbe: ntfs, failAnchorSvgWrite: true });
   assert.equal(failed.code, 0, failed.stderr);
-  assert.match(failed.stderr, /^foundry: warning: the seal is complete, but the anchor SVG file could not be written/mu);
+  assert.match(failed.stderr, /^backthought: warning: the seal is complete, but the anchor SVG file could not be written/mu);
   assert.match(failed.stdout, /foundry-anchor\/1;/u);
   assert.match(failed.stdout, /switch on the drive's write-protect .* and disconnect the drive\.\n$/u);
   // R19-5 (52): the SVG is published only complete (temporary file, every byte written, fsync, rename).
@@ -891,7 +891,7 @@ test('Linux reminder: notify-send with explicit argv when a session bus exists, 
   const shown = await runInline(dir, ['vault', 'reminder', '--vault', home, '--json'], { hooks });
   assert.equal(shown.code, 0, shown.stderr);
   assert.equal(JSON.parse(shown.stdout).delivered, 'notify-send');
-  assert.deepEqual(calls[0].slice(0, 4), ['notify-send', '--app-name=Foundry', '--', 'Foundry second copy']);
+  assert.deepEqual(calls[0].slice(0, 4), ['notify-send', '--app-name=BackThought', '--', 'BackThought second copy']);
   assert.match(calls[0][4], /No second copy is recorded on this device/u);
   const noBus = await runInline(dir, ['vault', 'reminder', '--vault', home], { hooks: { ...hooks, reminderEnv: {}, reminderBusExists: () => false } });
   assert.match(noBus.stdout, /No second copy is recorded on this device/u);
@@ -929,7 +929,7 @@ test('schedule set manual keeps manual when the cron job was removed but its rea
       }
       table = input;
       // The removal's write succeeds; the readback after it times out.
-      if (!table.includes('foundry-vault-reminder-')) timeout = true;
+      if (!table.includes('backthought-vault-reminder-')) timeout = true;
     }
     return { status: 0, stdout: '', stderr: '' };
   };
@@ -940,7 +940,7 @@ test('schedule set manual keeps manual when the cron job was removed but its rea
   const manual = await runInline(dir, ['vault', 'schedule', 'set', '--cadence', 'manual', '--vault', home], { hooks });
   assert.notEqual(manual.code, 0);
   assert.match(manual.stderr, /\[SCHEDULER_FAILED\]\n$/u);
-  assert.equal(table.includes('foundry-vault-reminder-'), false, 'the cron line is gone');
+  assert.equal(table.includes('backthought-vault-reminder-'), false, 'the cron line is gone');
   assert.equal(JSON.parse(readFileSync(join(home, REGISTER_NAME), 'utf8')).cadence, 'manual');
 });
 

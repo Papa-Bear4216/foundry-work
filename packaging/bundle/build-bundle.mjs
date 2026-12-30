@@ -94,7 +94,7 @@ function stampInstaller(templatePath, outPath, replacements, executable = false)
     assert(text.includes(token), `Installer template ${templatePath} missing token ${token}`);
     text = text.replaceAll(token, value);
   }
-  assert(!/__FOUNDRY_[A-Z0-9_]+__/u.test(text), `Unreplaced __FOUNDRY_* token in ${outPath}`);
+  assert(!/__BACKTHOUGHT_[A-Z0-9_]+__/u.test(text), `Unreplaced __BACKTHOUGHT_* token in ${outPath}`);
   writeFileSync(outPath, text, 'utf8');
   if (executable) chmodSync(outPath, 0o755);
 }
@@ -133,7 +133,7 @@ function main() {
 
   const outDir = resolve(opts.outDir);
   mkdirSync(outDir, { recursive: true });
-  const bundleName = `foundry-${opts.version}-${opts.target}`;
+  const bundleName = `backthought-${opts.version}-${opts.target}`;
   const work = mkdtempSync(join(tmpdir(), 'foundry-bundle-build-'));
 
   try {
@@ -155,8 +155,8 @@ function main() {
     );
 
     const stagedPkg = JSON.parse(readFileSync(join(appDir, 'package.json'), 'utf8'));
-    const entryRel = stagedPkg.bin?.foundry;
-    assert(typeof entryRel === 'string' && entryRel.length > 0, 'Staged app/package.json missing bin.foundry');
+    const entryRel = stagedPkg.bin?.backthought;
+    assert(typeof entryRel === 'string' && entryRel.length > 0, 'Staged app/package.json missing bin.backthought');
 
     // Runtime binary + license inside runtime/ (never on PATH directly).
     const binFileName = opts.target === 'win32-x64' ? 'node.exe' : 'node';
@@ -167,9 +167,9 @@ function main() {
 
     // Top-level launcher + required docs/notices.
     if (opts.target === 'win32-x64') {
-      writeFileSync(join(bundleRoot, 'foundry.cmd'), windowsLauncherContent(entryRel), 'utf8');
+      writeFileSync(join(bundleRoot, 'backthought.cmd'), windowsLauncherContent(entryRel), 'utf8');
     } else {
-      const launcher = join(bundleRoot, 'foundry');
+      const launcher = join(bundleRoot, 'backthought');
       writeFileSync(launcher, linuxLauncherContent(entryRel), 'utf8');
       chmodSync(launcher, 0o755);
     }
@@ -203,7 +203,7 @@ function main() {
     const allBundleFiles = [...relFiles, 'MANIFEST.sha256'].sort(cmpCodeUnit);
     const archiveEntries = allBundleFiles.map(relPath => {
       const full = join(bundleRoot, relPath);
-      const isExec = opts.target === 'linux-x64' && (relPath === 'foundry' || relPath === 'runtime/node');
+      const isExec = opts.target === 'linux-x64' && (relPath === 'backthought' || relPath === 'runtime/node');
       return {
         name: `${bundleName}/${relPath}`,
         data: readFileSync(full),
@@ -249,9 +249,9 @@ function main() {
       join(REPO_ROOT, 'packaging', 'install', installerName),
       installerOut,
       {
-        __FOUNDRY_VERSION__: opts.version,
-        __FOUNDRY_ARCHIVE_NAME__: archiveName,
-        __FOUNDRY_ARCHIVE_SHA256__: archiveSha,
+        __BACKTHOUGHT_VERSION__: opts.version,
+        __BACKTHOUGHT_ARCHIVE_NAME__: archiveName,
+        __BACKTHOUGHT_ARCHIVE_SHA256__: archiveSha,
       },
       !isWin,
     );

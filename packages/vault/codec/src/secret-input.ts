@@ -1,7 +1,7 @@
 import { Buffer, isUtf8 } from 'node:buffer';
 import { readSync } from 'node:fs';
 
-const SECRET_VARIABLE = /^(?:FOUNDRY_|VAULT_).*(?:PASS|SECRET|KEY|RECOVERY|TOKEN)/iu;
+const SECRET_VARIABLE = /^(?:BACKTHOUGHT_|FOUNDRY_|VAULT_).*(?:PASS|SECRET|KEY|RECOVERY|TOKEN)/iu;
 const SECRET_OPTION = /^(?:passphrase|password|recovery-key|secret)$/iu;
 const MAX_SECRET_BYTES = 64 * 1024;
 type ArgumentToken = { kind: 'option'; name: string } | { kind: 'positional' | 'option-terminator' };

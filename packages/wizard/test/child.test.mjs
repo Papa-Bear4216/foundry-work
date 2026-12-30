@@ -10,7 +10,7 @@ import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { childArguments, ChildRunner, taskkillPath } from '../dist/child.js';
 
-const REAL_CLI = fileURLToPath(new URL('../../cli/bin/foundry.mjs', import.meta.url));
+const REAL_CLI = fileURLToPath(new URL('../../cli/bin/backthought.mjs', import.meta.url));
 const FAKE_CLI = fileURLToPath(new URL('./fixtures/fake-cli.mjs', import.meta.url));
 const PASSPHRASE = 'TEST ONLY wizard child passphrase';
 
@@ -18,7 +18,7 @@ const PASSPHRASE = 'TEST ONLY wizard child passphrase';
 function cleanEnv(extra = {}) {
   const env = {};
   for (const [name, value] of Object.entries(process.env)) {
-    if (!/^(FOUNDRY_|VAULT_|NODE_OPTIONS$)/iu.test(name)) env[name] = value;
+    if (!/^(BACKTHOUGHT_|FOUNDRY_|VAULT_|NODE_OPTIONS$)/iu.test(name)) env[name] = value;
   }
   return { ...env, ...extra };
 }

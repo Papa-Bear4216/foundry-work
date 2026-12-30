@@ -665,7 +665,7 @@ test('restore refuses a live restore lock and retries a hard stop before staging
   mkdirSync(home);
   const live = JSON.stringify({ pid: process.pid, command: 'vault restore', started: new Date().toISOString(), host: hostname() });
   writeFileSync(lock, live);
-  assertFailure(await restore(f, home), 'BUSY', /another foundry command is running/u);
+  assertFailure(await restore(f, home), 'BUSY', /another backthought command is running/u);
   assert.deepEqual(readdirSync(home), [LOCK_NAME]);
   assert.equal(readFileSync(lock, 'utf8'), live);
   unlinkSync(lock);
@@ -755,7 +755,7 @@ test('restore retries a hard stop during copy and refuses to clean up when the h
   assert.equal(retry.code, 0, retry.stderr);
   assert.match(retry.stdout, /state as of the verified copy anchor/u);
   assert.match(retry.stdout, /passphrase current at the copy’s last seal/u);
-  assert.match(retry.stdout, /foundry vault reset-passphrase/u);
+  assert.match(retry.stdout, /backthought vault reset-passphrase/u);
   assert.deepEqual(readdirSync(home).sort(), ['index', 'vault']);
   assert.deepEqual(tree(f.drive), before);
 });
@@ -801,7 +801,7 @@ test('an index rename failure after vault publish names the restored vault and m
     },
   } });
   assertFailure(result, 'IO', /ENOENT/u);
-  assert.match(result.stderr, /the vault was restored; run `foundry index rebuild` and delete the unfinished staging folder/u);
+  assert.match(result.stderr, /the vault was restored; run `backthought index rebuild` and delete the unfinished staging folder/u);
   assert.ok(staged);
   const stage = readdirSync(home).find(name => name.startsWith('.restore-'));
   assert.equal(join(home, stage), staged);
@@ -825,7 +825,7 @@ test('the shipped restore CLI passes the OS peak RSS gate and leaves no plaintex
     assert.equal(result.status, 0, result.stderr);
     const report = JSON.parse(result.stdout);
     assert.equal(report.credential, kind);
-    if (kind === 'recovery') assert.match(report.suggestion, /foundry vault reset-passphrase/u);
+    if (kind === 'recovery') assert.match(report.suggestion, /backthought vault reset-passphrase/u);
     const peakMiB = result.externalPeakKiB / 1024;
     t.diagnostic(`${process.platform} Node ${process.versions.node}: vault restore ${kind} peak RSS = ${peakMiB.toFixed(2)} MiB`);
     assert.ok(peakMiB <= 256 * 0.95, 'existing CLI gates require five percent headroom');

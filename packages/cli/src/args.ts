@@ -114,7 +114,7 @@ const P1_STRING_OPTIONS = ['display-name', 'basis', 'note', 'child-prompts'] as 
 const P3_STRING_OPTIONS = ['label', 'copy', 'anchor-svg', 'cadence', 'anchor'] as const;
 const P3_BOOLEAN_OPTIONS = ['qr-invert', 'include-keyring-irreversible', 'verify', 'adopt'] as const;
 const P2A_STRING_OPTIONS = ['confirm'] as const;
-/** P-5 (A-59): `foundry wizard --no-browser`. */
+/** P-5 (A-59): `backthought wizard --no-browser`. */
 const TOOL_BOOLEAN_OPTIONS = ['no-browser'] as const;
 
 /**
@@ -126,7 +126,7 @@ const TOOLS: Readonly<Record<ToolName, readonly string[]>> = {
   check: ['vault', 'debug', 'help', 'json'],
   wizard: ['vault', 'timeout', 'debug', 'help', 'no-browser'],
 };
-/** Seconds: the wall-clock limit of `foundry wizard` (a first import alone may take 21600 s). */
+/** Seconds: the wall-clock limit of `backthought wizard` (a first import alone may take 21600 s). */
 export const WIZARD_TIMEOUT_SECONDS = 86400;
 
 export function isTool(name: string | undefined): name is ToolName {
@@ -331,13 +331,13 @@ function missingPositionalMessage(kind: NonNullable<CommandSpec['positional']>):
     case 'subject':
       return 'give a profile (partner, child or other) or a collection (<profile>/<name>)';
     case 'seqs':
-      return 'give one or more event sequence numbers (`foundry search` shows them as "event N")';
+      return 'give one or more event sequence numbers (`backthought search` shows them as "event N")';
     case 'seq':
       return 'give one event sequence number';
   }
 }
 
-/** A-49: the most event sequence numbers one `foundry redact` takes (the library limit). */
+/** A-49: the most event sequence numbers one `backthought redact` takes (the library limit). */
 export const MAX_REDACT_SEQS = 256;
 /** An event sequence number as typed: a positive decimal integer without a sign, leading zero or fraction. */
 const SEQ_TEXT = /^[1-9][0-9]{0,15}$/u;
@@ -355,7 +355,7 @@ function checkRedact(command: CommandName, operands: readonly string[], confirm:
   if (operands.length === 0) throw usage(missingPositionalMessage(command === 'redact' ? 'seqs' : 'seq'));
   if (command === 'redact status' && operands.length > 1) throw usage('too many arguments');
   if (operands.length > MAX_REDACT_SEQS) throw usage(`give at most ${MAX_REDACT_SEQS} event sequence numbers in one redaction`);
-  if (!operands.every(isSeqText)) throw usage('an event sequence number is a whole number from 1 upwards (see `foundry search`)');
+  if (!operands.every(isSeqText)) throw usage('an event sequence number is a whole number from 1 upwards (see `backthought search`)');
   if (new Set(operands).size !== operands.length) throw usage('each event sequence number may be given only once');
   if (command === 'redact') {
     if (typeof confirm !== 'string' || confirm.length === 0) {
@@ -388,9 +388,9 @@ function checkErase(command: CommandName, operand: string | undefined, confirm: 
 }
 
 /** P-2c2b: the one usage line of `vault rekey` (both forms, or neither, or an unknown option). */
-const REKEY_USAGE = 'give one collection (`<profile>/<name>`) or --all, not both; see `foundry vault rekey --help`';
+const REKEY_USAGE = 'give one collection (`<profile>/<name>`) or --all, not both; see `backthought vault rekey --help`';
 
-/** P-5: parse `foundry check` / `foundry wizard` (after the secret guard). */
+/** P-5: parse `backthought check` / `backthought wizard` (after the secret guard). */
 function parseTool(tool: ToolName, args: readonly string[]): ParsedCommand {
   const options: Record<string, ParseArgsOptionConfig> = {};
   for (const name of TOOLS[tool]) options[name] = ALL_OPTIONS[name]!;
@@ -398,7 +398,7 @@ function parseTool(tool: ToolName, args: readonly string[]): ParsedCommand {
   try {
     parsed = parseArgs({ args: [...args], options, strict: true, allowPositionals: true });
   } catch {
-    throw usage(`unknown option or missing value; see \`foundry ${tool} --help\``);
+    throw usage(`unknown option or missing value; see \`backthought ${tool} --help\``);
   }
   const { values, positionals } = parsed;
   if (values.help === true) return { kind: 'help', command: tool };
@@ -425,7 +425,7 @@ export function parseCommandLine(argv: readonly string[], env: Readonly<Record<s
   try {
     loose = parseArgs({ args, options: ALL_OPTIONS, strict: false, allowPositionals: true, tokens: true });
   } catch {
-    throw usage('the command line could not be read; see `foundry --help`');
+    throw usage('the command line could not be read; see `backthought --help`');
   }
   const command = commandOf(loose.positionals);
   const spec = command === undefined ? undefined : COMMANDS[command];
@@ -446,7 +446,7 @@ export function parseCommandLine(argv: readonly string[], env: Readonly<Record<s
   if (command === undefined || spec === undefined) {
     if (loose.positionals.length === 0 && loose.values.version === true) return { kind: 'version' };
     if (loose.positionals.length === 0 && loose.values.help === true) return { kind: 'help' };
-    throw usage('unknown command; see `foundry --help`');
+    throw usage('unknown command; see `backthought --help`');
   }
 
   const options: Record<string, ParseArgsOptionConfig> = {};
@@ -456,7 +456,7 @@ export function parseCommandLine(argv: readonly string[], env: Readonly<Record<s
     parsed = parseArgs({ args, options, strict: true, allowPositionals: true });
   } catch {
     if (command === 'vault rekey') throw usage(REKEY_USAGE);
-    throw usage(`unknown option or missing value; see \`foundry ${command} --help\``);
+    throw usage(`unknown option or missing value; see \`backthought ${command} --help\``);
   }
   const { values, positionals } = parsed;
   if (values.help === true) return { kind: 'help', command };
@@ -512,7 +512,7 @@ export function parseCommandLine(argv: readonly string[], env: Readonly<Record<s
 
   const basis = command === 'consent record' ? textOption(values.basis) : undefined;
   if (command === 'consent record' && basis === undefined) {
-    throw usage('--basis is required; see `foundry consent record --help`');
+    throw usage('--basis is required; see `backthought consent record --help`');
   }
   const childPrompts =
     command === 'collection prompt-policy' ? childPromptsOption(values['child-prompts']) : undefined;
@@ -588,27 +588,27 @@ export function isKeyed(command: CommandName, options: { includeKeyring?: boolea
   return COMMANDS[command].keyed || (command === 'vault export-iso' && options.includeKeyring === true);
 }
 
-export const RESTORE_EMPTY = 'a home that holds no `vault` folder and nothing except an earlier restore’s `foundry.lock` '
+export const RESTORE_EMPTY = 'a home that holds no `vault` folder and nothing except an earlier restore’s `backthought.lock` '
   + '(a live holder blocks restore) and at most one `.restore-<16hex>` folder that is marked for restore, empty, '
   + 'or contains only an incomplete restore marker';
 
-/** P-5: help for `foundry check` and `foundry wizard`. */
+/** P-5: help for `backthought check` and `backthought wizard`. */
 export const TOOL_HELP: Readonly<Record<ToolName, string>> = {
-  check: 'Usage: foundry check [--vault <dir>] [--json]\n'
+  check: 'Usage: backthought check [--vault <dir>] [--json]\n'
     + '  Shows memory, physical processor cores, graphics, the free space, file system and health of the volume\n'
-    + '  that holds (or will hold) the Foundry folder, and the hardware tier with its reason. Reads no key; changes\n'
+    + '  that holds (or will hold) the BackThought folder, and the hardware tier with its reason. Reads no key; changes\n'
     + '  nothing. A part that cannot be read, or does not finish in time, shows as unknown.\n',
-  wizard: 'Usage: foundry wizard [--vault <dir>] [--timeout <s>] [--no-browser]\n'
+  wizard: 'Usage: backthought wizard [--vault <dir>] [--timeout <s>] [--no-browser]\n'
     + '  Starts the setup page on this computer only (127.0.0.1, a random port) and opens it in your browser.\n'
     + '  The printed address holds a one-time token. Closing the last setup tab stops it; so does Ctrl+C.\n'
     + '  --no-browser: only print the address.\n',
 };
 
 export const HELP: Readonly<Record<CommandName | 'main', string>> = {
-  main: `Usage: foundry <command> [options]
+  main: `Usage: backthought <command> [options]
 
 Commands:
-  wizard                                    Set up Foundry in a page in your browser (this computer only).
+  wizard                                    Set up BackThought in a page in your browser (this computer only).
   check                                     Check this computer (memory, processor, graphics, disk) and its tier.
   init                                      Create a new vault (asks for a new passphrase).
   import <archive|folder>                   Import a Takeout archive, then update the index.
@@ -640,7 +640,7 @@ Commands:
   vault seal <folder>                       Seal the vault and bring the second copy up to date.
   vault session <folder>                    The same as vault seal (the Mode B vault session).
   vault drill <copy>                        Prove a credential and check a second copy without writing to it.
-  vault restore <copy> --anchor <text>       Restore a verified second copy into an empty Foundry home.
+  vault restore <copy> --anchor <text>       Restore a verified second copy into an empty BackThought home.
   vault status                              Show the second copies and when each was last sealed.
   vault export-iso <file.iso>               Write the sealed vault as a disc image (no keyring).
   vault verify-copy <folder>                Check a second copy against an anchor or the last seal (no key).
@@ -650,7 +650,7 @@ Commands:
   vault reminder                            Check the seal age (run by the reminder; no key).
 
 Global options:
-  --vault <dir>      Foundry home folder. Default: $FOUNDRY_HOME, else <home>/Foundry.
+  --vault <dir>      BackThought home folder. Default: $BACKTHOUGHT_HOME, else <home>/BackThought.
   --timeout <s>      Wall-clock limit in seconds (1 to 604800).
   --debug            Show error details (never secrets).
   --json             Machine output.
@@ -659,124 +659,124 @@ Global options:
 Secrets are never read from arguments or environment variables. They come from a
 terminal prompt, or from stdin with --passphrase-stdin / --recovery-key-stdin.
 `,
-  'init': 'Usage: foundry init [--vault <dir>] [--passphrase-stdin]\n',
-  'import': 'Usage: foundry import <archive.zip|first-part.zip|folder> [--profile <me|partner|child|other>] [--collection <profile>/<name>]\n'
+  'init': 'Usage: backthought init [--vault <dir>] [--passphrase-stdin]\n',
+  'import': 'Usage: backthought import <archive.zip|first-part.zip|folder> [--profile <me|partner|child|other>] [--collection <profile>/<name>]\n'
     + '       [--json] [--passphrase-stdin | --recovery-key-stdin]\n'
     + '  A --collection name must start with the import profile and a slash, for example me/holidays.\n',
-  'search': 'Usage: foundry search <query> [--from <date>] [--until <date>] [--source <s>] [--profile <p>]\n'
+  'search': 'Usage: backthought search <query> [--from <date>] [--until <date>] [--source <s>] [--profile <p>]\n'
     + '       [--collection <c>] [--tier <t>] [--limit <1-1000>] [--json] [--passphrase-stdin | --recovery-key-stdin]\n',
-  'vault verify': 'Usage: foundry vault verify [--json]\n',
-  'vault drill': 'Usage: foundry vault drill <copy> [--copy <id>] [--json] [--passphrase-stdin | --recovery-key-stdin]\n'
+  'vault verify': 'Usage: backthought vault verify [--json]\n',
+  'vault drill': 'Usage: backthought vault drill <copy> [--copy <id>] [--json] [--passphrase-stdin | --recovery-key-stdin]\n'
     + '  The typed credential must open both the working vault and the registered copy. The copy is read-only.\n'
     + '  Default timeout: 86400 seconds (24 hours).\n',
-  'vault restore': 'Usage: foundry vault restore <copy> --anchor <text> [--json] [--passphrase-stdin | --recovery-key-stdin]\n'
+  'vault restore': 'Usage: backthought vault restore <copy> --anchor <text> [--json] [--passphrase-stdin | --recovery-key-stdin]\n'
     + `  Use ${RESTORE_EMPTY}.\n`
     + '  The copy is read-only and must hold a keyring. Default timeout: 86400 seconds (24 hours).\n',
-  'index rebuild': 'Usage: foundry index rebuild [--json] [--passphrase-stdin | --recovery-key-stdin]\n',
-  'vault reset-passphrase': 'Usage: foundry vault reset-passphrase [--recovery-key-stdin] [--passphrase-stdin]\n'
+  'index rebuild': 'Usage: backthought index rebuild [--json] [--passphrase-stdin | --recovery-key-stdin]\n',
+  'vault reset-passphrase': 'Usage: backthought vault reset-passphrase [--recovery-key-stdin] [--passphrase-stdin]\n'
     + '  With both flags, stdin line 1 is the recovery key and line 2 the new passphrase.\n',
-  'vault rekey': 'Usage: foundry vault rekey <profile>/<name> [--json] [--passphrase-stdin | --recovery-key-stdin]\n'
-    + '       foundry vault rekey --all [--passphrase-stdin] [--recovery-key-stdin] [--json]\n'
+  'vault rekey': 'Usage: backthought vault rekey <profile>/<name> [--json] [--passphrase-stdin | --recovery-key-stdin]\n'
+    + '       backthought vault rekey --all [--passphrase-stdin] [--recovery-key-stdin] [--json]\n'
     + '  With a collection: copies the collection\'s retained items (not redacted ones) to a new collection key,\n'
     + '  destroys the old key, and updates the index.\n'
     + '  Only the current passphrase or recovery key is read. If it stops with an error before the old key is\n'
     + '  destroyed, run the same command again to finish it. If it says the key is already rotated, run\n'
-    + '  `foundry index rebuild` and do not run the rekey again. If the process was killed before that line could be\n'
+    + '  `backthought index rebuild` and do not run the rekey again. If the process was killed before that line could be\n'
     + '  printed, running the command again can start another rotation; nothing is lost.\n'
     + '  With --all: rotates the master key, profile keys, collection keys and the index key,\n'
     + '  rebuilds the index, and prints a new recovery key once, like init.\n'
     + '  With both stdin flags, line 1 is the current recovery key and line 2 the new passphrase.\n'
     + '  Choose a passphrase you have not used.\n'
     + '  With --passphrase-stdin only, line 1 is the current passphrase and line 2 the new passphrase.\n',
-  'profile add': 'Usage: foundry profile add <me|partner|child|other> [--display-name <name> | --fields-stdin] [--json]\n'
+  'profile add': 'Usage: backthought profile add <me|partner|child|other> [--display-name <name> | --fields-stdin] [--json]\n'
     + '       [--passphrase-stdin | --recovery-key-stdin]\n'
     + '  With --fields-stdin (requires a stdin credential flag; cannot combine with --display-name): stdin line 1 is\n'
     + '  the credential and line 2 is JSON {"displayName":"..."} so names never appear in argv.\n',
-  'profile list': 'Usage: foundry profile list [--reveal] [--json] [--passphrase-stdin | --recovery-key-stdin]\n'
+  'profile list': 'Usage: backthought profile list [--reveal] [--json] [--passphrase-stdin | --recovery-key-stdin]\n'
     + '  Display names are shown as "(name set)" unless you give --reveal.\n',
-  'consent record': 'Usage: foundry consent record <partner|child|other> --basis <exported-by-them|parent-or-guardian|shared-conversation|other>\n'
+  'consent record': 'Usage: backthought consent record <partner|child|other> --basis <exported-by-them|parent-or-guardian|shared-conversation|other>\n'
     + '       [--note <text> | --fields-stdin] [--json] [--passphrase-stdin | --recovery-key-stdin]\n'
     + '  --basis other needs a --note (or --fields-stdin JSON {"note":"..."}) that says what the basis is.\n'
     + '  With --fields-stdin (requires a stdin credential flag; cannot combine with --note): stdin line 1 is the\n'
     + '  credential and line 2 is JSON {"note":"..."} so notes never appear in argv.\n'
     + '  The note is free text, stored under the owner\'s (me) key, and it stays after the other person\'s data is erased.\n'
     + '  Do not write names or other identifying details in the note.\n',
-  'consent list': 'Usage: foundry consent list [--reveal] [--json] [--passphrase-stdin | --recovery-key-stdin]\n'
+  'consent list': 'Usage: backthought consent list [--reveal] [--json] [--passphrase-stdin | --recovery-key-stdin]\n'
     + '  Consent notes are shown as "(note set)" unless you give --reveal.\n',
-  'collection prompt-policy': 'Usage: foundry collection prompt-policy <profile>/<collection> --child-prompts <on|off> [--json]\n'
+  'collection prompt-policy': 'Usage: backthought collection prompt-policy <profile>/<collection> --child-prompts <on|off> [--json]\n'
     + '       [--passphrase-stdin | --recovery-key-stdin]\n'
     + '  The output names a default collection (<profile>/<source>/<year>); a custom name is shown as "(custom)".\n',
-  'collection list': 'Usage: foundry collection list [--reveal] [--json] [--passphrase-stdin | --recovery-key-stdin]\n'
+  'collection list': 'Usage: backthought collection list [--reveal] [--json] [--passphrase-stdin | --recovery-key-stdin]\n'
     + '  Custom collection names are shown as "custom collection N" unless you give --reveal.\n',
-  'profile erase': 'Usage: foundry profile erase <partner|child|other> --confirm <the same profile> [--json]\n'
+  'profile erase': 'Usage: backthought profile erase <partner|child|other> --confirm <the same profile> [--json]\n'
     + '       [--passphrase-stdin | --recovery-key-stdin]\n'
     + '  Hides the profile at once, destroys its key and every collection key under it in the working keyring, then\n'
     + '  rebuilds the index. Profile "me" cannot be erased. An erased profile cannot be added again.\n'
     + '  The output shows three states: hidden, removed from the index, and key destroyed on N of M copies.\n'
-    + '  A second copy keeps the old keyring until its next `foundry vault seal`. If the command stops, run it again.\n',
-  'collection erase': 'Usage: foundry collection erase <profile>/<name> --confirm <the same collection> [--json]\n'
+    + '  A second copy keeps the old keyring until its next `backthought vault seal`. If the command stops, run it again.\n',
+  'collection erase': 'Usage: backthought collection erase <profile>/<name> --confirm <the same collection> [--json]\n'
     + '       [--passphrase-stdin | --recovery-key-stdin]\n'
     + '  Hides the collection at once, destroys its key in the working keyring, then rebuilds the index.\n'
-    + '  A profile\'s own <profile>/system collection goes only with the whole profile (`foundry profile erase`).\n'
-    + '  The output shows the same three states as `foundry profile erase`. If the command stops, run it again.\n',
-  'erase status': 'Usage: foundry erase status <profile>[/<name>] [--json] [--passphrase-stdin | --recovery-key-stdin]\n'
+    + '  A profile\'s own <profile>/system collection goes only with the whole profile (`backthought profile erase`).\n'
+    + '  The output shows the same three states as `backthought profile erase`. If the command stops, run it again.\n',
+  'erase status': 'Usage: backthought erase status <profile>[/<name>] [--json] [--passphrase-stdin | --recovery-key-stdin]\n'
     + '  Shows hidden, removed from the index, and key destroyed on N of M copies, without changing anything.\n',
-  'redact': 'Usage: foundry redact <seq> [<seq> ...] --confirm <the same numbers, comma-separated> [--json]\n'
+  'redact': 'Usage: backthought redact <seq> [<seq> ...] --confirm <the same numbers, comma-separated> [--json]\n'
     + '       [--passphrase-stdin | --recovery-key-stdin]\n'
-    + '  <seq> is an event sequence number: `foundry search` shows it as "event N" (`--json`: eventSeq).\n'
+    + '  <seq> is an event sequence number: `backthought search` shows it as "event N" (`--json`: eventSeq).\n'
     + '  Hides the item at once and records a keyed fingerprint (tombstone) of its bytes, so the same bytes are not\n'
     + '  imported again under any name or collection. Identical bytes elsewhere in the vault are hidden too. Then the\n'
     + '  index is rebuilt. A consent record or a custom collection name can be redacted only after its profile or\n'
     + '  collection was erased. The output shows three states: hidden, removed from the index, and key destroyed.\n'
     + '  For an imported item the key is not destroyed yet: its original bytes stay readable in the vault until\n'
-    + '  `foundry vault rekey <collection>`, and on each second copy until that copy\'s next `foundry vault seal` after\n'
+    + '  `backthought vault rekey <collection>`, and on each second copy until that copy\'s next `backthought vault seal` after\n'
     + '  the rekey; the ciphertext stays on disk. A redacted consent record or collection name stays readable in the\n'
     + '  vault: it is under the owner\'s system key, which no rekey destroys.\n'
     + '  Refused while a collection rekey is unfinished. If the command stops, run it again.\n',
-  'redact status': 'Usage: foundry redact status <seq> [--json] [--passphrase-stdin | --recovery-key-stdin]\n'
+  'redact status': 'Usage: backthought redact status <seq> [--json] [--passphrase-stdin | --recovery-key-stdin]\n'
     + '  Shows hidden, removed from the index, and key destroyed, without changing anything.\n',
-  'redact candidates': 'Usage: foundry redact candidates <profile> [--reveal] [--json]\n'
+  'redact candidates': 'Usage: backthought redact candidates <profile> [--reveal] [--json]\n'
     + '       [--passphrase-stdin | --recovery-key-stdin]\n'
     + '  Lists, for a profile that is erased or has erased collections, every consent record and custom collection\n'
-    + '  binding that `foundry redact` would accept now, with its event number. A consent note is never shown; a\n'
+    + '  binding that `backthought redact` would accept now, with its event number. A consent note is never shown; a\n'
     + '  custom collection name is shown only with --reveal. A profile with nothing erased lists nothing.\n',
-  'vault copy init': 'Usage: foundry vault copy init <folder> [--label <name>] [--adopt] [--json]\n'
+  'vault copy init': 'Usage: backthought vault copy init <folder> [--label <name>] [--adopt] [--json]\n'
     + '       [--passphrase-stdin | --recovery-key-stdin]\n'
     + '  The folder must be on an external drive formatted exFAT, NTFS, ext4, APFS or similar (FAT32 is refused).\n'
     + '  It must be empty, an unfinished copy init of this device, or a second copy of this vault.\n'
     + '  --label: letters, digits, dot, dash, underscore (1-32). Repeat with the same --label to finish an\n'
     + '  interrupted init. --adopt: take over a copy of this vault that another record or device set up (its copy id\n'
     + '  is replaced; the old and new ids are printed).\n',
-  'vault copy check-target': 'Usage: foundry vault copy check-target <folder> [--json]\n'
+  'vault copy check-target': 'Usage: backthought vault copy check-target <folder> [--json]\n'
     + '  Checks a prospective second-copy folder without a key and without writing anything: reports its file system,\n'
     + '  physical-disk relationship to the working vault, and whether an existing copy of this vault is present.\n',
-  'vault seal': 'Usage: foundry vault seal <folder> [--copy <label>] [--anchor-svg <file.svg>] [--qr-invert] [--json]\n'
+  'vault seal': 'Usage: backthought vault seal <folder> [--copy <label>] [--anchor-svg <file.svg>] [--qr-invert] [--json]\n'
     + '       [--passphrase-stdin | --recovery-key-stdin]\n'
     + '  Checks the drive without a key, stops on a rolled-back or different chain, then closes the open segment,\n'
     + '  copies the new segments and the keyring, re-checks them and marks them read-only. Prints the chain anchor\n'
     + '  as text and as a QR code. Afterwards: switch on the drive\'s write-protect and disconnect it.\n',
-  'vault session': 'Usage: foundry vault session <folder> [--copy <label>] [--anchor-svg <file.svg>] [--qr-invert] [--json]\n'
+  'vault session': 'Usage: backthought vault session <folder> [--copy <label>] [--anchor-svg <file.svg>] [--qr-invert] [--json]\n'
     + '       [--passphrase-stdin | --recovery-key-stdin]\n'
-    + '  The Mode B vault session; the same steps as foundry vault seal.\n',
-  'vault status': 'Usage: foundry vault status [--json]\n'
+    + '  The Mode B vault session; the same steps as backthought vault seal.\n',
+  'vault status': 'Usage: backthought vault status [--json]\n'
     + '  Shows each second copy, its last seal, whether its keyring copy is current, and the overdue banner.\n',
-  'vault reminder': 'Usage: foundry vault reminder [--verify] [--json]\n'
+  'vault reminder': 'Usage: backthought vault reminder [--verify] [--json]\n'
     + '  Checks the seal age against the cadence and records the check. --verify also runs the keyless vault check.\n'
     + '  The scheduled reminder runs this command; it never reads a key.\n',
-  'vault export-iso': 'Usage: foundry vault export-iso <file.iso> [--include-keyring-irreversible\n'
+  'vault export-iso': 'Usage: backthought vault export-iso <file.iso> [--include-keyring-irreversible\n'
     + '       [--passphrase-stdin | --recovery-key-stdin]] [--json]\n'
     + '  Writes VAULT.json, HEAD.json and every sealed segment as an ISO 9660 + Joliet image. The keyring is left out:\n'
     + '  a key burned to a disc can never be erased. --include-keyring-irreversible adds it anyway; it then reads a key\n'
     + '  and records the export, which counts as a copy that still holds the old key after every later erase or rekey.\n',
-  'vault verify-copy': 'Usage: foundry vault verify-copy <folder> [--anchor <compact anchor>] [--copy <label>] [--json]\n'
+  'vault verify-copy': 'Usage: backthought vault verify-copy <folder> [--anchor <compact anchor>] [--copy <label>] [--json]\n'
     + '  Checks a second copy without a key. With --anchor (the "compact" line of a printed anchor), the copy must hold\n'
-    + '  that segment with that hash, so an older copy fails; no Foundry folder is needed. Without it, the copy must hold\n'
+    + '  that segment with that hash, so an older copy fails; no BackThought folder is needed. Without it, the copy must hold\n'
     + '  the last seal recorded on this device for it (a copy never sealed here cannot be checked this way).\n',
-  'vault schedule set': 'Usage: foundry vault schedule set --cadence <daily|weekly|monthly|manual> [--verify] [--json]\n'
+  'vault schedule set': 'Usage: backthought vault schedule set --cadence <daily|weekly|monthly|manual> [--verify] [--json]\n'
     + '  Windows: a per-user Task Scheduler task. Linux: a systemd --user timer, else a crontab line.\n'
     + '  manual: no reminder job; the overdue banner still shows after 14 days.\n',
-  'vault schedule status': 'Usage: foundry vault schedule status [--json]\n',
-  'vault schedule remove': 'Usage: foundry vault schedule remove [--json]\n',
-  'vault verify-recovery': 'Usage: foundry vault verify-recovery [--recovery-key-stdin] [--json]\n'
+  'vault schedule status': 'Usage: backthought vault schedule status [--json]\n',
+  'vault schedule remove': 'Usage: backthought vault schedule remove [--json]\n',
+  'vault verify-recovery': 'Usage: backthought vault verify-recovery [--recovery-key-stdin] [--json]\n'
     + '  Verifies that a recovery key opens this vault without running the passphrase KDF or modifying any file.\n',
 };
