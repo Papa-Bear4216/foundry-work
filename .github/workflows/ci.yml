@@ -56,6 +56,9 @@ jobs:
       - name: Archive scanner self-test
         if: ${{ !cancelled() }}
         run: npm run check:archive-scanner
+      - name: Limits doc verbatim sync check
+        if: ${{ !cancelled() }}
+        run: npm run check:limits-sync
       - name: No bare node child spawns
         if: ${{ !cancelled() }}
         run: npm run check:no-bare-node
